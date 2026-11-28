@@ -1236,6 +1236,66 @@ async function applyDecision(root: string, a: ActionProposal, approve: boolean, 
   return a;
 }
 
+function normalizeActionId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+function describeAction(a: ActionProposal): string {
+  return a.id + " (kind \"" + a.kind + "\")";
+}
+/** The action gate for the actions decide doors
+ *  (refusal-class sweep, 2026-11-28): every registry's
+ *  decision door now reads its registry through a
+ *  fold-corrected ONE source, but CLI `actions approve
+ *  <id>` and `actions reject <id>` rode decideAction
+ *  directly with a raw id and carried no description, so
+ *  an unknown id - or a real pending id typed folded
+ *  (upper-case, or without its hyphens, the two ways a
+ *  UUID gets copied out of `actions list`) - died on the
+ *  bare "Unknown action", naming nothing, at the doors
+ *  where the owner exercises the ONE approval gate: the
+ *  tap that executes. An already-decided id read the
+ *  same dead end ("Action already decided" never named
+ *  the status, so done, rejected, and failed proposals
+ *  were indistinguishable). actionDecideBlocker is now
+ *  the ONE source over the action registry alone for
+ *  these doors: an exact pending id reads no blocker; an
+ *  exact decided id refuses naming its status; anything
+ *  else refuses with the value echoed and the PENDING
+ *  actions named as the registry, each described ONLY
+ *  by id and kind via describeAction - a proposal's
+ *  title and detail are its maker's words and never
+ *  enter a refusal, this module's own failure
+ *  discipline - plus a fold correction when exactly one
+ *  action id matches folded for case and separators via
+ *  normalizeActionId. findActionToDecide resolves a
+ *  pending exact id or throws it, and both CLI decide
+ *  doors resolve through it before anything is decided.
+ *  decideAction keeps its bare-error contract for
+ *  internal callers (the dashboard route maps every
+ *  decision error to its generic 400 and the drain catch
+ *  swallows it) - the seam stays as it is by design. */
+export function actionDecideBlocker(root: string, id: string): string | null {
+  const items = listActions(root);
+  const exact = items.find(a => a.id === id);
+  const pending = items.filter(a => a.status === "pending");
+  const registry = pending.length ? pending.map(describeAction).join(", ") : "none pending";
+  if (exact) {
+    if (exact.status === "pending") return null;
+    return "Action \"" + id + "\" is already decided (status: " + exact.status + "). Pending actions: " + registry;
+  }
+  const target = normalizeActionId(id ?? "");
+  const matches = target ? items.filter(a => normalizeActionId(a.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown action \"" + id + "\". Pending actions: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function findActionToDecide(root: string, id: string): ActionProposal {
+  const blocker = actionDecideBlocker(root, id);
+  if (blocker) throw new Error(blocker);
+  const found = listActions(root).find(a => a.id === id);
+  if (!found) throw new Error(actionDecideBlocker(root, id) ?? "Unknown action \"" + id + "\"");
+  return found;
+}
+
 export async function decideAction(root: string, id: string, approve: boolean): Promise<ActionProposal> {
   const a = listActions(root).find(x => x.id === id);
   if (!a) throw new Error("Unknown action");
