@@ -343,6 +343,77 @@ export function suppressionProfileBlocker(root: string, profile: string): string
   return "Unknown profile \"" + profile + "\" in suppression detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
 }
 
+function normalizeSuppressionId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+function describeSuppression(s: CaptureSuppression): string {
+  return s.id + " (profile " + s.profile + ", source " + s.source + ", status " + s.status + ")";
+}
+
+/** The suppression gate for the memory unsuppress door
+ *  (refusal-class sweep, 2026-11-28): every registry's
+ *  remove and revoke door now reads its registry through a
+ *  fold-corrected ONE source, but CLI `memory unsuppress
+ *  <id>` rode CaptureGuardStore.revoke alone, so an
+ *  unknown id - or a real id typed folded (upper-case, or
+ *  without its hyphens, the two ways a UUID gets copied
+ *  out of a `memory suppressions` list) - silently
+ *  returned {revoked:false}, naming nothing, at the door
+ *  that lifts a standing do-not-store instruction: an
+ *  unsuppress the owner believes landed leaves the
+ *  suppression in force (memory SAM is asked to capture
+ *  stays refused), and one that never existed reads
+ *  exactly the same; an already-revoked id read the same
+ *  false again, so revoked-now, revoked-before, and
+ *  never-existed were indistinguishable at the door.
+ *  Suppressions carry no human name: the id IS the key,
+ *  so the registry this door names is the suppressions
+ *  themselves, each described ONLY by id, profile,
+ *  source, and status - a suppression's NEEDLE is the
+ *  owner's secret words and never enters a refusal, this
+ *  module's own discipline (the suppressions LIST door
+ *  shows the needle because it is the operator's own
+ *  listing; a refusal is a different surface).
+ *  suppressionRevokeBlocker is now the ONE source over
+ *  the capture suppressions registry alone for this door
+ *  (an exact active id reads no blocker; an exact
+ *  already-revoked id refuses naming that state; anything
+ *  else refuses with the value echoed, the suppressions
+ *  named as the registry, and a fold correction when
+ *  exactly one suppression id matches folded for case
+ *  and separators via normalizeSuppressionId);
+ *  findSuppression resolves an active exact id or throws
+ *  it, and the CLI unsuppress door resolves through
+ *  findSuppression before anything is revoked.
+ *  CaptureGuardStore.revoke keeps its boolean contract
+ *  for internal callers - the store seam stays
+ *  permissive by design. */
+export function suppressionRevokeBlocker(root: string, id: string): string | null {
+  const store = new CaptureGuardStore(root);
+  let items: CaptureSuppression[];
+  try { items = store.list(undefined, true); } finally { store.close(); }
+  const exact = items.find(s => s.id === id);
+  if (exact && exact.status !== "revoked") return null;
+  const registry = items.length ? items.map(describeSuppression).join(", ") : "none recorded";
+  if (exact) return "Capture suppression \"" + id + "\" is already revoked. Capture suppressions: " + registry;
+  const target = normalizeSuppressionId(id ?? "");
+  const matches = target ? items.filter(s => normalizeSuppressionId(s.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Capture suppression not found: \"" + id + "\". Capture suppressions: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+
+export function findSuppression(root: string, id: string): CaptureSuppression {
+  const blocker = suppressionRevokeBlocker(root, id);
+  if (blocker) throw new Error(blocker);
+  const store = new CaptureGuardStore(root);
+  try {
+    const found = store.list(undefined, true).find(s => s.id === id);
+    if (!found) throw new Error(suppressionRevokeBlocker(root, id) ?? "Capture suppression not found: \"" + id + "\"");
+    return found;
+  } finally { store.close(); }
+}
+
 export function addSuppression(root: string, input: { profile: string; needle: string; source: string; existingMatches?: number }): { record: CaptureSuppression; created: boolean } {
   const store = new CaptureGuardStore(root);
   let result: { record: CaptureSuppression; created: boolean };

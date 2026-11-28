@@ -142,7 +142,7 @@ import { dashboardConfigFailedHistoryScorecardText } from "./dashboard-config.js
 import { activityFailedHistoryScorecardText, recordActivity } from "./activity.js";
 import { usageSummary, readUsage, usageFailedHistoryScorecardText } from "./usage.js";
 import { contextFailedHistoryScorecardText, contextSummary, contextToday } from "./context-meter.js";
-import { CaptureGuardStore, addSuppression, captureGuardFailedHistoryScorecardText, suppressionProfileBlocker, suppressionScorecardText } from "./capture-guard.js";
+import { CaptureGuardStore, addSuppression, captureGuardFailedHistoryScorecardText, findSuppression, suppressionProfileBlocker, suppressionScorecardText } from "./capture-guard.js";
 
 const program=new Command();
 program.name("sam").description("S.A.M. | Secret Agent Man mission commander").version("0.1.0");
@@ -1092,8 +1092,9 @@ memory.command("suppress").argument("<phrase...>").option("--profile <name>","Pr
 memory.command("suppressions").option("--profile <name>","Only this profile").option("--all","Include revoked").description("List capture suppressions (standing do-not-store instructions), active first-class; the needle is shown because this is the operator's own door").action((o:{profile?:string;all?:boolean})=>{
   const guard=new CaptureGuardStore(program.opts().workspace); try{output(guard.list(o.profile,!!o.all));}finally{guard.close();}
 });
-memory.command("unsuppress").argument("<id>").description("Revoke a capture suppression by id (a status flip, never a delete - the instruction's record survives like revoked law)").action((id:string)=>{
-  const guard=new CaptureGuardStore(program.opts().workspace); try{output({revoked:guard.revoke(id)});}finally{guard.close();}
+memory.command("unsuppress").argument("<id>").description("Revoke a capture suppression by id (a status flip, never a delete - the instruction's record survives like revoked law) for an id that must be an active capture suppression in the suppressions registry; an unknown id, a folded id (upper-case, or without its hyphens), or an already-revoked id refuses before anything is revoked, naming the registry").action((id:string)=>{
+  const root=program.opts().workspace; const resolved=findSuppression(root,id);
+  const guard=new CaptureGuardStore(root); try{output({revoked:guard.revoke(resolved.id)});}finally{guard.close();}
 });
 
 const subagentCmd=program.command("subagent").description("Debug invisible helpers a chat turn started on its own. list, status, and cancel inspect them. The owner-facing path is the sam_spawn_subagent tool: the chat shows Working on it, then the folded answer, never the helper's own text. A child with no pinned connector runs on the plain chat path");
