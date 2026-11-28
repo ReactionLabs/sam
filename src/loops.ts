@@ -310,6 +310,67 @@ export function closeLoop(root: string, id: string, resolution?: string): OpenLo
   return loop;
 }
 
+function normalizeLoopId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+/** How one loop is named in a close refusal: its id,
+ *  profile, and status ONLY. A loop's question, answer,
+ *  and watchFor are the owner's words (this module's own
+ *  failure discipline: they are never failure or refusal
+ *  data) and never enter a refusal. */
+export function describeLoop(loop: OpenLoop): string {
+  return loop.id + " (" + loop.profile + ", " + loop.status + ")";
+}
+/** The ONE source carrying the loop-close refusal
+ *  (refusal-class sweep, 2026-11-28): the CLI `loops
+ *  close <id>` door rode closeLoop alone and carried no
+ *  description, so an unknown id - or a real loop id
+ *  typed folded (upper-case, or without its hyphens) -
+ *  silently returned {closed: null} with exit 0, naming
+ *  nothing, at the door that retires a SECOND ANSWERS
+ *  watch: a close the owner believes landed leaves the
+ *  loop open and still revisiting, and an already-closed
+ *  loop read exactly the same null, so open, closed, and
+ *  never-existed were indistinguishable. Loops carry no
+ *  human name: the id IS the key, so this blocker reads
+ *  the loop registry alone for this door - an exact open
+ *  loop reads no blocker; an exact already-closed loop
+ *  refuses naming that state; anything else refuses with
+ *  the value echoed, the loops named as the registry
+ *  (id, profile, and status only, via describeLoop), and
+ *  a fold correction when exactly one loop id matches
+ *  folded for case and separators. Null means the id
+ *  names an open loop that can be closed. */
+export function loopCloseBlocker(root: string, value: unknown): string | null {
+  const loops = listLoops(root);
+  const registry = loops.length ? loops.map(describeLoop).join(", ") : "none recorded";
+  if (typeof value === "string") {
+    const exact = loops.find(l => l.id === value);
+    if (exact) {
+      if (exact.status === "open") return null;
+      return "Loop \"" + value + "\" is already closed. Loops: " + registry;
+    }
+  }
+  const target = typeof value === "string" ? normalizeLoopId(value) : "";
+  const matches = target ? loops.filter(l => normalizeLoopId(l.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0]! : null;
+  return "Unknown loop \"" + String(value) + "\". Loops: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+/** Resolve a loop-close target: the open loop the exact
+ *  id names, or throw loopCloseBlocker. The CLI close
+ *  door resolves through here before anything is closed
+ *  and closes by the resolved id; closeLoop keeps its
+ *  record-or-null contract for internal callers (the
+ *  revisit engine closes by a stored id it already
+ *  holds) - the store seam stays permissive by design. */
+export function findLoopToClose(root: string, value: unknown): OpenLoop {
+  const blocker = loopCloseBlocker(root, value);
+  if (blocker) throw new Error(blocker);
+  const found = getOpenLoop(root, value as string);
+  if (!found) throw new Error(loopCloseBlocker(root, value) ?? "Unknown loop \"" + String(value) + "\"");
+  return found;
+}
+
 // The revisit cadence: the stored everyHours when present, else
 // the original due window (dueAt - createdAt) for records written
 // before the engine existed, else the 24h openLoop default.
