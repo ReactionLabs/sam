@@ -75,7 +75,7 @@ import { requestDaemon, serveDaemon } from "./daemon.js";
 import { doctorScorecardText, runDoctor } from "./doctor.js";
 import { buildStatusPayload } from "./status.js";
 import { missionStatusText } from "./mission-status.js";
-import { MemoryStore, type MemoryKind } from "./memory.js";
+import { MemoryStore, findMemoryRecordToArchive, type MemoryKind } from "./memory.js";
 import { recallMemory } from "./memory-recall.js";
 import { recallFailedHistoryScorecardText } from "./recall.js";
 import { runMemoryToolTurn } from "./memory-tool.js";
@@ -1082,8 +1082,9 @@ memory.command("list").option("--mission <code>","Only records for this mission"
 memory.command("search").argument("<query>").action((query:string)=>{
   const mem=new MemoryStore(dbPath()); try{output(mem.search(query));}finally{mem.close();}
 });
-memory.command("archive").argument("<id>").action((id:string)=>{
-  const mem=new MemoryStore(dbPath()); try{output({archived:mem.archive(id)});}finally{mem.close();}
+memory.command("archive").argument("<id>").description("Archive a memory record by id (retires it from list, search, and recall; the record itself is kept) for an id that must be a live memory record in the memory registry; an unknown id, a folded id (upper-case, or without its hyphens), or an already-archived id refuses before anything is archived, naming the registry").action((id:string)=>{
+  const resolved=findMemoryRecordToArchive(program.opts().workspace as string,id);
+  const mem=new MemoryStore(dbPath()); try{output({archived:mem.archive(resolved.id)});}finally{mem.close();}
 });
 memory.command("suppress").argument("<phrase...>").option("--profile <name>","Profile the suppression binds","sam").description("Record a standing do-not-store instruction (Program H) for a profile that must be in the profile registry (sam or a registered agent); an unknown profile refuses before anything is recorded, naming the registry: the phrase is refused by every automatic memory capture path and by MemoryStore.add itself, from now on, until unsuppressed").action((phrase:string[],o:{profile:string})=>{
   const root=program.opts().workspace; const profileBlocker=suppressionProfileBlocker(root,o.profile); if(profileBlocker)throw new Error(profileBlocker);

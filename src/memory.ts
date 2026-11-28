@@ -369,6 +369,12 @@ export class MemoryStore {
       ORDER BY bm25(memory_search),m.created_at DESC LIMIT ?`).all(query,...(scopes&&scopes.length?scopes:[]),limit) as RawRecord[]).map(toRecord);
     });
   }
+  listAll():MemoryRecord[] {
+    return this.touch("read",()=>{
+    const rows=this.db.prepare("SELECT * FROM memory_records ORDER BY created_at DESC").all() as RawRecord[];
+    return rows.map(toRecord);
+    });
+  }
   get(id:string):MemoryRecord|null {
     return this.touch("read",()=>{
     // Includes archived records: patch/supersession validation needs to
@@ -384,6 +390,75 @@ export class MemoryStore {
   }
   close():void {this.db.close();}
 }
+function normalizeMemoryId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+/** How one memory record is named in an archive refusal:
+ *  its id, scope, kind, and status ONLY. A record's content
+ *  is the owner's words (this module's own failure
+ *  discipline: content is never failure or refusal data)
+ *  and never enters a refusal. */
+export function describeMemoryRecord(rec: MemoryRecord): string {
+  return rec.id + " (" + rec.scope + ", " + rec.kind + ", " + (rec.archived_at ? "archived" : "live") + ")";
+}
+/** The ONE source carrying the memory-archive refusal
+ *  (refusal-class sweep, 2026-11-28): the CLI `memory
+ *  archive <id>` door rode MemoryStore.archive alone and
+ *  carried no description, so an unknown id - or a real
+ *  record id typed folded (upper-case, or without its
+ *  hyphens) - silently returned {archived: false} with
+ *  exit 0, naming nothing, at the door that retires a
+ *  record from every recall surface: an archive the owner
+ *  believes landed leaves the record live in every prompt,
+ *  and an already-archived record read exactly the same
+ *  false, so live, archived, and never-existed were
+ *  indistinguishable. Memory records carry no human name:
+ *  the id IS the key, so this blocker reads the memory
+ *  registry alone for this door - an exact live record
+ *  reads no blocker; an exact already-archived record
+ *  refuses naming that state; anything else refuses with
+ *  the value echoed, the records named as the registry
+ *  (id, scope, kind, and status only, via
+ *  describeMemoryRecord), and a fold correction when
+ *  exactly one record id matches folded for case and
+ *  separators. Null means the id names a live record that
+ *  can be archived. */
+export function memoryArchiveBlocker(root: string, value: unknown): string | null {
+  const store = new MemoryStore(join(resolve(root), ".sam", "missions.db"));
+  let records: MemoryRecord[];
+  try { records = store.listAll(); } finally { store.close(); }
+  const registry = records.length ? records.map(describeMemoryRecord).join(", ") : "none recorded";
+  if (typeof value === "string") {
+    const exact = records.find(r => r.id === value);
+    if (exact) {
+      if (!exact.archived_at) return null;
+      return "Memory record \"" + value + "\" is already archived. Memory records: " + registry;
+    }
+  }
+  const target = typeof value === "string" ? normalizeMemoryId(value) : "";
+  const matches = target ? records.filter(r => normalizeMemoryId(r.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0]! : null;
+  return "Unknown memory record \"" + String(value) + "\". Memory records: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+/** Resolve a memory-archive target: the live record the
+ *  exact id names, or throw memoryArchiveBlocker. The CLI
+ *  archive door resolves through here before anything is
+ *  archived and archives by the resolved id;
+ *  MemoryStore.archive keeps its boolean contract for
+ *  internal callers (the note-patch executor archives by a
+ *  stored id it already holds) - the store seam stays
+ *  permissive by design. */
+export function findMemoryRecordToArchive(root: string, value: unknown): MemoryRecord {
+  const blocker = memoryArchiveBlocker(root, value);
+  if (blocker) throw new Error(blocker);
+  const store = new MemoryStore(join(resolve(root), ".sam", "missions.db"));
+  try {
+    const found = store.get(value as string);
+    if (!found) throw new Error(memoryArchiveBlocker(root, value) ?? "Unknown memory record \"" + String(value) + "\"");
+    return found;
+  } finally { store.close(); }
+}
+
 // The note-patch target checks as the ONE source (hourly run
 // 2026-11-24 13:04 EST, the gate sweep's supersedes tail): a
 // note proposal naming a record it supersedes can execute only
