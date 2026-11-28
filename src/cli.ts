@@ -82,7 +82,7 @@ import { runMemoryToolTurn } from "./memory-tool.js";
 import { AgentLoopJournal } from "./agent-loop-journal.js";
 import { ApprovalStore, riskClassBlocker, type RiskClass } from "./approvals.js";
 import { OperativeRegistry, operativeStateBlocker, type OperativeState } from "./operatives.js";
-import { cancelSubagent, getSubagent, listSubagents, smallSpawnPool, spawnSubagent, subagentProfileBlocker, subagentScorecardText, subagentToolBlocker, withSpawnPool } from "./subagents.js";
+import { cancelSubagent, findSubagentToCancel, getSubagent, listSubagents, smallSpawnPool, spawnSubagent, subagentProfileBlocker, subagentScorecardText, subagentToolBlocker, withSpawnPool } from "./subagents.js";
 import { errorReason } from "./error-reason.js";
 import { getJob, listJobs, listLanes, orchestrate, orchestrationFailedHistoryScorecardText, orchestrationProfileBlocker, orchestrationScorecardText, planJob, remainingPool } from "./orchestration.js";
 import { cancelDelegation, delegateHistoryScorecardText, delegateProfileBlocker, getDelegation, listDelegations, operativeLiveness, proposeDelegation } from "./coding-operatives.js";
@@ -1110,7 +1110,7 @@ subagentCmd.command("spawn").description("Spawn one helper for a profile that mu
 });
 subagentCmd.command("list").option("--profile <name>","Only this profile").action((o:{profile?:string})=>output(listSubagents(program.opts().workspace,o.profile)));
 subagentCmd.command("status").argument("<id>").action((id:string)=>{const found=getSubagent(program.opts().workspace,id);if(!found)throw new Error("Unknown sub-agent: "+id);output(found);});
-subagentCmd.command("cancel").argument("<id>").action((id:string)=>output(cancelSubagent(program.opts().workspace,id)));
+subagentCmd.command("cancel").argument("<id>").description("Cancel one running sub-agent by id; the id must name a running sub-agent exactly (an unknown or folded id - upper-case or without its hyphens - or an already-terminal sub-agent, refuses before anything is cancelled, naming the running sub-agents by id, profile, and status only, with a fold correction when exactly one matches)").action((id:string)=>{const root=program.opts().workspace as string;output(cancelSubagent(root,findSubagentToCancel(root,id).id));});
 subagentCmd.command("scorecard").description("Sub-agent lifecycle as plain text with no clock reading - verdict, counts per lifecycle stage (spawned, done, failed, folded, cancelled, interrupted), and the distinct-child count as a number only (never a stamp, an actor, a child id, a role, a chat id, a result, or a reason), the trending surface a daily script job P3-diffs, so a quiet day stays silent and a failed or interrupted child or a mix shift is the news (this is the sam-subagents script job's stdout; a pure read over the same activity ledger the lifecycle seams ledger: creates nothing, spends no model call, spawns nothing; exits 0 always, the verdict lives in the text)").action(()=>output(subagentScorecardText(program.opts().workspace)));
 
 const operative=program.command("operative").description("Operative capability registry (declarations, never credentials)");

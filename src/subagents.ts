@@ -976,6 +976,70 @@ async function runChild(root: string, item: Subagent, complete: SubagentComplete
   } finally { journal.close(); }
 }
 
+function normalizeSubagentId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+function describeSubagent(s: Subagent): string {
+  return s.id + " (profile \"" + s.profile + "\", status \"" + s.status + "\")";
+}
+/** The sub-agent gate for the subagent cancel door
+ *  (refusal-class sweep, 2026-11-28): every registry's
+ *  decision door now reads its registry through a
+ *  fold-corrected ONE source, but CLI `subagent cancel
+ *  <id>` rode cancelSubagent directly with a raw id and
+ *  carried no description, so an unknown id - or a real
+ *  running id typed folded (upper-case, or without its
+ *  hyphens, the two ways a UUID gets copied out of
+ *  `subagent list`) - died on the bare "Unknown
+ *  sub-agent: X", echoing the value but naming no
+ *  registry and offering no fold correction, at the door
+ *  that kills a running helper and returns its carved
+ *  budget. An already-terminal id read the same dead end
+ *  ("Sub-agent is already done") with no hint of what
+ *  can be cancelled. subagentCancelBlocker is now the
+ *  ONE source over the sub-agent registry alone for
+ *  this door: an exact running id reads no blocker; an
+ *  exact terminal id refuses naming its status; anything
+ *  else refuses with the value echoed and the RUNNING
+ *  sub-agents named as the registry, each described
+ *  ONLY by id, profile, and status via describeSubagent
+ *  - a helper's prompt, result, and tool list are the
+ *  helper's data and never enter a refusal, this
+ *  module's own failure discipline - plus a fold
+ *  correction when exactly one sub-agent id matches
+ *  folded for case and separators via
+ *  normalizeSubagentId. findSubagentToCancel resolves a
+ *  running exact id or throws it, and the CLI cancel
+ *  door resolves through it before anything is
+ *  cancelled. The blocker reads through read() directly,
+ *  never listSubagents, so a refusal check never
+ *  triggers the orphan sweep. cancelSubagent keeps its
+ *  bare-error contract for internal callers (its store
+ *  tests pin the bare throw, and a validation refusal
+ *  is not a store failure) - the seam stays as it is
+ *  by design. */
+export function subagentCancelBlocker(root: string, id: string): string | null {
+  const items = read(root);
+  const exact = items.find(s => s.id === id);
+  const running = items.filter(s => s.status === "running");
+  const registry = running.length ? running.map(describeSubagent).join(", ") : "none running";
+  if (exact) {
+    if (exact.status === "running") return null;
+    return "Sub-agent \"" + id + "\" is already " + exact.status + " and cannot be cancelled. Running sub-agents: " + registry;
+  }
+  const target = normalizeSubagentId(id ?? "");
+  const matches = target ? items.filter(s => normalizeSubagentId(s.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown sub-agent \"" + id + "\". Running sub-agents: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function findSubagentToCancel(root: string, id: string): Subagent {
+  const blocker = subagentCancelBlocker(root, id);
+  if (blocker) throw new Error(blocker);
+  const found = read(root).find(s => s.id === id);
+  if (!found) throw new Error(subagentCancelBlocker(root, id) ?? "Unknown sub-agent \"" + id + "\"");
+  return found;
+}
+
 export function cancelSubagent(root: string, id: string): Subagent {
   const item = readOne(root, id);
   if (!item) throw new Error("Unknown sub-agent: " + id);
