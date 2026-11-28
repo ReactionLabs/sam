@@ -300,6 +300,65 @@ export function deleteLink(root:string,id:string):boolean{
   return result.changes>0;
  }finally{db.close();}
 }
+function normalizeLinkId(id:string):string{
+ return id.toLowerCase().replace(/[^a-z0-9]+/g,"");
+}
+function describeLinkGroup(g:LinkGroup):string{
+ return g.id+" (name \""+g.name+"\", "+g.members.length+" members)";
+}
+/** The link gate for the links delete door
+ *  (refusal-class sweep, 2026-11-28): every registry's
+ *  remove and revoke door now reads its registry through
+ *  a fold-corrected ONE source, but CLI `links delete
+ *  <id>` rode deleteLink alone and carried no
+ *  description, so an unknown id - or a real id typed
+ *  folded (upper-case, or without its hyphens, the two
+ *  ways a UUID gets copied out of a `links list`) -
+ *  silently returned {deleted:false}, naming nothing, at
+ *  the door that removes the ONLY bridge between
+ *  profiles: a delete the owner believes landed leaves
+ *  the link in force (two profiles keep sharing one
+ *  memory level the owner thinks is closed), and one
+ *  that never existed read exactly the same. One shape
+ *  differs from the revoke doors gated before it: a
+ *  delete REMOVES the row, so an already-deleted id
+ *  leaves no record and cannot be distinguished from
+ *  never-existed - the refusal names the current
+ *  registry either way, and a repeat delete is loud
+ *  instead of a silent false. Links carry no human name
+ *  of their own beyond the group's label: the id IS the
+ *  key, so the registry this door names is the link
+ *  groups themselves, each described ONLY by id, name,
+ *  and member COUNT - a group's member list is scoping
+ *  data and never enters a refusal, this module's own
+ *  failure discipline. linkDeleteBlocker is now the ONE
+ *  source over the link registry alone for this door
+ *  (an exact live id reads no blocker; anything else
+ *  refuses with the value echoed, the link groups named
+ *  as the registry, and a fold correction when exactly
+ *  one link id matches folded for case and separators
+ *  via normalizeLinkId); findLink resolves a live exact
+ *  id or throws it, and the CLI delete door resolves
+ *  through findLink before anything is deleted.
+ *  deleteLink keeps its boolean contract for internal
+ *  callers - the store seam stays permissive by design. */
+export function linkDeleteBlocker(root:string,id:string):string|null{
+ const items=links(root);
+ const exact=items.find(g=>g.id===id);
+ if(exact)return null;
+ const registry=items.length?items.map(describeLinkGroup).join(", "):"none recorded";
+ const target=normalizeLinkId(id??"");
+ const matches=target?items.filter(g=>normalizeLinkId(g.id)===target):[];
+ const fix=matches.length===1?matches[0]:null;
+ return "Link not found: \""+id+"\". Link groups: "+registry+(fix?". Did you mean \""+fix.id+"\"?":"");
+}
+export function findLink(root:string,id:string):LinkGroup{
+ const blocker=linkDeleteBlocker(root,id);
+ if(blocker)throw new Error(blocker);
+ const found=links(root).find(g=>g.id===id);
+ if(!found)throw new Error(linkDeleteBlocker(root,id)??"Link not found: \""+id+"\"");
+ return found;
+}
 // The scopes one actor may read: its own level plus every link it belongs to.
 // The core actor "sam" owns the core level. A named profile NEVER sees the
 // core, and never sees another profile's private scope, linked or not.
