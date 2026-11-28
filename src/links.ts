@@ -359,6 +359,53 @@ export function findLink(root:string,id:string):LinkGroup{
  if(!found)throw new Error(linkDeleteBlocker(root,id)??"Link not found: \""+id+"\"");
  return found;
 }
+/** The link gate for the links member doors
+ *  (refusal-class sweep, 2026-11-28): the delete door on
+ *  this registry reads the registry through findLink, but
+ *  CLI `links add <id> <member>` and `links remove <id>
+ *  <member>` rode addLinkMember / removeLinkMember
+ *  directly with a raw id, so an unknown or folded id died
+ *  on the bare "Link not found" - no registry, no fold
+ *  correction - at the doors that change WHO shares the
+ *  one memory level. The remove door was worse: it never
+ *  validated the member at all, so removing a profile that
+ *  is not in the group (an unknown name, or a real member
+ *  typed folded) silently returned the group unchanged -
+ *  a removal the owner believes landed leaves that
+ *  profile still linked, and a folded real member read
+ *  exactly the same as a removed one. Both CLI doors now
+ *  resolve the id through findLink (linkDeleteBlocker,
+ *  the ONE source over the link registry) before anything
+ *  changes, and the remove door additionally resolves the
+ *  member through linkMemberRemoveBlocker, the ONE source
+ *  over THIS group's membership for this door: an exact
+ *  member reads no blocker; anything else refuses with
+ *  the value echoed and the group described ONLY by id,
+ *  name, and member count (describeLinkGroup - the delete
+ *  door's discipline: a group's member list is scoping
+ *  data and never enters a refusal beyond the one fold
+ *  correction, when exactly one member matches folded for
+ *  case and separators via normalizeLinkProfileName).
+ *  findLinkMemberToRemove resolves the group and member
+ *  or throws. addLinkMember / removeLinkMember keep their
+ *  contracts for internal callers (their store tests pin
+ *  the bare "Link not found" throw) - the store seam
+ *  stays permissive by design. */
+export function linkMemberRemoveBlocker(root:string,id:string,member:string):string|null{
+ const group=links(root).find(g=>g.id===id);
+ if(!group)return linkDeleteBlocker(root,id);
+ if(group.members.includes(member))return null;
+ const target=normalizeLinkProfileName(member??"");
+ const matches=target?group.members.filter(m=>normalizeLinkProfileName(m)===target):[];
+ const fix=matches.length===1?matches[0]:null;
+ return "Profile \""+member+"\" is not a member of link "+describeLinkGroup(group)+(fix?". Did you mean \""+fix+"\"?":"");
+}
+export function findLinkMemberToRemove(root:string,id:string,member:string):{group:LinkGroup;member:string}{
+ const group=findLink(root,id);
+ const blocker=linkMemberRemoveBlocker(root,group.id,member);
+ if(blocker)throw new Error(blocker);
+ return {group,member};
+}
 // The scopes one actor may read: its own level plus every link it belongs to.
 // The core actor "sam" owns the core level. A named profile NEVER sees the
 // core, and never sees another profile's private scope, linked or not.
