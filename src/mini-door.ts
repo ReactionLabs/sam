@@ -300,9 +300,11 @@ function foldDoorName(name:string):string{
  *  dynamic per install, so the exactly-one-match rule is
  *  what keeps a correction unambiguous. issueDoorKey throws
  *  it before any key is generated or any door row written.
- *  disableDoor stays permissive by design (an unknown name
- *  is a no-op false; it issues nothing). Null means the
- *  name can be issued a door. */
+ *  disableDoor keeps its boolean contract for internal
+ *  callers (an unknown name is a no-op false); the CLI
+ *  door-off door reads the issued-doors registry through
+ *  doorOffBlocker below before it calls it. Null means
+ *  the name can be issued a door. */
 export function miniDoorBlocker(root:string,value:unknown):string|null{
   const names=["sam",...minis(root).map(m=>m.name)];
   if(typeof value==="string"&&names.includes(value))return null;
@@ -353,6 +355,67 @@ export function disableDoor(root:string,miniName:string):boolean{
     db.prepare("UPDATE mini_doors SET data = ? WHERE mini = ?").run(JSON.stringify(door),miniName);
     return true;
   }finally{db.close();}
+}
+/** How one issued door is named in a door-off refusal:
+ *  its mini name and its enabled state ONLY. A door's
+ *  key hash is the bearer secret itself and never
+ *  enters a refusal. */
+export function describeDoorState(door:Door):string{
+  return door.mini+" ("+(door.enabled?"enabled":"disabled")+")";
+}
+/** The ONE source carrying the door-off refusal
+ *  (refusal-class sweep, 2026-11-28): the CLI `minis
+ *  door-off <name>` door rode disableDoor alone, so an
+ *  unknown name - or a real mini's name typed folded
+ *  ("SAM", "Second Shift") - silently returned
+ *  {disabled:false} with exit 0, naming nothing, at
+ *  the door that CLOSES a bearer-token web door: a
+ *  door-off the owner believes landed leaves the door
+ *  resolving, and a name with no door issued, and a
+ *  door already disabled, all read exactly the same
+ *  false. The registry for THIS door is the issued
+ *  doors alone - miniDoorBlocker is not its source:
+ *  its registry is door NAMES (sam + the minis, door
+ *  or no door), and a name with no door issued must
+ *  not read as disablable. An exact name carrying an
+ *  enabled door reads no blocker; an exact name whose
+ *  door is already disabled refuses naming that state;
+ *  an exact valid door name with no door issued
+ *  refuses naming that; anything else refuses with
+ *  the value echoed, the issued doors named as the
+ *  registry (name and state only, via
+ *  describeDoorState), and a fold correction when
+ *  exactly one issued door's name matches folded for
+ *  case and separators. Null means the name carries
+ *  an enabled door that can be disabled. */
+export function doorOffBlocker(root:string,value:unknown):string|null{
+  const doors=load(root).doors;
+  const registry=doors.length?doors.map(describeDoorState).join(", "):"none issued";
+  if(typeof value==="string"){
+    const door=doors.find(d=>d.mini===value);
+    if(door){
+      if(door.enabled)return null;
+      return "Door for \""+value+"\" is already disabled. Doors: "+registry;
+    }
+    const names=["sam",...minis(root).map(m=>m.name)];
+    if(names.includes(value))return "No door issued for \""+value+"\" - nothing to disable. Doors: "+registry;
+  }
+  const target=typeof value==="string"?foldDoorName(value):"";
+  const matches=target?doors.filter(d=>foldDoorName(d.mini)===target):[];
+  const fix=matches.length===1?matches[0]!.mini:null;
+  return "Unknown door \""+String(value)+"\". Doors: "+registry+(fix?". Did you mean \""+fix+"\"?":"");
+}
+/** Resolve a door-off target: the exact name of an
+ *  issued, still-enabled door, or throw doorOffBlocker.
+ *  The CLI door-off door resolves through here before
+ *  anything is disabled and disables by the resolved
+ *  name; disableDoor keeps its boolean contract for
+ *  internal callers - the store seam stays permissive
+ *  by design. */
+export function findDoorToDisable(root:string,value:unknown):string{
+  const blocker=doorOffBlocker(root,value);
+  if(blocker)throw new Error(blocker);
+  return value as string;
 }
 export function doorEnabled(root:string,miniName:string):boolean{return load(root).doors.some(d=>d.mini===miniName&&doorLive(d));}
 function keyShapeOk(key:string):boolean{return /^[0-9a-f]{32}$/.test(key)||/^[0-9a-f]{64}$/.test(key);}
