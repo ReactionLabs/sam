@@ -311,6 +311,49 @@ export function findParallelJob(root: string, id: string): ParallelJob {
   if (!found) throw new Error(parallelJobBlocker(root, id) ?? "Unknown parallel job \"" + id + "\"");
   return found;
 }
+/** The parallel gate for the parallel push door
+ *  (refusal-class sweep, 2026-11-29): CLI `parallel push
+ *  <jobId>` rode proposeParallelPush with a raw id, and
+ *  that function resolves it through getParallelJob and
+ *  dies on the bare "Unknown parallel job: X", naming no
+ *  registry and offering no fold correction, at the door
+ *  the owner uses to propose pushing a finished job's
+ *  sam/par-* branch (the proposal rides the ONE gate).
+ *  Its siblings were gated first (coding push, engine
+ *  push) and the show door above carries its own gate;
+ *  this is the push door's. parallelPushBlocker is the
+ *  ONE source over the parallel job registry for this
+ *  door: an exact id in ANY state reads no blocker
+ *  (resolution is not a state judgment -
+ *  proposeParallelPush's own finished-job-with-a-branch
+ *  check stays the ONE source for whether a resolved job
+ *  can be proposed); anything else refuses with the value
+ *  echoed and the jobs named as the registry, each
+ *  described ONLY by id, actor, and status via
+ *  describeParallelJob - a job's spec, title, slice
+ *  tasks, and result never enter a refusal - plus a fold
+ *  correction when exactly one job id matches folded for
+ *  case and separators via normalizeParallelJobId.
+ *  findParallelJobForPush resolves an exact id or throws
+ *  the blocker, and the CLI door rides the resolved
+ *  canonical id into proposeParallelPush.
+ *  proposeParallelPush keeps its contract for internal
+ *  callers (the chat tool rides it directly) - the seam
+ *  stays as it is by design. */
+export function parallelPushBlocker(root: string, value: unknown): string | null {
+  const items = listParallelJobs(root);
+  if (typeof value === "string" && items.some(j => j.id === value)) return null;
+  const registry = items.length ? items.map(describeParallelJob).join(", ") : "none";
+  const target = typeof value === "string" ? normalizeParallelJobId(value) : "";
+  const matches = target ? items.filter(j => normalizeParallelJobId(j.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown parallel job \"" + String(value) + "\". Parallel jobs: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function findParallelJobForPush(root: string, id: string): ParallelJob {
+  const found = getParallelJob(root, id);
+  if (found) return found;
+  throw new Error(parallelPushBlocker(root, id) ?? "Unknown parallel job \"" + id + "\"");
+}
 function insertParallelJob(root: string, item: ParallelJob): void {
   const db = openParallelGuarded(root, "write");
   try { db.prepare("INSERT INTO parallel_jobs (id, data) VALUES (?, ?)").run(item.id, JSON.stringify(item)); }
