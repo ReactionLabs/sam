@@ -325,6 +325,58 @@ export function listDelegations(root: string): Delegation[] { return readAll(roo
 export function getDelegation(root: string, id: string): Delegation | null {
   return readAll(root).find(d => d.id === id || d.actionId === id) ?? null;
 }
+function normalizeDelegationId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+function describeDelegation(d: Delegation): string {
+  return d.id + " (actor \"" + d.actor + "\", status \"" + d.status + "\")";
+}
+/** The delegation gate for the delegate status door
+ *  (refusal-class sweep, 2026-11-28): CLI `delegate status
+ *  <id>` rode getDelegation directly with a raw id, so an
+ *  unknown id - or a real delegation id typed folded
+ *  (upper-case, or without its hyphens) - died on the bare
+ *  "Unknown delegation: X", echoing the value but naming no
+ *  registry and offering no fold correction, at the door
+ *  the owner uses to read back a delegated coding job.
+ *  delegationStatusBlocker is the ONE source over the
+ *  delegation registry for this door: an exact delegation
+ *  id OR an exact actionId (the approval card that proposed
+ *  the job - getDelegation's own second lookup, a working
+ *  door this gate must not break) in ANY state reads no
+ *  blocker (status is a pure read, and a failed or
+ *  cancelled job stays inspectable - the parallel show /
+ *  orchestrate show lesson); anything else refuses with
+ *  the value echoed and the delegations named as the
+ *  registry, each described ONLY by id, actor, and status
+ *  via describeDelegation - a job's prompt, repo, branch,
+ *  and summary are the owner's words and never enter a
+ *  refusal - plus a fold correction when exactly one
+ *  delegation matches folded for case and separators on
+ *  its id or its actionId via normalizeDelegationId,
+ *  suggesting the canonical delegation id.
+ *  findDelegationForStatus resolves an exact id or
+ *  actionId or throws the blocker. The blocker reads
+ *  through listDelegations, this module's registry read.
+ *  getDelegation keeps its null contract for internal
+ *  callers - the seam stays as it is by design. */
+export function delegationStatusBlocker(root: string, id: string): string | null {
+  const items = listDelegations(root);
+  const exact = items.find(d => d.id === id || d.actionId === id);
+  if (exact) return null;
+  const registry = items.length ? items.map(describeDelegation).join(", ") : "none";
+  const target = normalizeDelegationId(id ?? "");
+  const matches = target ? items.filter(d => normalizeDelegationId(d.id) === target || (d.actionId !== null && normalizeDelegationId(d.actionId) === target)) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown delegation \"" + id + "\". Delegations: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function findDelegationForStatus(root: string, id: string): Delegation {
+  const blocker = delegationStatusBlocker(root, id);
+  if (blocker) throw new Error(blocker);
+  const found = getDelegation(root, id);
+  if (!found) throw new Error(delegationStatusBlocker(root, id) ?? "Unknown delegation \"" + id + "\"");
+  return found;
+}
 function put(root: string, job: Delegation): void {
   const db = openDelegationsStore(root);
   try {
