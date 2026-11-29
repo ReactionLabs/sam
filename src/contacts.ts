@@ -382,31 +382,39 @@ export function removeContact(root: string, name: string): boolean {
 export function foldContactName(value: string): string {
   return (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
-/** The ONE source for why the Address Book remove door
- *  cannot name this contact: a contact name is a registry
- *  name a person types at the CLI `contacts remove` door,
- *  and that door rode removeContact alone - no description
- *  at all - so an unknown name, or one typed without its
- *  separator ("JohnnyDavis" for the slug johnny-davis),
- *  silently returned {removed:false}, naming nothing, and
- *  at the door that deletes a person's Address Book entry
- *  (their permission note, their no-drafts mark, their
- *  facts) the owner could not tell a fold or a typo from a
- *  genuinely absent person, even though every sibling
- *  registry's remove door (channels, heartbeats, vault,
- *  minis, team members) reads its registry through a
- *  fold-corrected ONE source. Contacts are keyed by slug:
+/** The ONE source for why an Address Book door cannot
+ *  name this contact: a contact name is a registry name a
+ *  person types at the CLI contacts doors, and the remove
+ *  door rode removeContact alone - no description at all -
+ *  so an unknown name, or one typed without its separator
+ *  ("JohnnyDavis" for the slug johnny-davis), silently
+ *  returned {removed:false}, naming nothing, and at the
+ *  door that deletes a person's Address Book entry (their
+ *  permission note, their no-drafts mark, their facts)
+ *  the owner could not tell a fold or a typo from a
+ *  genuinely absent person; and the show door rode
+ *  getContact raw, so the same wrong names printed a bare
+ *  null and exited 0, at the door the owner uses to read
+ *  back one person's entry. Contacts are keyed by slug:
  *  a value whose slug (contactSlug, the door's own rule)
  *  names a registered contact reads no blocker. Anything
  *  else is refused with the value echoed, the registered
- *  contacts named by slug as the registry, and, when
- *  exactly one contact slug matches the bad value folded
- *  for case and separators, that correction. findContact
- *  throws this before anything is removed. removeContact
- *  keeps its boolean contract (false on a miss) for
- *  internal callers - the store seam stays permissive by
- *  design. Null means the contact can be named. */
-export function contactRemoveBlocker(root: string, name: string): string | null {
+ *  contacts named by slug as the registry (a contact's
+ *  note, email, phone, handles, and facts never enter a
+ *  refusal), and, when exactly one contact slug matches
+ *  the bad value folded for case and separators, that
+ *  correction. contactRegistryBlocker is the ONE source
+ *  over the Address Book registry for both doors, so
+ *  they can never drift; contactRemoveBlocker and
+ *  contactShowBlocker are its per-door names, findContact
+ *  throws the remove door's blocker before anything is
+ *  removed, and findContactForShow throws the show door's
+ *  before anything is read back. removeContact keeps its
+ *  boolean contract (false on a miss) and getContact its
+ *  null contract for internal callers - the store seam
+ *  stays permissive by design. Null means the contact can
+ *  be named. */
+function contactRegistryBlocker(root: string, name: string): string | null {
   const known = listContacts(root);
   const slug = contactSlug(name ?? "");
   if (slug && known.some(c => c.name === slug)) return null;
@@ -417,9 +425,20 @@ export function contactRemoveBlocker(root: string, name: string): string | null 
   return "Contact not found: \"" + String(name) + "\". Contacts: " + registry
     + (fix ? ". Did you mean \"" + fix.name + "\"?" : "");
 }
+export function contactRemoveBlocker(root: string, name: string): string | null {
+  return contactRegistryBlocker(root, name);
+}
 export function findContact(root: string, name: string): Contact {
   const found = getContact(root, name);
   if (!found) throw new Error(contactRemoveBlocker(root, name) ?? ("Contact not found: " + name));
+  return found;
+}
+export function contactShowBlocker(root: string, name: string): string | null {
+  return contactRegistryBlocker(root, name);
+}
+export function findContactForShow(root: string, name: string): Contact {
+  const found = getContact(root, name);
+  if (!found) throw new Error(contactShowBlocker(root, name) ?? ("Contact not found: " + name));
   return found;
 }
 // The ONE writers for the contact ledger lines: an add, an
