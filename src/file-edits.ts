@@ -172,6 +172,42 @@ export function editReviewAiBlocker(root:string,value:unknown):string|null {
 export function findEditProposalForReviewAi(root:string,id:string):EditProposalSummary {
   return findEditProposalInRegistry(root,id,editReviewAiBlocker);
 }
+/** The edit proposal gate for the edit reject door
+ *  (refusal-class sweep, 2026-11-29): CLI `edit reject
+ *  <id>` rode rejectEdit -> inspectProposal with a raw id,
+ *  so an unknown well-formed UUID died on a raw filesystem
+ *  ENOENT leaking the workspace path, and a real proposal
+ *  id typed folded (upper-case) died on the bare "Invalid
+ *  proposal ID", naming no registry and offering no fold
+ *  correction, at the door the owner uses to discard a
+ *  proposed replacement without modifying its target.
+ *  editRejectBlocker is the ONE source over the edit
+ *  proposal registry for this door; it shares the review
+ *  doors' registry logic through
+ *  editProposalRegistryBlocker so all three edit doors can
+ *  never drift: an exact id reads no blocker (the gate is
+ *  resolution only - rejectEdit's own act of discarding
+ *  the proposal stays the ONE source for the reject
+ *  itself, and the target file is never touched by either
+ *  the gate or the reject); anything else refuses with the
+ *  value echoed and the edit proposals named as the
+ *  registry, each described ONLY by id and target path via
+ *  describeEditProposal - a proposal's replacement content
+ *  and digest never enter a refusal - plus a fold
+ *  correction when exactly one proposal id matches folded
+ *  for case and separators via normalizeEditProposalId.
+ *  findEditProposalForReject resolves an exact id or throws
+ *  the blocker, and the CLI door rides the resolved
+ *  canonical id into rejectEdit. inspectProposal and
+ *  rejectEdit keep their bare contracts for internal
+ *  callers (apply rides inspectProposal's seam directly) -
+ *  the seam stays as it is by design. */
+export function editRejectBlocker(root:string,value:unknown):string|null {
+  return editProposalRegistryBlocker(root,value);
+}
+export function findEditProposalForReject(root:string,id:string):EditProposalSummary {
+  return findEditProposalInRegistry(root,id,editRejectBlocker);
+}
 export function rejectEdit(root:string,id:string) {
   const inspected=inspectProposal(root,id);
   unlinkSync(inspected.file);

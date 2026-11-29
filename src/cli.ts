@@ -10,7 +10,7 @@ import { OpenAICompatibleProvider } from "./openai-compatible.js";
 import { withIdentity } from "./identity.js";
 import { inspectDirectory } from "./local-inspection.js";
 import { inspectGitWorkspace } from "./git-inspection.js";
-import { proposeEdit, applyEdit, rejectEdit, findEditProposalForReview, findEditProposalForReviewAi } from "./file-edits.js";
+import { proposeEdit, applyEdit, rejectEdit, findEditProposalForReview, findEditProposalForReviewAi, findEditProposalForReject } from "./file-edits.js";
 import { reviewEdit } from "./edit-review.js";
 import { reviewEditWithAi } from "./ai-edit-review.js";
 import { requestTestRun, executeApprovedTestRun, executionAuditFailedHistoryScorecardText } from "./approved-test-runner.js";
@@ -245,8 +245,8 @@ edits.command("review-ai").argument("<id>").description("Independent advisory AI
     const provider=new OpenAICompatibleProvider(endpoint,key,seconds*1000);
     output(await reviewEditWithAi(program.opts().workspace,resolved.id,model,provider));
   });
-edits.command("reject").argument("<id>").description("Discard proposal without modifying target")
-  .action((id:string)=>output(rejectEdit(program.opts().workspace,id)));
+edits.command("reject").argument("<id>").description("Discard proposal without modifying target; the id must name an edit proposal exactly (an unknown or folded id - upper-case or without its hyphens - refuses before anything is discarded, naming the edit proposals with a fold correction when exactly one matches)")
+  .action((id:string)=>{const root=program.opts().workspace as string;output(rejectEdit(root,findEditProposalForReject(root,id).id));});
 edits.command("apply").requiredOption("--id <uuid>","Proposal ID")
   .requiredOption("--confirm <sha256>","Exact digest printed by edit propose")
   .action((options:{id:string;confirm:string})=>output(applyEdit(program.opts().workspace,options.id,options.confirm)));
