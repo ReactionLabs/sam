@@ -542,7 +542,7 @@ function describeChat(c: ChatRecord): string {
  *  found" contract for internal callers (every turn's
  *  context assembly rides it) and get keeps its null
  *  contract - the seam stays as it is by design. */
-export function chatShowBlocker(root: string, value: unknown): string | null {
+function chatRegistryBlocker(root: string, value: unknown): string | null {
   const db = new ChatStore(root);
   let items: ChatRecord[];
   try { items = db.list({ includeArchived: true }); } finally { db.close(); }
@@ -553,13 +553,45 @@ export function chatShowBlocker(root: string, value: unknown): string | null {
   const fix = matches.length === 1 ? matches[0] : null;
   return "Unknown chat \"" + String(value) + "\". Chats: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
 }
-export function findChatForShow(root: string, id: string): ChatRecord {
+function findChatInRegistry(root: string, id: string, blocker: (root: string, value: unknown) => string | null): ChatRecord {
   const db = new ChatStore(root);
   try {
     const found = db.get(id);
     if (found) return found;
   } finally { db.close(); }
-  throw new Error(chatShowBlocker(root, id) ?? "Unknown chat \"" + id + "\"");
+  throw new Error(blocker(root, id) ?? "Unknown chat \"" + id + "\"");
+}
+export function chatShowBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForShow(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatShowBlocker);
+}
+/** The chat gate for the chats read door (refusal-class
+ *  sweep, 2026-11-29): CLI `chats read <id>` rode chatView
+ *  in cli-views.ts, which passed the raw id straight into
+ *  ChatStore.messages, so an unknown or folded id died on
+ *  the same bare "Chat not found" as show did before its
+ *  gate, at the door the owner uses to read back one
+ *  conversation WITH its action cards. chatReadBlocker is
+ *  the ONE source over the chat registry for this door; it
+ *  shares the show door's registry logic through
+ *  chatRegistryBlocker so the two pure-read doors can never
+ *  drift: an exact id in ANY state reads no blocker (an
+ *  archived chat stays inspectable); anything else refuses
+ *  with the value echoed and the chats named as the
+ *  registry, described ONLY by id, profile, and state via
+ *  describeChat, plus the fold correction. findChatForRead
+ *  resolves an exact id or throws the blocker, and chatView
+ *  rides the resolved canonical id into both
+ *  ChatStore.messages and its actions filter.
+ *  ChatStore.messages and get keep their contracts for
+ *  internal callers, exactly as under the show gate. */
+export function chatReadBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForRead(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatReadBlocker);
 }
 
 export function chatEventProfileBlocker(root: string, profile: string): string | null {

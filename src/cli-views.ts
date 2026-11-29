@@ -1,4 +1,4 @@
-import { ChatStore } from "./chats.js";
+import { ChatStore, findChatForRead } from "./chats.js";
 import { listActions, type ActionProposal } from "./actions.js";
 import { readActivity, type ActivityLine } from "./activity.js";
 import { buildStatusPayload } from "./status.js";
@@ -18,8 +18,14 @@ export function actionsView(root: string, opts: { pending?: boolean; chat?: stri
   return items;
 }
 export function chatView(root: string, chatId: string): { messages: unknown; actions: ActionProposal[] } {
+  // The read door resolves through the chat registry's ONE
+  // source (findChatForRead) before anything is read back:
+  // an unknown or folded id refuses naming the registry
+  // instead of dying on ChatStore.messages' bare contract,
+  // which stays exactly as it is for internal callers.
+  const resolved = findChatForRead(root, chatId);
   const db = new ChatStore(root);
-  try { return { messages: db.messages(chatId), actions: listActions(root).filter(a => a.chatId === chatId) }; }
+  try { return { messages: db.messages(resolved.id), actions: listActions(root).filter(a => a.chatId === resolved.id) }; }
   finally { db.close(); }
 }
 export function turnActions(root: string, chatId: string, sinceISO: string): ActionProposal[] {
