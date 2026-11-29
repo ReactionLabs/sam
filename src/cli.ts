@@ -85,7 +85,7 @@ import { OperativeRegistry, operativeStateBlocker, type OperativeState } from ".
 import { cancelSubagent, findSubagentForStatus, findSubagentToCancel, getSubagent, listSubagents, smallSpawnPool, spawnSubagent, subagentProfileBlocker, subagentScorecardText, subagentToolBlocker, withSpawnPool } from "./subagents.js";
 import { errorReason } from "./error-reason.js";
 import { findOrchestrationJob, listJobs, listLanes, orchestrate, orchestrationFailedHistoryScorecardText, orchestrationProfileBlocker, orchestrationScorecardText, planJob, remainingPool } from "./orchestration.js";
-import { cancelDelegation, delegateHistoryScorecardText, delegateProfileBlocker, delegationStatusBlocker, findDelegationForStatus, getDelegation, listDelegations, operativeLiveness, proposeDelegation } from "./coding-operatives.js";
+import { cancelDelegation, delegateHistoryScorecardText, delegateProfileBlocker, delegationCancelBlocker, delegationStatusBlocker, findDelegationForCancel, findDelegationForStatus, getDelegation, listDelegations, operativeLiveness, proposeDelegation } from "./coding-operatives.js";
 import { AssignmentLeases } from "./assignment-leases.js";
 import { parseSamConfig, configReadiness } from "./config.js";
 import { CONFIG_SECTIONS, configSectionBlocker, configSections, configWizardHistoryScorecardText, detectSetup, readSetupRecord, runConfigWizard, setupHistoryScorecardText, verifyAndSaveSetup, verifyModel } from "./config-wizard.js";
@@ -1155,9 +1155,10 @@ delegateCmd.command("status").argument("[id]").description("One delegation, or e
   output(findDelegationForStatus(root,id));
 });
 delegateCmd.command("history").description("Delegate history as plain text with no clock reading - verdict, the proposed count, the done count, the failed count, the cancelled count, the output-line count, the distinct-delegation count as a number only, and the total (never a stamp, an actor, a delegation id, an adapter, a branch, a prompt, output text, or a verbatim summary), the trending surface a daily script job P3-diffs, so a quiet day stays silent and a failed delegation or a malformed line is the news (this is the sam-delegate-history script job's stdout; a pure read over the same activity ledger the delegation seams ledger: creates nothing, proposes nothing, runs nothing, opens no store; exits 0 always, the verdict lives in the text)").action(()=>output(delegateHistoryScorecardText(program.opts().workspace)));
-delegateCmd.command("cancel").argument("<id>").description("Cancel a pending card or kill a running operative. Nothing is pushed").action(async(id:string)=>{
+delegateCmd.command("cancel").argument("<id>").description("Cancel a pending card or kill a running operative. Nothing is pushed. The id must be an exact delegation id or its exact action id (an unknown or folded id refuses before anything is decided or cancelled, naming the delegations with a fold correction when exactly one matches)").action(async(id:string)=>{
   const root=program.opts().workspace as string;
-  const current=getDelegation(root,id);if(!current)throw new Error("Unknown delegation: "+id);
+  const blocker=delegationCancelBlocker(root,id);if(blocker)throw new Error(blocker);
+  const current=findDelegationForCancel(root,id);
   if(current.status==="pending"&&current.actionId){try{await decideAction(root,current.actionId,false);}catch{/* the card may already have been decided */}}
   output(cancelDelegation(root,current.id));
 });

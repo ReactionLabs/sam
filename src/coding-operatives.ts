@@ -377,6 +377,58 @@ export function findDelegationForStatus(root: string, id: string): Delegation {
   if (!found) throw new Error(delegationStatusBlocker(root, id) ?? "Unknown delegation \"" + id + "\"");
   return found;
 }
+/** The delegation gate for the delegate cancel door
+ *  (refusal-class sweep, 2026-11-28): CLI `delegate cancel
+ *  <id>` rode getDelegation directly with a raw id in the
+ *  CLI door itself, so an unknown id - or a real delegation
+ *  id typed folded (upper-case, or without its hyphens) -
+ *  died on the bare "Unknown delegation: X", echoing the
+ *  value but naming no registry and offering no fold
+ *  correction, at the door the owner uses to cancel a
+ *  pending card or kill a running operative - a
+ *  consequential door, where a mistyped id that fails to
+ *  cancel is worse than a read that fails.
+ *  delegationCancelBlocker is the ONE source over the
+ *  delegation registry for this door: an exact delegation
+ *  id OR an exact actionId (the approval card that proposed
+ *  the job - getDelegation's own second lookup, and the
+ *  cancel door's own working path: it decides the pending
+ *  card by that actionId before cancelling) reads no
+ *  blocker; anything else refuses with the value echoed and
+ *  the delegations named as the registry, each described
+ *  ONLY by id, actor, and status via describeDelegation -
+ *  a job's prompt, repo, branch, and summary are the
+ *  owner's words and never enter a refusal - plus a fold
+ *  correction when exactly one delegation matches folded
+ *  for case and separators on its id or its actionId via
+ *  normalizeDelegationId, suggesting the canonical
+ *  delegation id. The gate is resolution only:
+ *  cancelDelegation's own "Delegation is already <status>"
+ *  line stays the ONE source for the terminal-state
+ *  refusal, and the CLI door cancels by the resolved
+ *  canonical id. findDelegationForCancel resolves an exact
+ *  id or actionId or throws the blocker. The blocker reads
+ *  through listDelegations, this module's registry read.
+ *  getDelegation and cancelDelegation keep their contracts
+ *  for internal callers - the seam stays as it is by
+ *  design. */
+export function delegationCancelBlocker(root: string, id: string): string | null {
+  const items = listDelegations(root);
+  const exact = items.find(d => d.id === id || d.actionId === id);
+  if (exact) return null;
+  const registry = items.length ? items.map(describeDelegation).join(", ") : "none";
+  const target = normalizeDelegationId(id ?? "");
+  const matches = target ? items.filter(d => normalizeDelegationId(d.id) === target || (d.actionId !== null && normalizeDelegationId(d.actionId) === target)) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown delegation \"" + id + "\". Delegations: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function findDelegationForCancel(root: string, id: string): Delegation {
+  const blocker = delegationCancelBlocker(root, id);
+  if (blocker) throw new Error(blocker);
+  const found = getDelegation(root, id);
+  if (!found) throw new Error(delegationCancelBlocker(root, id) ?? "Unknown delegation \"" + id + "\"");
+  return found;
+}
 function put(root: string, job: Delegation): void {
   const db = openDelegationsStore(root);
   try {
