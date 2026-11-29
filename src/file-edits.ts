@@ -109,7 +109,8 @@ function describeEditProposal(p:EditProposalSummary):string {
  *  an exact id or throws the blocker, and the CLI door rides
  *  the resolved canonical id into reviewEdit. inspectProposal
  *  keeps its bare contracts for internal callers (review-ai's
- *  deterministic pass, reject, and apply ride it directly) -
+ *  deterministic pass and reject ride it directly once their
+ *  doors have resolved; apply resolves through its own gate) -
  *  the seam stays as it is by design. */
 function editProposalRegistryBlocker(root:string,value:unknown):string|null {
   const items=listEditProposals(root);
@@ -163,9 +164,10 @@ export function findEditProposalForReview(root:string,id:string):EditProposalSum
  *  door rides the resolved canonical id into
  *  reviewEditWithAi. inspectProposal keeps its bare
  *  contracts for internal callers (reviewEditWithAi's own
- *  deterministic pass and stale re-checks, reject, and apply
- *  ride it directly once the door has resolved) - the seam
- *  stays as it is by design. */
+ *  deterministic pass and stale re-checks, and reject, ride
+ *  it directly once their doors have resolved; apply
+ *  resolves through its own gate) - the seam stays as it
+ *  is by design. */
 export function editReviewAiBlocker(root:string,value:unknown):string|null {
   return editProposalRegistryBlocker(root,value);
 }
@@ -200,13 +202,54 @@ export function findEditProposalForReviewAi(root:string,id:string):EditProposalS
  *  the blocker, and the CLI door rides the resolved
  *  canonical id into rejectEdit. inspectProposal and
  *  rejectEdit keep their bare contracts for internal
- *  callers (apply rides inspectProposal's seam directly) -
+ *  callers (apply resolves through its own gate below) -
  *  the seam stays as it is by design. */
 export function editRejectBlocker(root:string,value:unknown):string|null {
   return editProposalRegistryBlocker(root,value);
 }
 export function findEditProposalForReject(root:string,id:string):EditProposalSummary {
   return findEditProposalInRegistry(root,id,editRejectBlocker);
+}
+/** The edit proposal gate for the edit apply door
+ *  (refusal-class sweep, 2026-11-29): CLI `edit apply
+ *  --id <uuid> --confirm <sha256>` rode applyEdit with a
+ *  raw id, so an unknown well-formed UUID died on a raw
+ *  filesystem ENOENT leaking the workspace path, and a
+ *  real proposal id typed folded (upper-case) died on
+ *  the bare "Invalid proposal ID or digest" (applyEdit's
+ *  id regex is lower-case only and folds the id and
+ *  digest verdicts into one line), naming no registry
+ *  and offering no fold correction, at the door the
+ *  owner uses to land a reviewed replacement onto its
+ *  target - the one WRITING door in the edit family.
+ *  editApplyBlocker is the ONE source over the edit
+ *  proposal registry for this door; it shares the
+ *  sibling doors' registry logic through
+ *  editProposalRegistryBlocker so all four edit doors
+ *  can never drift: an exact id reads no blocker (the
+ *  gate is resolution only - applyEdit's own digest,
+ *  integrity, and staleness checks stay the ONE source
+ *  for whether a resolved proposal can be applied);
+ *  anything else refuses with the value echoed and the
+ *  edit proposals named as the registry, each described
+ *  ONLY by id and target path via describeEditProposal
+ *  - a proposal's replacement content and digest never
+ *  enter a refusal - plus a fold correction when exactly
+ *  one proposal id matches folded for case and
+ *  separators via normalizeEditProposalId.
+ *  findEditProposalForApply resolves an exact id or
+ *  throws the blocker, and the CLI door rides the
+ *  resolved canonical id into applyEdit. A refused
+ *  apply writes nothing and consumes nothing: the
+ *  target stays byte-identical and the proposal stays
+ *  pending. applyEdit keeps its bare contracts for
+ *  internal callers - the seam stays as it is by
+ *  design. */
+export function editApplyBlocker(root:string,value:unknown):string|null {
+  return editProposalRegistryBlocker(root,value);
+}
+export function findEditProposalForApply(root:string,id:string):EditProposalSummary {
+  return findEditProposalInRegistry(root,id,editApplyBlocker);
 }
 export function rejectEdit(root:string,id:string) {
   const inspected=inspectProposal(root,id);

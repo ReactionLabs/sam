@@ -10,7 +10,7 @@ import { OpenAICompatibleProvider } from "./openai-compatible.js";
 import { withIdentity } from "./identity.js";
 import { inspectDirectory } from "./local-inspection.js";
 import { inspectGitWorkspace } from "./git-inspection.js";
-import { proposeEdit, applyEdit, rejectEdit, findEditProposalForReview, findEditProposalForReviewAi, findEditProposalForReject } from "./file-edits.js";
+import { proposeEdit, applyEdit, rejectEdit, findEditProposalForReview, findEditProposalForReviewAi, findEditProposalForReject, findEditProposalForApply } from "./file-edits.js";
 import { reviewEdit } from "./edit-review.js";
 import { reviewEditWithAi } from "./ai-edit-review.js";
 import { requestTestRun, executeApprovedTestRun, executionAuditFailedHistoryScorecardText } from "./approved-test-runner.js";
@@ -247,9 +247,9 @@ edits.command("review-ai").argument("<id>").description("Independent advisory AI
   });
 edits.command("reject").argument("<id>").description("Discard proposal without modifying target; the id must name an edit proposal exactly (an unknown or folded id - upper-case or without its hyphens - refuses before anything is discarded, naming the edit proposals with a fold correction when exactly one matches)")
   .action((id:string)=>{const root=program.opts().workspace as string;output(rejectEdit(root,findEditProposalForReject(root,id).id));});
-edits.command("apply").requiredOption("--id <uuid>","Proposal ID")
+edits.command("apply").requiredOption("--id <uuid>","Proposal ID; the id must name an edit proposal exactly (an unknown or folded id - upper-case or without its hyphens - refuses before anything is written or consumed, naming the edit proposals with a fold correction when exactly one matches)")
   .requiredOption("--confirm <sha256>","Exact digest printed by edit propose")
-  .action((options:{id:string;confirm:string})=>output(applyEdit(program.opts().workspace,options.id,options.confirm)));
+  .action((options:{id:string;confirm:string})=>{const root=program.opts().workspace as string;output(applyEdit(root,findEditProposalForApply(root,options.id).id,options.confirm));});
 const testRuns=program.command("run").description("Explicitly approved local build/test only; executes trusted project code without OS sandbox");
 testRuns.command("request").requiredOption("--kind <build-or-test>","build or test").description("Request one approved build or test run; the kind must be a registered run kind (build or test - a folded kind refuses before anything is created, naming the kinds with the fold correction)")
   .action((options:{kind:string})=>output(requestTestRun(program.opts().workspace,options.kind)));
