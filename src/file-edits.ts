@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, realpathSync, writeFileSync, renameSync, unlinkSync, openSync, closeSync, mkdirSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, writeFileSync, renameSync, unlinkSync, openSync, closeSync, mkdirSync } from "node:fs";
 import { recordChange } from "./verification.js";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -57,6 +57,73 @@ export function inspectProposal(root:string,id:string) {
   const original=readEditableFile(root,proposal.path);
   const stale=hash(Buffer.from(original))!==proposal.originalHash;
   return {file,proposal,original,stale};
+}
+export type EditProposalSummary = { id:string; path?:string };
+/** The edit proposal registry: the .sam/edit-<id>.json files
+ *  proposeEdit writes. Only the id (from the file name) and the
+ *  target path (parsed defensively) are ever surfaced; a
+ *  proposal's replacement content and digest never leave the
+ *  store through this list. Unreadable or malformed files are
+ *  described by id alone rather than failing the listing. */
+export function listEditProposals(root:string):EditProposalSummary[] {
+  const dir=proposalDir(root);
+  const summaries:EditProposalSummary[]=[];
+  for(const name of readdirSync(dir)) {
+    const match=/^edit-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json$/.exec(name);
+    if(!match) continue;
+    let path:string|undefined;
+    try {
+      const parsed=JSON.parse(readFileSync(join(dir,name),"utf8")) as {path?:unknown};
+      if(typeof parsed.path==="string") path=parsed.path;
+    } catch { /* described by id alone */ }
+    summaries.push(path?{id:match[1],path}:{id:match[1]});
+  }
+  return summaries.sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
+}
+function normalizeEditProposalId(id:string):string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g,"");
+}
+function describeEditProposal(p:EditProposalSummary):string {
+  return p.path?p.id+" (path \""+p.path+"\")":p.id;
+}
+/** The edit proposal gate for the edit review door
+ *  (refusal-class sweep, 2026-11-29): CLI `edit review <id>`
+ *  rode reviewEdit -> inspectProposal with a raw id, so an
+ *  unknown well-formed UUID died on a raw filesystem ENOENT
+ *  leaking the workspace path, and a real proposal id typed
+ *  folded (upper-case) died on the bare "Invalid proposal ID"
+ *  (inspectProposal's regex is lower-case only), naming no
+ *  registry and offering no fold correction, at the door the
+ *  owner uses to review a proposed replacement before
+ *  deciding on it. editReviewBlocker is the ONE source over
+ *  the edit proposal registry for this door: an exact id
+ *  reads no blocker (review is a pure read; it never writes
+ *  the target); anything else refuses with the value echoed
+ *  and the edit proposals named as the registry, each
+ *  described ONLY by id and target path via
+ *  describeEditProposal - a proposal's replacement content
+ *  and digest are the owner's pending work and never enter a
+ *  refusal - plus a fold correction when exactly one proposal
+ *  id matches folded for case and separators via
+ *  normalizeEditProposalId. findEditProposalForReview resolves
+ *  an exact id or throws the blocker, and the CLI door rides
+ *  the resolved canonical id into reviewEdit. inspectProposal
+ *  keeps its bare contracts for internal callers (review-ai's
+ *  deterministic pass, reject, and apply ride it directly) -
+ *  the seam stays as it is by design. */
+export function editReviewBlocker(root:string,value:unknown):string|null {
+  const items=listEditProposals(root);
+  if(typeof value==="string" && items.some(p=>p.id===value)) return null;
+  const registry=items.length?items.map(describeEditProposal).join(", "):"none";
+  const target=typeof value==="string"?normalizeEditProposalId(value):"";
+  const matches=target?items.filter(p=>normalizeEditProposalId(p.id)===target):[];
+  const fix=matches.length===1?matches[0]:null;
+  return "Unknown edit proposal \""+String(value)+"\". Edit proposals: "+registry+(fix?". Did you mean \""+fix.id+"\"?":"");
+}
+export function findEditProposalForReview(root:string,id:string):EditProposalSummary {
+  const found=listEditProposals(root).find(p=>p.id===id);
+  if(found) return found;
+  throw new Error(editReviewBlocker(root,id)??"Unknown edit proposal \""+id+"\"");
 }
 export function rejectEdit(root:string,id:string) {
   const inspected=inspectProposal(root,id);

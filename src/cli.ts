@@ -10,7 +10,7 @@ import { OpenAICompatibleProvider } from "./openai-compatible.js";
 import { withIdentity } from "./identity.js";
 import { inspectDirectory } from "./local-inspection.js";
 import { inspectGitWorkspace } from "./git-inspection.js";
-import { proposeEdit, applyEdit, rejectEdit } from "./file-edits.js";
+import { proposeEdit, applyEdit, rejectEdit, findEditProposalForReview } from "./file-edits.js";
 import { reviewEdit } from "./edit-review.js";
 import { reviewEditWithAi } from "./ai-edit-review.js";
 import { requestTestRun, executeApprovedTestRun, executionAuditFailedHistoryScorecardText } from "./approved-test-runner.js";
@@ -227,8 +227,8 @@ edits.command("suggest").requiredOption("--path <relative>","Existing workspace 
     const provider=new OpenAICompatibleProvider(endpoint,key,seconds*1000);
     output(await proposeModelEdit(program.opts().workspace,options.path,options.instruction,model,provider));
   });
-edits.command("review").argument("<id>").description("Review bounded diff and deterministic findings; never writes target")
-  .action((id:string)=>output(reviewEdit(program.opts().workspace,id)));
+edits.command("review").argument("<id>").description("Review bounded diff and deterministic findings; never writes target; the id must name an edit proposal exactly (an unknown or folded id - upper-case or without its hyphens - refuses before anything is read back, naming the edit proposals with a fold correction when exactly one matches)")
+  .action((id:string)=>{const root=program.opts().workspace as string;output(reviewEdit(root,findEditProposalForReview(root,id).id));});
 edits.command("review-ai").argument("<id>").description("Independent advisory AI review; never applies edits")
   .requiredOption("--live","Explicitly allow one model API request (may incur charges)")
   .option("--model <id>","Reviewer model ID")
