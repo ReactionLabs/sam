@@ -512,6 +512,56 @@ export function teamEventKindBlocker(value: unknown): string | null {
  *  and its standing members, which are registered agents
  *  by the time they speak, and the orchestration lane's
  *  "sam"), so ChatStore.addEvent is NOT gated here. */
+function normalizeChatId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+function describeChat(c: ChatRecord): string {
+  return c.id + " (profile \"" + (c.agent_name ?? "sam") + "\", state \"" + (c.archived ? "archived" : "active") + "\")";
+}
+/** The chat gate for the chats show door (refusal-class
+ *  sweep, 2026-11-29): CLI `chats show <id>` rode
+ *  ChatStore.messages directly with a raw id, so an unknown
+ *  id - or a real chat id typed folded (upper-case, or
+ *  without its hyphens) - died on the bare "Chat not found",
+ *  echoing not even the value, naming no registry and
+ *  offering no fold correction, at the door the owner uses
+ *  to read back one conversation's messages. chatShowBlocker
+ *  is the ONE source over the chat registry for this door:
+ *  an exact id in ANY state reads no blocker (show is a pure
+ *  read, and an archived chat stays inspectable, so the
+ *  registry is list({includeArchived:true})); anything else
+ *  refuses with the value echoed and the chats named as the
+ *  registry, each described ONLY by id, profile, and state
+ *  via describeChat - a chat's title and message content are
+ *  the owner's words and never enter a refusal - plus a fold
+ *  correction when exactly one chat id matches folded for
+ *  case and separators via normalizeChatId. findChatForShow
+ *  resolves an exact id or throws the blocker, and the CLI
+ *  door rides the resolved canonical id into
+ *  ChatStore.messages. messages keeps its bare "Chat not
+ *  found" contract for internal callers (every turn's
+ *  context assembly rides it) and get keeps its null
+ *  contract - the seam stays as it is by design. */
+export function chatShowBlocker(root: string, value: unknown): string | null {
+  const db = new ChatStore(root);
+  let items: ChatRecord[];
+  try { items = db.list({ includeArchived: true }); } finally { db.close(); }
+  if (typeof value === "string" && items.some(c => c.id === value)) return null;
+  const registry = items.length ? items.map(describeChat).join(", ") : "none";
+  const target = typeof value === "string" ? normalizeChatId(value) : "";
+  const matches = target ? items.filter(c => normalizeChatId(c.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown chat \"" + String(value) + "\". Chats: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function findChatForShow(root: string, id: string): ChatRecord {
+  const db = new ChatStore(root);
+  try {
+    const found = db.get(id);
+    if (found) return found;
+  } finally { db.close(); }
+  throw new Error(chatShowBlocker(root, id) ?? "Unknown chat \"" + id + "\"");
+}
+
 export function chatEventProfileBlocker(root: string, profile: string): string | null {
   const db = new ChatStore(root);
   let names: string[];
