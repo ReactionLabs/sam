@@ -594,6 +594,49 @@ export function findChatForRead(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatReadBlocker);
 }
 
+/** The chat gate for the chats resume door (refusal-class
+ *  sweep, 2026-11-29): CLI `chats resume <id>` rode
+ *  ChatStore.openPartial with a raw id, and openPartial
+ *  reads through ChatStore.messages, so an unknown id -
+ *  or a real chat id typed folded (upper-case, or without
+ *  its hyphens) - died on the bare "Chat not found",
+ *  echoing not even the value, naming no registry and
+ *  offering no fold correction, at the door the owner
+ *  uses to continue a killed turn from its saved partial
+ *  reply. Worse, the miss was indistinguishable in shape
+ *  from the door's own state answers: a registered chat
+ *  with no partial reads "No partial reply to resume",
+ *  so the owner could not tell a wrong id from a chat
+ *  that simply has nothing to resume. chatResumeBlocker
+ *  is this door's name over the chat registry's ONE
+ *  source: it shares the show/read doors' registry logic
+ *  through chatRegistryBlocker so the chats doors can
+ *  never drift - an exact id in ANY state reads no
+ *  blocker (resolution only: whether a resolved chat has
+ *  a partial to resume stays openPartial's own answer,
+ *  and an archived chat's partial stays resumable
+ *  through the door exactly as the seam reaches it);
+ *  anything else refuses before anything is read or any
+ *  turn runs, with the value echoed and the chats named
+ *  as the registry, each described ONLY by id, profile,
+ *  and state via describeChat - a chat's title and
+ *  message content never enter a refusal - plus a fold
+ *  correction when exactly one chat id matches folded
+ *  for case and separators via normalizeChatId.
+ *  findChatForResume resolves an exact id or throws the
+ *  blocker, and the CLI door rides the resolved canonical
+ *  id into openPartial, the message read-back, and the
+ *  continuation turn. openPartial and messages keep
+ *  their contracts for internal callers (agent-turn rides
+ *  openPartial with constructed ids) - the seam stays as
+ *  it is by design. */
+export function chatResumeBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForResume(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatResumeBlocker);
+}
+
 export function chatEventProfileBlocker(root: string, profile: string): string | null {
   const db = new ChatStore(root);
   let names: string[];

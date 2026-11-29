@@ -57,7 +57,7 @@ import { minis, spawnMini, removeMini, findMini } from "./minis.js";
 import { links, createLink, addLinkMember, removeLinkMember, deleteLink, findLink, findLinkMemberToRemove, linkFailedHistoryScorecardText } from "./links.js";
 import { linkExchange } from "./collab.js";
 import { issueDoorKey, disableDoor, findDoorToDisable } from "./mini-door.js";
-import { ChatStore, chatEventProfileBlocker, chatProfileBlocker, chatShowBlocker, findChatForShow, teamEventKindBlocker } from "./chats.js";
+import { ChatStore, chatEventProfileBlocker, chatProfileBlocker, chatResumeBlocker, chatShowBlocker, findChatForResume, findChatForShow, teamEventKindBlocker } from "./chats.js";
 import { addTeamMember, findTeamMember, listTeamMembers, listTeamRuns, removeTeamMember, runResearchTeam, runStandingTeam, teamLeadProfileBlocker, teamMemberHistoryScorecardText, teamMessagesFailedHistoryScorecardText, teamRunHistoryScorecardText, teamStatus } from "./team-runtime.js";
 import { STANDING_FILES, listStandingFiles, readStandingFile, standingFileFailedHistoryScorecardText, writeStandingFile, clearStandingFile } from "./standing-files.js";
 import { proposeModelEdit } from "./model-edit.js";
@@ -783,20 +783,22 @@ chats.command("organize-history").description("Chat organize history as plain te
 chats.command("activity").description("Every chat with its last-message time and message count, newest activity first").action(()=>{const db=new ChatStore(program.opts().workspace);try{const act=new Map(db.lastActivity().map(a=>[a.chat_id,a] as const));output(db.list({includeArchived:true}).map(c=>({...c,lastMessageAt:act.get(c.id)?.last_message_at??null,messageCount:act.get(c.id)?.messages??0})).sort((x,y)=>String(y.lastMessageAt??"").localeCompare(String(x.lastMessageAt??""))));}finally{db.close();}});
 chats.command("search").argument("<query>").option("--profile <name>","Acting profile (default sam)").option("--limit <n>","Max hits (default 20)").description("Full-text search (FTS5, relevance-ranked, multi-term prefix) across the acting profile's own chats - the engine behind the sam_search_chats chat tool").action((query:string,o:{profile?:string;limit?:string})=>output(searchManagedChats(program.opts().workspace,o.profile??"sam",query,o.limit?Number(o.limit):20)));
 chats.command("show").argument("<id>").description("Read back one chat's messages: the id must be a chat in the registry (an unknown or folded id refuses before anything is read back, naming the registry with the fold correction)").action((id:string)=>{const root=program.opts().workspace as string;const blocker=chatShowBlocker(root,id);if(blocker)throw new Error(blocker);const resolved=findChatForShow(root,id);const db=new ChatStore(root);try{output(db.messages(resolved.id));}finally{db.close();}});
-chats.command("resume").argument("<id>").description("Resume a killed turn from the saved partial assistant reply. The row stays partial until the continuation finishes, and is never presented as a complete answer before that").action(async(id:string)=>{
+chats.command("resume").argument("<id>").description("Resume a killed turn from the saved partial assistant reply. The row stays partial until the continuation finishes, and is never presented as a complete answer before that. The id must name a chat exactly (an unknown or folded id - upper-case or without its hyphens - refuses before anything is read or any turn runs, naming the chats with a fold correction when exactly one matches, instead of dying on a bare Chat not found that cannot tell a wrong id from a chat with nothing to resume)").action(async(id:string)=>{
   const root=program.opts().workspace as string;
+  const blocker=chatResumeBlocker(root,id);if(blocker)throw new Error(blocker);
+  const resolved=findChatForResume(root,id);
   const db=new ChatStore(root);
   let content="";
   try{
-    const open=db.openPartial(id);
+    const open=db.openPartial(resolved.id);
     if(!open)throw new Error("No partial reply to resume");
-    const prev=[...db.messages(id)].reverse().find(m=>m.role==="user");
+    const prev=[...db.messages(resolved.id)].reverse().find(m=>m.role==="user");
     if(!prev)throw new Error("No partial reply to resume");
     content=prev.content;
   }finally{db.close();}
-  const reply=await runChatTurn(root,id,content);
+  const reply=await runChatTurn(root,resolved.id,content);
   const check=new ChatStore(root);
-  try{const last=[...check.messages(id)].reverse().find(m=>m.role==="assistant");output({reply,partial:last?.partial===1,content:last?.content??null});}
+  try{const last=[...check.messages(resolved.id)].reverse().find(m=>m.role==="assistant");output({reply,partial:last?.partial===1,content:last?.content??null});}
   finally{check.close();}
 });
 chats.command("react").argument("<chatId>").argument("<messageId>").argument("<emoji>").description("Set an emoji reaction on a message (or clear it with 'none') - the operator parity for sam_react and the dashboard badges").action((chatId:string,messageId:string,emoji:string)=>{const db=new ChatStore(program.opts().workspace);try{const set=db.setReaction(chatId,messageId,emoji==="none"?null:emoji);output({set,message:db.messages(chatId).find(m=>m.id===messageId)??null});}finally{db.close();}});
