@@ -465,6 +465,58 @@ export function getCodingTask(root: string, id: string): CodingTask | null {
   } catch (error) { failCodingStore(root, "read", error); }
   finally { db.close(); }
 }
+function normalizeCodingTaskId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+function describeCodingTask(t: Pick<CodingTask, "id" | "actor" | "status">): string {
+  return t.id + " (actor \"" + t.actor + "\", status \"" + t.status + "\")";
+}
+
+/** The coding gate for the coding push door
+ *  (refusal-class sweep, 2026-11-29): CLI `coding push
+ *  <task-id>` rode listCodingTasks().find with a raw id in
+ *  the CLI door itself, so an unknown id - or a real task id
+ *  typed folded (upper-case, or without its hyphens) - died
+ *  on the bare "Unknown coding task: <id>", naming no
+ *  registry and offering no fold correction, at the door
+ *  the owner uses to propose pushing a finished task's
+ *  sam/<task> branch (the proposal itself rides the ONE
+ *  gate; this door is where a mistyped id silently loses
+ *  the branch it meant). codingPushBlocker is the ONE
+ *  source over the coding task registry for this door (the
+ *  blocker takes the registry list, the
+ *  approvalInspectBlocker shape for function stores): an
+ *  exact id in ANY state reads no blocker - resolution is
+ *  not a state judgment, and the door's own branch and
+ *  pending-writes checks stay the ONE source for whether a
+ *  resolved task can be proposed; anything else refuses
+ *  with the value echoed and the coding tasks named as the
+ *  registry, each described ONLY by id, actor, and status
+ *  via describeCodingTask - a task's title, spec, and
+ *  result never enter a refusal - plus a fold correction
+ *  when exactly one task id matches folded for case and
+ *  separators via normalizeCodingTaskId.
+ *  findCodingTaskForPush resolves through the blocker
+ *  before anything is proposed. listCodingTasks /
+ *  getCodingTask keep their contracts for internal callers
+ *  (the drain, the dashboard, and the self-work loop ride
+ *  them) - the seam stays as it is by design. */
+export function codingPushBlocker(tasks: readonly Pick<CodingTask, "id" | "actor" | "status">[], value: unknown): string | null {
+  if (typeof value === "string" && tasks.some(t => t.id === value)) return null;
+  const registry = tasks.length ? tasks.map(describeCodingTask).join(", ") : "none";
+  const target = typeof value === "string" ? normalizeCodingTaskId(value) : "";
+  const matches = target ? tasks.filter(t => normalizeCodingTaskId(t.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown coding task \"" + String(value) + "\". Coding tasks: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+
+export function findCodingTaskForPush(root: string, id: string): CodingTask {
+  const found = getCodingTask(root, id);
+  if (found) return found;
+  throw new Error(codingPushBlocker(listCodingTasks(root), id) ?? "Unknown coding task \"" + id + "\"");
+}
+
 function insertCodingTask(root: string, item: CodingTask): void {
   const db = openCodingGuarded(root, "write");
   try { db.prepare("INSERT INTO coding_tasks (id, data) VALUES (?, ?)").run(item.id, JSON.stringify(item)); }
