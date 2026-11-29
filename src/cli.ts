@@ -75,7 +75,7 @@ import { requestDaemon, serveDaemon } from "./daemon.js";
 import { doctorScorecardText, runDoctor } from "./doctor.js";
 import { buildStatusPayload } from "./status.js";
 import { missionStatusText } from "./mission-status.js";
-import { MemoryStore, findMemoryRecordToArchive, type MemoryKind } from "./memory.js";
+import { MemoryStore, findMemoryRecordForAliases, findMemoryRecordToArchive, type MemoryKind } from "./memory.js";
 import { recallMemory } from "./memory-recall.js";
 import { recallFailedHistoryScorecardText } from "./recall.js";
 import { runMemoryToolTurn } from "./memory-tool.js";
@@ -1067,12 +1067,13 @@ memory.command("add").description("Add a memory record; the kind must be one of 
   try{ const missionId=options.mission?missionOrThrow(missions,options.mission).id:undefined; output(mem.add({missionId,kind:kind as MemoryKind,content,source:options.source,aliases:options.aliases?options.aliases.split(",").map(s=>s.trim()).filter(Boolean):undefined})); }
   finally{mem.close();missions.close();}
 });
-memory.command("aliases").argument("<id>").argument("[phrases...]").option("--clear","Remove all aliases from the record").description("Read or replace a memory record's topic aliases (Q1): with no phrases it reads them back; with phrases it replaces the set; --clear empties it").action((id:string,phrases:string[],options:{clear?:boolean})=>{
+memory.command("aliases").argument("<id>").argument("[phrases...]").option("--clear","Remove all aliases from the record").description("Read or replace a memory record's topic aliases (Q1): with no phrases it reads them back; with phrases it replaces the set; --clear empties it; the id must name a memory record exactly (an unknown or folded id - upper-case or without its hyphens - refuses before anything is read or written, naming the memory records with a fold correction when exactly one matches, instead of printing a bare null)").action((id:string,phrases:string[],options:{clear?:boolean})=>{
+  const resolved=findMemoryRecordForAliases(program.opts().workspace as string,id);
   const mem=new MemoryStore(dbPath());
   try{
-    if(options.clear){ output(mem.setAliases(id,[])); return; }
-    if(!phrases.length){ const rec=mem.get(id); output(rec?{id:rec.id,aliases:rec.aliases}:null); return; }
-    output(mem.setAliases(id,phrases));
+    if(options.clear){ output(mem.setAliases(resolved.id,[])); return; }
+    if(!phrases.length){ const rec=mem.get(resolved.id); output(rec?{id:rec.id,aliases:rec.aliases}:null); return; }
+    output(mem.setAliases(resolved.id,phrases));
   } finally{mem.close();}
 });
 memory.command("list").option("--mission <code>","Only records for this mission").action((options:{mission?:string})=>{

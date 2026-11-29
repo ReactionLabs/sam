@@ -423,7 +423,18 @@ export function describeMemoryRecord(rec: MemoryRecord): string {
  *  exactly one record id matches folded for case and
  *  separators. Null means the id names a live record that
  *  can be archived. */
-export function memoryArchiveBlocker(root: string, value: unknown): string | null {
+/** The registry logic both memory-id doors share, so they
+ *  can never drift: the archive door refuses an exact
+ *  already-archived record by name (archivedRefusal), the
+ *  aliases door reads no blocker for an exact record in ANY
+ *  state (its seam, MemoryStore.setAliases / get, reaches
+ *  archived records too, and that reach is unchanged);
+ *  anything else refuses with the value echoed, the records
+ *  named as the registry (id, scope, kind, and status only,
+ *  via describeMemoryRecord), and a fold correction when
+ *  exactly one record id matches folded for case and
+ *  separators. */
+function memoryRegistryBlocker(root: string, value: unknown, archivedRefusal: boolean): string | null {
   const store = new MemoryStore(join(resolve(root), ".sam", "missions.db"));
   let records: MemoryRecord[];
   try { records = store.listAll(); } finally { store.close(); }
@@ -431,7 +442,7 @@ export function memoryArchiveBlocker(root: string, value: unknown): string | nul
   if (typeof value === "string") {
     const exact = records.find(r => r.id === value);
     if (exact) {
-      if (!exact.archived_at) return null;
+      if (!exact.archived_at || !archivedRefusal) return null;
       return "Memory record \"" + value + "\" is already archived. Memory records: " + registry;
     }
   }
@@ -439,6 +450,44 @@ export function memoryArchiveBlocker(root: string, value: unknown): string | nul
   const matches = target ? records.filter(r => normalizeMemoryId(r.id) === target) : [];
   const fix = matches.length === 1 ? matches[0]! : null;
   return "Unknown memory record \"" + String(value) + "\". Memory records: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function memoryArchiveBlocker(root: string, value: unknown): string | null {
+  return memoryRegistryBlocker(root, value, true);
+}
+/** The memory-aliases gate (refusal-class sweep, 2026-11-29):
+ *  CLI `memory aliases <id>` rode MemoryStore.get /
+ *  setAliases with a raw id, so an unknown id - or a real
+ *  record id typed folded (upper-case, or without its
+ *  hyphens) - printed a bare null and exited 0 in BOTH its
+ *  read form (no phrases) and its write forms (phrases, or
+ *  --clear): a replace the owner believes landed silently
+ *  changed nothing, at the door that maintains the Q1 topic
+ *  aliases recall matches on. memoryAliasesBlocker is this
+ *  door's name over the memory registry's ONE source (the
+ *  archive door's registry logic, shared through
+ *  memoryRegistryBlocker): an exact record id in ANY state
+ *  reads no blocker (resolution only; setAliases keeps its
+ *  null contract for internal callers); anything else
+ *  refuses before anything is read or written. */
+export function memoryAliasesBlocker(root: string, value: unknown): string | null {
+  return memoryRegistryBlocker(root, value, false);
+}
+function findMemoryRecordInRegistry(root: string, value: unknown, blockerFor: (root: string, value: unknown) => string | null): MemoryRecord {
+  const blocker = blockerFor(root, value);
+  if (blocker) throw new Error(blocker);
+  const store = new MemoryStore(join(resolve(root), ".sam", "missions.db"));
+  try {
+    const found = store.get(value as string);
+    if (!found) throw new Error(blockerFor(root, value) ?? "Unknown memory record \"" + String(value) + "\"");
+    return found;
+  } finally { store.close(); }
+}
+/** Resolve a memory-aliases target: the record the exact id
+ *  names, or throw memoryAliasesBlocker. The CLI aliases
+ *  door resolves through here before anything is read or
+ *  written and rides the resolved canonical id. */
+export function findMemoryRecordForAliases(root: string, value: unknown): MemoryRecord {
+  return findMemoryRecordInRegistry(root, value, memoryAliasesBlocker);
 }
 /** Resolve a memory-archive target: the live record the
  *  exact id names, or throw memoryArchiveBlocker. The CLI
@@ -449,14 +498,7 @@ export function memoryArchiveBlocker(root: string, value: unknown): string | nul
  *  stored id it already holds) - the store seam stays
  *  permissive by design. */
 export function findMemoryRecordToArchive(root: string, value: unknown): MemoryRecord {
-  const blocker = memoryArchiveBlocker(root, value);
-  if (blocker) throw new Error(blocker);
-  const store = new MemoryStore(join(resolve(root), ".sam", "missions.db"));
-  try {
-    const found = store.get(value as string);
-    if (!found) throw new Error(memoryArchiveBlocker(root, value) ?? "Unknown memory record \"" + String(value) + "\"");
-    return found;
-  } finally { store.close(); }
+  return findMemoryRecordInRegistry(root, value, memoryArchiveBlocker);
 }
 
 // The note-patch target checks as the ONE source (hourly run
