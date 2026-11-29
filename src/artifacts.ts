@@ -603,6 +603,68 @@ export function getArtifact(root: string, id: string, profile?: string): Artifac
   return null;
 }
 
+function normalizeArtifactId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+function describeArtifact(a: Pick<ArtifactSummary, "id" | "kind" | "version">): string {
+  return a.id + " (kind \"" + a.kind + "\", version " + a.version + ")";
+}
+
+/** The artifact gate for the artifact show door
+ *  (refusal-class sweep, 2026-11-29): CLI `artifacts show
+ *  <id>` rode getArtifact with a raw id in the CLI door
+ *  itself, so an unknown id - or a real artifact id typed
+ *  folded (upper-case, or without its hyphens) - died on
+ *  the bare "Artifact not found for profile X: <id>",
+ *  naming the profile but no registry and offering no
+ *  fold correction, at the door the owner uses to read
+ *  back one durable deliverable with its content.
+ *  artifactShowBlocker is the ONE source over the named
+ *  profile's artifact registry for this door (the blocker
+ *  takes the registry list, the approvalInspectBlocker
+ *  shape for function stores): an exact id under the
+ *  named profile reads no blocker - show is a pure read;
+ *  anything else refuses with the value echoed and the
+ *  profile's artifacts named as the registry, each
+ *  described ONLY by id, kind, and version via
+ *  describeArtifact - an artifact's title and content
+ *  never enter a refusal - plus a fold correction when
+ *  exactly one artifact id matches folded for case and
+ *  separators via normalizeArtifactId. The registry is
+ *  the NAMED profile's artifacts only: artifacts are
+ *  visible only to their owning profile, so an artifact
+ *  living under another profile is not in this door's
+ *  registry and its existence never leaks into a refusal
+ *  here. findArtifactForShow resolves through the blocker
+ *  before anything is read back; the gate is resolution
+ *  only, so an --at-version read on a resolved id still
+ *  rides getArtifactVersion, whose own null (a version
+ *  that does not exist on a real artifact) keeps its
+ *  existing line. (The CLI option is --at-version, never
+ *  --version: commander's program version flag eats
+ *  --version on subcommands, so the door's old --version
+ *  spelling printed the program version and read nothing
+ *  - found in this run's hand QA.) getArtifact /
+ *  getArtifactVersion keep their null
+ *  contracts for internal callers (the dashboard and the
+ *  chat tool ride them) - the seam stays as it is by
+ *  design. */
+export function artifactShowBlocker(artifacts: readonly Pick<ArtifactSummary, "id" | "kind" | "version">[], value: unknown, profile: string): string | null {
+  if (typeof value === "string" && artifacts.some(a => a.id === value)) return null;
+  const registry = artifacts.length ? artifacts.map(describeArtifact).join(", ") : "none";
+  const target = typeof value === "string" ? normalizeArtifactId(value) : "";
+  const matches = target ? artifacts.filter(a => normalizeArtifactId(a.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown artifact \"" + String(value) + "\" for profile \"" + profile + "\". Artifacts for profile \"" + profile + "\": " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+
+export function findArtifactForShow(root: string, id: string, profile: string): Artifact {
+  const found = getArtifact(root, id, profile);
+  if (found) return found;
+  throw new Error(artifactShowBlocker(listArtifacts(root, profile), id, profile) ?? "Unknown artifact \"" + id + "\" for profile \"" + profile + "\"");
+}
+
 /** One historical version of an artifact, or null. Versions are
  *  immutable: this is the only read for them and there is no write. */
 export function getArtifactVersion(root: string, id: string, version: number, profile?: string): Artifact | null {
