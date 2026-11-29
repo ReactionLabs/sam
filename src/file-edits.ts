@@ -111,7 +111,7 @@ function describeEditProposal(p:EditProposalSummary):string {
  *  keeps its bare contracts for internal callers (review-ai's
  *  deterministic pass, reject, and apply ride it directly) -
  *  the seam stays as it is by design. */
-export function editReviewBlocker(root:string,value:unknown):string|null {
+function editProposalRegistryBlocker(root:string,value:unknown):string|null {
   const items=listEditProposals(root);
   if(typeof value==="string" && items.some(p=>p.id===value)) return null;
   const registry=items.length?items.map(describeEditProposal).join(", "):"none";
@@ -120,10 +120,57 @@ export function editReviewBlocker(root:string,value:unknown):string|null {
   const fix=matches.length===1?matches[0]:null;
   return "Unknown edit proposal \""+String(value)+"\". Edit proposals: "+registry+(fix?". Did you mean \""+fix.id+"\"?":"");
 }
-export function findEditProposalForReview(root:string,id:string):EditProposalSummary {
+function findEditProposalInRegistry(root:string,id:string,blocker:(root:string,value:unknown)=>string|null):EditProposalSummary {
   const found=listEditProposals(root).find(p=>p.id===id);
   if(found) return found;
-  throw new Error(editReviewBlocker(root,id)??"Unknown edit proposal \""+id+"\"");
+  throw new Error(blocker(root,id)??"Unknown edit proposal \""+id+"\"");
+}
+export function editReviewBlocker(root:string,value:unknown):string|null {
+  return editProposalRegistryBlocker(root,value);
+}
+export function findEditProposalForReview(root:string,id:string):EditProposalSummary {
+  return findEditProposalInRegistry(root,id,editReviewBlocker);
+}
+/** The edit proposal gate for the edit review-ai door
+ *  (refusal-class sweep, 2026-11-29): CLI `edit review-ai
+ *  <id>` rode reviewEditWithAi -> reviewEdit ->
+ *  inspectProposal with a raw id, so an unknown well-formed
+ *  UUID died on a raw filesystem ENOENT leaking the
+ *  workspace path, and a real proposal id typed folded
+ *  (upper-case) died on the bare "Invalid proposal ID",
+ *  naming no registry and offering no fold correction, at
+ *  the door the owner uses to get an independent advisory
+ *  AI review of a proposed replacement. Worse than the
+ *  review door's shape: the CLI checked model configuration
+ *  BEFORE the id was ever resolved, so on an unconfigured
+ *  install a wrong id died on a configuration error instead,
+ *  and the resolution now happens before any provider is
+ *  constructed, so a wrong id never spends a model call.
+ *  editReviewAiBlocker is the ONE source over the edit
+ *  proposal registry for this door; it shares the review
+ *  door's registry logic through
+ *  editProposalRegistryBlocker so the two review doors can
+ *  never drift: an exact id reads no blocker (review-ai is
+ *  advisory only and never applies or writes the target);
+ *  anything else refuses with the value echoed and the edit
+ *  proposals named as the registry, each described ONLY by
+ *  id and target path via describeEditProposal - a
+ *  proposal's replacement content and digest never enter a
+ *  refusal - plus a fold correction when exactly one
+ *  proposal id matches folded for case and separators via
+ *  normalizeEditProposalId. findEditProposalForReviewAi
+ *  resolves an exact id or throws the blocker, and the CLI
+ *  door rides the resolved canonical id into
+ *  reviewEditWithAi. inspectProposal keeps its bare
+ *  contracts for internal callers (reviewEditWithAi's own
+ *  deterministic pass and stale re-checks, reject, and apply
+ *  ride it directly once the door has resolved) - the seam
+ *  stays as it is by design. */
+export function editReviewAiBlocker(root:string,value:unknown):string|null {
+  return editProposalRegistryBlocker(root,value);
+}
+export function findEditProposalForReviewAi(root:string,id:string):EditProposalSummary {
+  return findEditProposalInRegistry(root,id,editReviewAiBlocker);
 }
 export function rejectEdit(root:string,id:string) {
   const inspected=inspectProposal(root,id);

@@ -10,7 +10,7 @@ import { OpenAICompatibleProvider } from "./openai-compatible.js";
 import { withIdentity } from "./identity.js";
 import { inspectDirectory } from "./local-inspection.js";
 import { inspectGitWorkspace } from "./git-inspection.js";
-import { proposeEdit, applyEdit, rejectEdit, findEditProposalForReview } from "./file-edits.js";
+import { proposeEdit, applyEdit, rejectEdit, findEditProposalForReview, findEditProposalForReviewAi } from "./file-edits.js";
 import { reviewEdit } from "./edit-review.js";
 import { reviewEditWithAi } from "./ai-edit-review.js";
 import { requestTestRun, executeApprovedTestRun, executionAuditFailedHistoryScorecardText } from "./approved-test-runner.js";
@@ -229,11 +229,12 @@ edits.command("suggest").requiredOption("--path <relative>","Existing workspace 
   });
 edits.command("review").argument("<id>").description("Review bounded diff and deterministic findings; never writes target; the id must name an edit proposal exactly (an unknown or folded id - upper-case or without its hyphens - refuses before anything is read back, naming the edit proposals with a fold correction when exactly one matches)")
   .action((id:string)=>{const root=program.opts().workspace as string;output(reviewEdit(root,findEditProposalForReview(root,id).id));});
-edits.command("review-ai").argument("<id>").description("Independent advisory AI review; never applies edits")
+edits.command("review-ai").argument("<id>").description("Independent advisory AI review; never applies edits; the id must name an edit proposal exactly (an unknown or folded id - upper-case or without its hyphens - refuses before any model configuration is checked or any model call is spent, naming the edit proposals with a fold correction when exactly one matches)")
   .requiredOption("--live","Explicitly allow one model API request (may incur charges)")
   .option("--model <id>","Reviewer model ID")
   .option("--timeout <seconds>","Model request timeout, 5 to 120 seconds","90")
   .action(async(id:string,options:{live:boolean;model?:string;timeout:string})=>{
+    const resolved=findEditProposalForReviewAi(program.opts().workspace,id);
     const selected=process.env.SAM_MODEL_PROVIDER??"";
     const endpoint=process.env.SAM_MODEL_ENDPOINT??(selected==="minimax"?"https://api.minimax.io/v1/chat/completions":undefined);
     const model=options.model??process.env.SAM_REVIEW_MODEL??process.env.SAM_MODEL;
@@ -242,7 +243,7 @@ edits.command("review-ai").argument("<id>").description("Independent advisory AI
     const seconds=Number(options.timeout);
     if(!Number.isInteger(seconds) || seconds<5 || seconds>120) throw new Error("Timeout must be 5 to 120 seconds");
     const provider=new OpenAICompatibleProvider(endpoint,key,seconds*1000);
-    output(await reviewEditWithAi(program.opts().workspace,id,model,provider));
+    output(await reviewEditWithAi(program.opts().workspace,resolved.id,model,provider));
   });
 edits.command("reject").argument("<id>").description("Discard proposal without modifying target")
   .action((id:string)=>output(rejectEdit(program.opts().workspace,id)));
