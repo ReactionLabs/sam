@@ -335,12 +335,17 @@ export function buildChatContext(
 }
 
 // CLI/manual door onto the same fold: force a compaction of a stored
-// chat now, using its stored profile and visitor flag.
+// chat now, using its stored profile and visitor flag. The lookup
+// rides store.get, so the seam agrees with the chat registry the
+// gates resolve over (list({includeArchived:true})): a stored chat
+// in ANY state is foldable through this door, and only a truly
+// unknown id dies on the bare "Chat not found" internal callers
+// rely on.
 export function forceCompactChat(root: string, chatId: string): ChatContext & { chatId: string } {
   const store = new ChatStore(root);
   let history: ChatMessage[], profile = "sam", visitor = false;
   try {
-    const chat = store.list().find(c => c.id === chatId);
+    const chat = store.get(chatId);
     if (!chat) throw new Error("Chat not found");
     profile = chat.agent_name ?? "sam";
     visitor = chat.visitor === 1;
@@ -438,6 +443,39 @@ export function compactionShowBlocker(root: string, value: unknown): string | nu
   return chatShowBlocker(root, value);
 }
 export function findChatForCompactionShow(root: string, id: string): ChatRecord {
+  return findChatForShow(root, id);
+}
+/** The compaction gate for the compaction run door
+ *  (refusal-class sweep, 2026-11-29): CLI `compaction run
+ *  <chat>` rode forceCompactChat directly with a raw id,
+ *  so an unknown id - or a real chat id typed folded
+ *  (upper-case, or without its hyphens) - died on the bare
+ *  "Chat not found", echoing not even the value, naming no
+ *  registry and offering no fold correction, at the door
+ *  the owner uses to fold one chat's older turns on
+ *  demand. Worse, the seam's own lookup rode the
+ *  active-only list, so even the EXACT id of an archived
+ *  chat died the same way while the show door read its
+ *  fold back fine - the two compaction doors disagreed
+ *  about which chats exist. The gate is resolution only,
+ *  over the same ONE source as the show door (the chats
+ *  show gate in chats.ts), so all three doors can never
+ *  drift: an exact chat id in ANY state reads no blocker;
+ *  anything else refuses with the chats gate's own text
+ *  before anything is folded. The CLI door rides the
+ *  resolved canonical id into forceCompactChat, whose
+ *  lookup now rides store.get so the seam agrees with the
+ *  registry (an archived chat folds through the manual
+ *  door exactly as its fold reads back through show);
+ *  forceCompactChat keeps its bare "Chat not found"
+ *  contract for internal callers that pass a constructed
+ *  id (the eval battery, the capture-guard suite) - the
+ *  seam stays as it is by design. A refused run folds
+ *  nothing and writes no flush. */
+export function compactionRunBlocker(root: string, value: unknown): string | null {
+  return chatShowBlocker(root, value);
+}
+export function findChatForCompactionRun(root: string, id: string): ChatRecord {
   return findChatForShow(root, id);
 }
 export function getCompaction(root: string, chatId: string): ChatCompaction | null {
