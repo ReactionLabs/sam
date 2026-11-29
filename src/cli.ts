@@ -80,7 +80,7 @@ import { recallMemory } from "./memory-recall.js";
 import { recallFailedHistoryScorecardText } from "./recall.js";
 import { runMemoryToolTurn } from "./memory-tool.js";
 import { AgentLoopJournal } from "./agent-loop-journal.js";
-import { ApprovalStore, riskClassBlocker, type RiskClass } from "./approvals.js";
+import { ApprovalStore, findApprovalForInspect, riskClassBlocker, type RiskClass } from "./approvals.js";
 import { OperativeRegistry, operativeStateBlocker, type OperativeState } from "./operatives.js";
 import { cancelSubagent, findSubagentForStatus, findSubagentToCancel, getSubagent, listSubagents, smallSpawnPool, spawnSubagent, subagentProfileBlocker, subagentScorecardText, subagentToolBlocker, withSpawnPool } from "./subagents.js";
 import { errorReason } from "./error-reason.js";
@@ -1191,8 +1191,8 @@ approval.command("request").argument("<mission>").argument("<risk>").argument("<
 approval.command("list").argument("<mission>").action((code:string)=>{
   output(withDb((db,missions)=>new ApprovalStore(db).list(missionOrThrow(missions,code).id)));
 });
-approval.command("inspect").argument("<id>").action((id:string)=>{
-  output(withDb((db)=>{ const a=new ApprovalStore(db).get(id); if(!a) throw new Error("Approval not found: "+id); return a; }));
+approval.command("inspect").argument("<id>").description("One action-bound approval by id; the id must name an approval exactly (an unknown or folded id refuses before anything is read, naming the approvals with a fold correction when exactly one matches)").action((id:string)=>{
+  output(withDb((db)=>findApprovalForInspect(new ApprovalStore(db),id)));
 });
 
 

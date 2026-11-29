@@ -34,6 +34,50 @@ export function riskClassBlocker(value: unknown): string | null {
   return "Unknown risk class \"" + String(value) + "\". Risk classes: " + riskClasses.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
 }
 export type ApprovalStatus = "PENDING" | "APPROVED" | "DENIED" | "CONSUMED";
+function normalizeApprovalId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+function describeApproval(a: Pick<Approval, "id" | "risk" | "status">): string {
+  return a.id + " (risk \"" + a.risk + "\", status \"" + a.status + "\")";
+}
+/** The approval gate for the approval inspect door
+ *  (refusal-class sweep, 2026-11-29): CLI `approval inspect
+ *  <id>` rode ApprovalStore.get with a raw id in the CLI
+ *  door itself, so an unknown id - or a real approval id
+ *  typed folded (upper-case, or without its hyphens) - died
+ *  on the bare "Approval not found: X", naming no registry
+ *  and offering no fold correction, at the door the owner
+ *  uses to read back one action-bound approval.
+ *  approvalInspectBlocker is the ONE source over the
+ *  approvals registry for this door, taking the registry
+ *  list in the missionCodeBlocker shape for DB stores: an
+ *  exact id in ANY state reads no blocker (inspect is a
+ *  pure read, and a consumed or denied approval stays
+ *  inspectable - the subagent status lesson); anything else
+ *  refuses with the value echoed and the approvals named
+ *  as the registry, each described ONLY by id, risk, and
+ *  status via describeApproval - an approval's
+ *  action_digest is a hash of the owner's action and never
+ *  enters a refusal - plus a fold correction when exactly
+ *  one approval id matches folded for case and separators
+ *  via normalizeApprovalId. findApprovalForInspect
+ *  resolves an exact id through the store or throws the
+ *  blocker. ApprovalStore.get keeps its undefined contract
+ *  for internal callers - the seam stays as it is by
+ *  design. Null means the id can be named. */
+export function approvalInspectBlocker(approvals: readonly Pick<Approval, "id" | "risk" | "status">[], value: unknown): string | null {
+  if (typeof value === "string" && approvals.some(a => a.id === value)) return null;
+  const registry = approvals.length ? approvals.map(describeApproval).join(", ") : "none";
+  const target = typeof value === "string" ? normalizeApprovalId(value) : "";
+  const matches = target ? approvals.filter(a => normalizeApprovalId(a.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown approval \"" + String(value) + "\". Approvals: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function findApprovalForInspect(store: ApprovalStore, id: string): Approval {
+  const found = store.get(id);
+  if (found) return found;
+  throw new Error(approvalInspectBlocker(store.listAll(), id) ?? "Unknown approval \"" + id + "\"");
+}
 export interface Approval {
   id:string; mission_id:string; risk:RiskClass; action_digest:string;
   status:ApprovalStatus; requested_at:number; expires_at:number;
@@ -83,6 +127,9 @@ export class ApprovalStore {
   }
   list(missionId:string):Approval[] {
     return this.db.prepare("SELECT * FROM approvals WHERE mission_id=? ORDER BY requested_at,id").all(missionId) as Approval[];
+  }
+  listAll():Approval[] {
+    return this.db.prepare("SELECT * FROM approvals ORDER BY requested_at,id").all() as Approval[];
   }
   decide(id:string,actor:string,allow:boolean,now=Date.now()):boolean {
     if(!actor.trim())throw new Error("Approver identity required");
