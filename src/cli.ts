@@ -13,7 +13,7 @@ import { inspectGitWorkspace } from "./git-inspection.js";
 import { proposeEdit, applyEdit, rejectEdit, findEditProposalForReview, findEditProposalForReviewAi, findEditProposalForReject, findEditProposalForApply } from "./file-edits.js";
 import { reviewEdit } from "./edit-review.js";
 import { reviewEditWithAi } from "./ai-edit-review.js";
-import { requestTestRun, executeApprovedTestRun, executionAuditFailedHistoryScorecardText } from "./approved-test-runner.js";
+import { requestTestRun, executeApprovedTestRun, findRunRequestForExecute, executionAuditFailedHistoryScorecardText } from "./approved-test-runner.js";
 import { verificationFailedHistoryScorecardText, verificationGate, verificationStatus } from "./verification.js";
 import { defaultCodingReviewer, defaultDiffReviewer, goldfishFailedHistoryScorecardText, goldfishStatus, runGoldfishReview, sessionGate, verifyScorecardText, type GoldfishChangeInput } from "./goldfish.js";
 import { sessionCaps, sessionCapsFailedHistoryScorecardText, sessionUsageToday } from "./session-caps.js";
@@ -253,11 +253,11 @@ edits.command("apply").requiredOption("--id <uuid>","Proposal ID; the id must na
 const testRuns=program.command("run").description("Explicitly approved local build/test only; executes trusted project code without OS sandbox");
 testRuns.command("request").requiredOption("--kind <build-or-test>","build or test").description("Request one approved build or test run; the kind must be a registered run kind (build or test - a folded kind refuses before anything is created, naming the kinds with the fold correction)")
   .action((options:{kind:string})=>output(requestTestRun(program.opts().workspace,options.kind)));
-testRuns.command("execute").requiredOption("--id <uuid>","Run request ID")
+testRuns.command("execute").requiredOption("--id <uuid>","Run request ID; the id must name a pending run request exactly (an unknown or folded id - upper-case or without its hyphens - refuses before anything is claimed or executed, naming the pending run requests with a fold correction when exactly one matches)")
   .requiredOption("--confirm <sha256>","Exact digest from run request")
   .option("--timeout <ms>","Timeout from 1000 to 120000 milliseconds","30000")
   .action(async(options:{id:string;confirm:string;timeout:string})=>
-    output(await executeApprovedTestRun(program.opts().workspace,options.id,options.confirm,Number(options.timeout))));
+    output(await executeApprovedTestRun(program.opts().workspace,findRunRequestForExecute(program.opts().workspace,options.id).id,options.confirm,Number(options.timeout))));
 testRuns.command("audit-failed-history").description("Execution audit failed history as plain text with no clock reading - verdict, the failed count, the append and read counts, the distinct-event count as a number only, and the total (never a stamp, an actor, a phase name, an event name, a run prefix, a reason, or a verbatim summary), the trending surface a daily script job P3-diffs, so a quiet day stays silent and a recorded execution-audit ledger failure is the news (this is the sam-execution-audit-failed-history script job's stdout; a pure read over the same activity ledger the approved runner's audit seams ledger: creates nothing, sends nothing, retries nothing, runs no test; exits 0 always, the verdict lives in the text)").action(()=>output(executionAuditFailedHistoryScorecardText(program.opts().workspace)));
 const verifyCmd=program.command("verify").description("Verify-on-stop: applied changes stay unverified until a fresh approved build AND test pass after the last change; the gate is the only 'done' check");
 verifyCmd.command("status").description("Show the verification ledger state and whether a session holding these changes may close").action(()=>{const root=program.opts().workspace;output({status:verificationStatus(root),gate:verificationGate(root),goldfish:goldfishStatus(root),session:sessionGate(root)});});

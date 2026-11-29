@@ -183,6 +183,85 @@ export function requestTestRun(root:string,kind:string){
   audit(resolved,{event:"requested",id,kind,digest});
   return {id,kind,digest,warning:"Runs trusted project code. No OS sandbox. Review project scripts and dependencies before approval."};
 }
+export type RunRequestSummary = { id: string; kind?: string };
+/** The pending run request registry: the .sam/run-<id>.json
+ *  files requestTestRun writes. Only the id (from the file
+ *  name) and the kind (parsed defensively, and only when it
+ *  is a registered kind) are ever surfaced; a request's
+ *  digest is the owner's one-use confirmation and never
+ *  leaves the store through this list. The listing is a
+ *  pure read - an absent .sam reads as an empty registry
+ *  rather than being created - and unreadable or malformed
+ *  files are described by id alone rather than failing the
+ *  listing. */
+export function listRunRequests(root:string):RunRequestSummary[]{
+  const dir=join(resolve(root),".sam");
+  let names:string[];
+  try{names=readdirSync(dir);}catch{return [];}
+  const summaries:RunRequestSummary[]=[];
+  for(const name of names){
+    const match=/^run-([0-9a-f]{8}-[0-9a-f-]{27})\.json$/.exec(name);
+    if(!match)continue;
+    let kind:string|undefined;
+    try{
+      const parsed=JSON.parse(readFileSync(join(dir,name),"utf8")) as {kind?:unknown};
+      if(typeof parsed.kind==="string"&&(testKinds as readonly string[]).includes(parsed.kind))kind=parsed.kind;
+    }catch{ /* described by id alone */ }
+    summaries.push(kind?{id:match[1] as string,kind}:{id:match[1] as string});
+  }
+  return summaries.sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
+}
+function normalizeRunRequestId(id:string):string{
+  return id.toLowerCase().replace(/[^a-z0-9]+/g,"");
+}
+function describeRunRequest(r:RunRequestSummary):string{
+  return r.kind?r.id+" (kind \""+r.kind+"\")":r.id;
+}
+/** The run request gate for the run execute door
+ *  (refusal-class sweep, 2026-11-29): CLI `run execute
+ *  --id <uuid> --confirm <sha256>` rode
+ *  executeApprovedTestRun with a raw id, so an unknown
+ *  well-formed UUID died on a raw filesystem ENOENT
+ *  leaking the workspace path (requestPath's lstat on
+ *  .sam/run-<id>.json), and a real request id typed
+ *  folded (upper-case) died on the bare "Invalid run ID"
+ *  (validId is lower-case only), naming no registry and
+ *  offering no fold correction, at the door the owner
+ *  uses to spend a one-use run approval - the one door
+ *  in the run family that executes. runExecuteBlocker is
+ *  the ONE source over the pending run request registry
+ *  for this door: an exact id reads no blocker (the gate
+ *  is resolution only - executeApprovedTestRun's own
+ *  digest, expiry, and request-safety checks stay the ONE
+ *  source for whether a resolved request can execute);
+ *  anything else refuses with the value echoed and the
+ *  pending run requests named as the registry, each
+ *  described ONLY by id and kind via describeRunRequest -
+ *  a request's digest is the owner's confirmation and
+ *  never enters a refusal - plus a fold correction when
+ *  exactly one request id matches folded for case and
+ *  separators via normalizeRunRequestId.
+ *  findRunRequestForExecute resolves an exact id or
+ *  throws the blocker, and the CLI door rides the
+ *  resolved canonical id into executeApprovedTestRun.
+ *  A refused execute claims nothing and executes
+ *  nothing: the request stays pending for its real id.
+ *  executeApprovedTestRun keeps its bare contracts for
+ *  internal callers - the seam stays as it is by design. */
+export function runExecuteBlocker(root:string,value:unknown):string|null{
+  const items=listRunRequests(root);
+  if(typeof value==="string"&&items.some(r=>r.id===value))return null;
+  const registry=items.length?items.map(describeRunRequest).join(", "):"none";
+  const target=typeof value==="string"?normalizeRunRequestId(value):"";
+  const matches=target?items.filter(r=>normalizeRunRequestId(r.id)===target):[];
+  const fix=matches.length===1?matches[0]:null;
+  return "Unknown run request \""+String(value)+"\". Run requests: "+registry+(fix?". Did you mean \""+fix.id+"\"?":"");
+}
+export function findRunRequestForExecute(root:string,id:string):RunRequestSummary{
+  const found=listRunRequests(root).find(r=>r.id===id);
+  if(found)return found;
+  throw new Error(runExecuteBlocker(root,id)??"Unknown run request \""+id+"\"");
+}
 function executable(root:string,kind:TestKind):string[]{
   if(kind==="build"){
     const compiler=join(root,"node_modules","typescript","bin","tsc");
