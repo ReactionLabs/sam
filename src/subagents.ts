@@ -1040,6 +1040,57 @@ export function findSubagentToCancel(root: string, id: string): Subagent {
   return found;
 }
 
+/** The sub-agent gate for the subagent status door
+ *  (refusal-class sweep, 2026-11-28): the cancel door
+ *  gained its fold-corrected ONE source last run, but
+ *  CLI `subagent status <id>` still rode getSubagent
+ *  directly with a raw id and carried no description,
+ *  so an unknown id - or a real id typed folded
+ *  (upper-case, or without its hyphens, the two ways a
+ *  UUID gets copied out of `subagent list`) - died on
+ *  the bare "Unknown sub-agent: X", echoing the value
+ *  but naming no registry and offering no fold
+ *  correction, at the door an owner uses to inspect a
+ *  helper SAM spawned invisibly. subagentStatusBlocker
+ *  is now the ONE source over the sub-agent registry
+ *  alone for this door: an exact id in ANY state reads
+ *  no blocker (status is a read, and a finished helper
+ *  stays inspectable - the cancel door's terminal
+ *  refusal has no place here); anything else refuses
+ *  with the value echoed and the sub-agents named as
+ *  the registry, each described ONLY by id, profile,
+ *  and status via describeSubagent - a helper's
+ *  prompt, result, and tool list are the helper's data
+ *  and never enter a refusal, this module's own failure
+ *  discipline - plus a fold correction when exactly one
+ *  sub-agent id matches folded for case and separators
+ *  via normalizeSubagentId. findSubagentForStatus
+ *  resolves an exact id or throws it, and the CLI
+ *  status door resolves through it before anything is
+ *  read back. The blocker reads through read()
+ *  directly, never listSubagents, so a refusal check
+ *  never triggers the orphan sweep. getSubagent keeps
+ *  its null contract for internal callers (the spawn
+ *  door's parent lookup and the store tests ride it) -
+ *  the seam stays as it is by design. */
+export function subagentStatusBlocker(root: string, id: string): string | null {
+  const items = read(root);
+  const exact = items.find(s => s.id === id);
+  if (exact) return null;
+  const registry = items.length ? items.map(describeSubagent).join(", ") : "none";
+  const target = normalizeSubagentId(id ?? "");
+  const matches = target ? items.filter(s => normalizeSubagentId(s.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown sub-agent \"" + id + "\". Sub-agents: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function findSubagentForStatus(root: string, id: string): Subagent {
+  const blocker = subagentStatusBlocker(root, id);
+  if (blocker) throw new Error(blocker);
+  const found = read(root).find(s => s.id === id);
+  if (!found) throw new Error(subagentStatusBlocker(root, id) ?? "Unknown sub-agent \"" + id + "\"");
+  return found;
+}
+
 export function cancelSubagent(root: string, id: string): Subagent {
   const item = readOne(root, id);
   if (!item) throw new Error("Unknown sub-agent: " + id);
