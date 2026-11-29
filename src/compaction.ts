@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { ChatStore, type ChatCompaction, type ChatMessage } from "./chats.js";
+import { ChatStore, chatShowBlocker, findChatForShow, type ChatCompaction, type ChatMessage, type ChatRecord } from "./chats.js";
 import { MemoryStore } from "./memory.js";
 import { episodeScope } from "./episodes.js";
 import { readActivity, recordActivity } from "./activity.js";
@@ -402,6 +402,44 @@ export function compactionScorecardText(root: string): string {
   return out.join("\n");
 }
 
+/** The compaction gate for the compaction show door
+ *  (refusal-class sweep, 2026-11-29): CLI `compaction show
+ *  <chat>` rode getCompaction directly with a raw id, so
+ *  an unknown id printed {compacted:false} and exited 0 -
+ *  indistinguishable from a real chat that has simply not
+ *  folded yet - and a real COMPACTED chat's id typed folded
+ *  (upper-case, or without its hyphens) printed the same
+ *  {compacted:false}, affirmatively misreporting a folded
+ *  chat as unfolded, at the door the owner uses to read
+ *  back one chat's fold (how much history its summary
+ *  covers). The distinction the door owes is chat-exists
+ *  vs chat-unknown: a registered chat with no fold yet
+ *  legitimately reads compacted:false, so the gate is
+ *  resolution only, over the CHAT registry - and that
+ *  registry already has its ONE source, the chats show
+ *  gate in chats.ts (chatShowBlocker / findChatForShow,
+ *  the registry list({includeArchived:true}) described
+ *  only by id, profile, and state, with the fold
+ *  correction). compactionShowBlocker and
+ *  findChatForCompactionShow are this door's names over
+ *  that same source, so the compaction show door and the
+ *  chats doors can never drift: an exact chat id in ANY
+ *  state reads no blocker (an archived chat's fold stays
+ *  inspectable); anything else refuses with the chats
+ *  gate's own text before anything is read back. The CLI
+ *  door rides the resolved canonical id into
+ *  getCompaction, so a folded spelling of a compacted
+ *  chat refuses with the correction instead of reporting
+ *  compacted:false. getCompaction keeps its null contract
+ *  for internal callers (buildChatContext and the
+ *  compaction tests ride it) - the seam stays permissive
+ *  by design. */
+export function compactionShowBlocker(root: string, value: unknown): string | null {
+  return chatShowBlocker(root, value);
+}
+export function findChatForCompactionShow(root: string, id: string): ChatRecord {
+  return findChatForShow(root, id);
+}
 export function getCompaction(root: string, chatId: string): ChatCompaction | null {
   const store = new ChatStore(root);
   try { return store.getCompaction(chatId); } finally { store.close(); }
