@@ -338,6 +338,56 @@ export function listJobs(root: string, profile?: string): OrchestrationJob[] {
 }
 export function listLanes(root: string, jobId: string): Lane[] { return readLanes(root, jobId); }
 
+function normalizeOrchestrationJobId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+function describeOrchestrationJob(j: OrchestrationJob): string {
+  return j.id + " (profile \"" + j.profile + "\", status \"" + j.status + "\")";
+}
+/** The orchestration gate for the orchestrate show door
+ *  (refusal-class sweep, 2026-11-28): every registry's read
+ *  door now reads its registry through a fold-corrected ONE
+ *  source, but CLI `orchestrate show <jobId>` rode getJob
+ *  directly with a raw id, so an unknown id - or a real job
+ *  id typed folded (upper-case, or without its hyphens, the
+ *  two ways a UUID gets copied out of `orchestrate jobs`) -
+ *  died on the bare "Unknown job: X", echoing the value but
+ *  naming no registry and offering no fold correction, at
+ *  the door the owner uses to read back a job's
+ *  consolidated result and lane detail on ask.
+ *  orchestrationJobBlocker is the ONE source over the job
+ *  registry for this door: an exact id in ANY state reads
+ *  no blocker (show is a pure read, and a blocked or failed
+ *  job stays inspectable - the subagent status lesson);
+ *  anything else refuses with the value echoed and the
+ *  jobs named as the registry, each described ONLY by id,
+ *  profile, and status via describeOrchestrationJob - a
+ *  job's ask and consolidated result are the job's content
+ *  and never enter a refusal - plus a fold correction when
+ *  exactly one job id matches folded for case and
+ *  separators via normalizeOrchestrationJobId.
+ *  findOrchestrationJob resolves an exact id or throws the
+ *  blocker. The blocker reads through readJobs directly.
+ *  getJob keeps its null contract for internal callers -
+ *  the seam stays as it is by design. */
+export function orchestrationJobBlocker(root: string, id: string): string | null {
+  const items = readJobs(root);
+  const exact = items.find(j => j.id === id);
+  if (exact) return null;
+  const registry = items.length ? items.map(describeOrchestrationJob).join(", ") : "none";
+  const target = normalizeOrchestrationJobId(id ?? "");
+  const matches = target ? items.filter(j => normalizeOrchestrationJobId(j.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown job \"" + id + "\". Jobs: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function findOrchestrationJob(root: string, id: string): OrchestrationJob {
+  const blocker = orchestrationJobBlocker(root, id);
+  if (blocker) throw new Error(blocker);
+  const found = readJobs(root).find(j => j.id === id);
+  if (!found) throw new Error(orchestrationJobBlocker(root, id) ?? "Unknown job \"" + id + "\"");
+  return found;
+}
+
 /** A team that does not fit the hiring context's pool: the numbers
  *  ride as data so the hire door can continue the turn into its next
  *  tranche and retry, or answer with a value result, instead of the
