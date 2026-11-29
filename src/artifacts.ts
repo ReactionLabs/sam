@@ -650,7 +650,18 @@ function describeArtifact(a: Pick<ArtifactSummary, "id" | "kind" | "version">): 
  *  contracts for internal callers (the dashboard and the
  *  chat tool ride them) - the seam stays as it is by
  *  design. */
-export function artifactShowBlocker(artifacts: readonly Pick<ArtifactSummary, "id" | "kind" | "version">[], value: unknown, profile: string): string | null {
+/** The ONE source for an artifact door's unknown-id
+ *  refusal text, shared by every CLI door that resolves
+ *  an artifact id against the named profile's registry
+ *  (show, versions, update): the value echoed, the
+ *  profile's artifacts named as the registry, each
+ *  described ONLY by id, kind, and version via
+ *  describeArtifact - an artifact's title and content
+ *  never enter a refusal - plus a fold correction when
+ *  exactly one artifact id matches folded for case and
+ *  separators via normalizeArtifactId. Returns null
+ *  when the value IS an exact id in the registry. */
+function artifactRegistryRefusal(artifacts: readonly Pick<ArtifactSummary, "id" | "kind" | "version">[], value: unknown, profile: string): string | null {
   if (typeof value === "string" && artifacts.some(a => a.id === value)) return null;
   const registry = artifacts.length ? artifacts.map(describeArtifact).join(", ") : "none";
   const target = typeof value === "string" ? normalizeArtifactId(value) : "";
@@ -659,10 +670,81 @@ export function artifactShowBlocker(artifacts: readonly Pick<ArtifactSummary, "i
   return "Unknown artifact \"" + String(value) + "\" for profile \"" + profile + "\". Artifacts for profile \"" + profile + "\": " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
 }
 
+export function artifactShowBlocker(artifacts: readonly Pick<ArtifactSummary, "id" | "kind" | "version">[], value: unknown, profile: string): string | null {
+  return artifactRegistryRefusal(artifacts, value, profile);
+}
+
 export function findArtifactForShow(root: string, id: string, profile: string): Artifact {
   const found = getArtifact(root, id, profile);
   if (found) return found;
   throw new Error(artifactShowBlocker(listArtifacts(root, profile), id, profile) ?? "Unknown artifact \"" + id + "\" for profile \"" + profile + "\"");
+}
+
+/** The artifact gates for the artifact versions and
+ *  update doors (refusal-class sweep, 2026-11-29): CLI
+ *  `artifacts versions <id>` rode listArtifactVersions
+ *  with a raw id in the CLI door itself, so an unknown
+ *  id - or a real artifact id typed folded - printed an
+ *  empty list and exited 0, a silent empty read at the
+ *  door the owner uses to read back one deliverable's
+ *  version history (every artifact carries at least
+ *  version 1, so an empty list is always a wrong id,
+ *  never a true answer); and CLI `artifacts update
+ *  <id>` rode updateArtifact with a raw id, so the same
+ *  wrong id died on the bare "Artifact not found: <id>"
+ *  naming no profile and no registry and offering no
+ *  fold correction - and the refusal landed INSIDE the
+ *  store seam, so a typo at the door wrote an
+ *  artifact-failed ledger line and moved the
+ *  failed-history scorecard, recording a store failure
+ *  that never happened. artifactVersionsBlocker /
+ *  artifactUpdateBlocker are the ONE source over the
+ *  named profile's artifact registry for their doors
+ *  (the blocker takes the registry list, the
+ *  artifactShowBlocker shape; the refusal text itself
+ *  rides the one shared artifactRegistryRefusal across
+ *  all three artifact doors): an exact id under the
+ *  named profile reads no blocker; anything else
+ *  refuses with the shared text. The registry is the
+ *  NAMED profile's artifacts only, so an artifact
+ *  living under another profile is not in these doors'
+ *  registry and its existence never leaks into a
+ *  refusal here. findArtifactForVersions /
+ *  findArtifactForUpdate resolve through their blocker
+ *  before anything is listed or versioned and return
+ *  the registry summary, so the doors ride the resolved
+ *  canonical id; the gates are resolution only, so
+ *  versions then lists through listArtifactVersions
+ *  and update then rides updateArtifact, whose own
+ *  contracts (including the belongs-to refusal for an
+ *  internal caller passing a cross-profile id
+ *  directly) stay exactly as they are - and a refused
+ *  update writes NO artifact-failed line, because the
+ *  refusal happens at the door before the store seam
+ *  is reached. listArtifactVersions / updateArtifact
+ *  keep their contracts for internal callers (the
+ *  dashboard and the chat tool ride them) - the seams
+ *  stay as they are by design. */
+export function artifactVersionsBlocker(artifacts: readonly Pick<ArtifactSummary, "id" | "kind" | "version">[], value: unknown, profile: string): string | null {
+  return artifactRegistryRefusal(artifacts, value, profile);
+}
+
+export function findArtifactForVersions(root: string, id: string, profile: string): ArtifactSummary {
+  const registry = listArtifacts(root, profile);
+  const blocker = artifactVersionsBlocker(registry, id, profile);
+  if (blocker) throw new Error(blocker);
+  return registry.find(a => a.id === id) as ArtifactSummary;
+}
+
+export function artifactUpdateBlocker(artifacts: readonly Pick<ArtifactSummary, "id" | "kind" | "version">[], value: unknown, profile: string): string | null {
+  return artifactRegistryRefusal(artifacts, value, profile);
+}
+
+export function findArtifactForUpdate(root: string, id: string, profile: string): ArtifactSummary {
+  const registry = listArtifacts(root, profile);
+  const blocker = artifactUpdateBlocker(registry, id, profile);
+  if (blocker) throw new Error(blocker);
+  return registry.find(a => a.id === id) as ArtifactSummary;
 }
 
 /** One historical version of an artifact, or null. Versions are
