@@ -305,6 +305,58 @@ export function updateEngineTask(root: string, id: string, patch: Partial<Engine
   return next;
 }
 
+function normalizeEngineTaskId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+function describeEngineTask(t: Pick<EngineTask, "id" | "actor" | "status">): string {
+  return t.id + " (actor \"" + t.actor + "\", status \"" + t.status + "\")";
+}
+
+/** The engine gate for the engine push door
+ *  (refusal-class sweep, 2026-11-29): CLI `engine push
+ *  <task-id>` rode listEngineTasks().find with a raw id in
+ *  the CLI door itself, so an unknown id - or a real task id
+ *  typed folded (upper-case, or without its hyphens) - died
+ *  on the bare "Unknown engine task: <id>", naming no
+ *  registry and offering no fold correction, at the door
+ *  the owner uses to propose pushing a finished engine
+ *  run's sam/<task> branch (the proposal itself rides the
+ *  ONE gate; this door is where a mistyped id silently loses
+ *  the branch it meant). enginePushBlocker is the ONE
+ *  source over the engine task registry for this door (the
+ *  blocker takes the registry list, the
+ *  approvalInspectBlocker shape for function stores): an
+ *  exact id in ANY state reads no blocker - resolution is
+ *  not a state judgment, and the door's own branch and
+ *  pending-changes checks stay the ONE source for whether a
+ *  resolved task can be proposed; anything else refuses
+ *  with the value echoed and the engine tasks named as the
+ *  registry, each described ONLY by id, actor, and status
+ *  via describeEngineTask - a task's title, spec, and
+ *  result never enter a refusal - plus a fold correction
+ *  when exactly one task id matches folded for case and
+ *  separators via normalizeEngineTaskId.
+ *  findEngineTaskForPush resolves through the blocker
+ *  before anything is proposed. listEngineTasks /
+ *  getEngineTask keep their contracts for internal callers
+ *  (the drain, the dashboard, and the ONE gate's engine
+ *  executor ride them) - the seam stays as it is by design. */
+export function enginePushBlocker(tasks: readonly Pick<EngineTask, "id" | "actor" | "status">[], value: unknown): string | null {
+  if (typeof value === "string" && tasks.some(t => t.id === value)) return null;
+  const registry = tasks.length ? tasks.map(describeEngineTask).join(", ") : "none";
+  const target = typeof value === "string" ? normalizeEngineTaskId(value) : "";
+  const matches = target ? tasks.filter(t => normalizeEngineTaskId(t.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown engine task \"" + String(value) + "\". Engine tasks: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+
+export function findEngineTaskForPush(root: string, id: string): EngineTask {
+  const found = getEngineTask(root, id);
+  if (found) return found;
+  throw new Error(enginePushBlocker(listEngineTasks(root), id) ?? "Unknown engine task \"" + id + "\"");
+}
+
 /** The engine binary this install would run: the operator's
  *  SAM_ENGINE_BIN when it names an executable file, else "claude"
  *  found on PATH. Null means not installed - the state the box is
