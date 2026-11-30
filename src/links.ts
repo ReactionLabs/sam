@@ -406,6 +406,52 @@ export function findLinkMemberToRemove(root:string,id:string,member:string):{gro
  if(blocker)throw new Error(blocker);
  return {group,member};
 }
+/** The link gate for the links talk door
+ *  (refusal-class sweep, 2026-11-30): the add, remove,
+ *  and delete doors on this registry all read it
+ *  through a fold-corrected ONE source, but CLI
+ *  `links talk <id> <from> <to> <message>` rode
+ *  linkExchange in collab.ts with a raw id and raw
+ *  speaker names, so an unknown or folded id died on
+ *  the bare "Link not found" - the value not even
+ *  echoed, no registry named, no fold correction -
+ *  and a speaker who is not a member, or a real
+ *  member typed folded, died on the bare "Both
+ *  profiles must belong to the link", which cannot
+ *  tell an unknown name from a folded member. Talk
+ *  is the consequential door of the family: it runs
+ *  a real model turn as the responder and creates
+ *  the link chat when none exists, so a miss the
+ *  owner cannot diagnose is a turn that never ran.
+ *  The door now resolves FIRST through
+ *  linkTalkBlocker: the id through linkDeleteBlocker
+ *  (the registry's ONE source) and each speaker,
+ *  from before to, through linkMemberRemoveBlocker
+ *  (the ONE source over a group's membership - the
+ *  refusal describes the group only by id, name, and
+ *  member count, with the fold correction when
+ *  exactly one member matches). findLinkForTalk
+ *  resolves the group and both speakers or throws.
+ *  linkExchange keeps its bare contract for internal
+ *  callers (the sam_ask_linked own tool rides it with
+ *  ids and names from its own turn); its
+ *  self-exchange and message-shape refusals are
+ *  informative and stay its own answers. */
+export function linkTalkBlocker(root:string,id:string,from:string,to:string):string|null{
+ const group=links(root).find(g=>g.id===id);
+ if(!group)return linkDeleteBlocker(root,id);
+ for(const who of [from,to]){
+  const memberBlocker=linkMemberRemoveBlocker(root,group.id,who);
+  if(memberBlocker)return memberBlocker;
+ }
+ return null;
+}
+export function findLinkForTalk(root:string,id:string,from:string,to:string):{group:LinkGroup;from:string;to:string}{
+ const group=findLink(root,id);
+ const blocker=linkTalkBlocker(root,group.id,from,to);
+ if(blocker)throw new Error(blocker);
+ return {group,from,to};
+}
 // The scopes one actor may read: its own level plus every link it belongs to.
 // The core actor "sam" owns the core level. A named profile NEVER sees the
 // core, and never sees another profile's private scope, linked or not.
