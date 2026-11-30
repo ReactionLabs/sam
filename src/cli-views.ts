@@ -1,4 +1,4 @@
-import { ChatStore, findChatForRead } from "./chats.js";
+import { ChatStore, chatActionsListBlocker, findChatForActionsList, findChatForRead } from "./chats.js";
 import { actionProfileBlocker, listActions, type ActionProposal } from "./actions.js";
 import { readActivity, type ActivityLine } from "./activity.js";
 import { buildStatusPayload } from "./status.js";
@@ -93,20 +93,47 @@ export function actionsListActorBlocker(root: string, actor: string): string | n
   return actionProfileBlocker(root, actor);
 }
 
+/** The actions list door's name over the chat registry's
+ *  ONE source for its --chat filter: `actions list --chat
+ *  <id>` rode actionsView with the raw id, so an unknown
+ *  or folded chat id read as a silent empty list with
+ *  exit 0 - byte-identical to a registered chat that
+ *  genuinely proposed nothing on the ONE gate (live proof
+ *  2026-11-30: --chat deadbeef-0000... and the upper-case
+ *  form of live chat 447baf8d both printed [] exit 0,
+ *  while exact chat 5d363679 read back its 4 cards).
+ *  actionsListChatBlocker is this door's name over
+ *  chatActionsListBlocker in chats.ts (the chat registry
+ *  ONE source the chats doors ride, so the doors can
+ *  never drift): the CLI door resolves a GIVEN --chat
+ *  FIRST and reads only the resolved canonical id. The
+ *  registry covers every chat a card can name - chats
+ *  are never hard-deleted, only archived, and the
+ *  registry reads includeArchived - so no stored chatId
+ *  is phantomed out. An exact chat reads no blocker, and
+ *  its empty list then truly means that chat proposed
+ *  nothing. */
+export function actionsListChatBlocker(root: string, chat: string): string | null {
+  return chatActionsListBlocker(root, chat);
+}
+
 /** The CLI actions list door's gated read: a GIVEN --actor
- *  resolves through actionsListActorBlocker FIRST and only
- *  a resolved name is read; no --actor still lists every
- *  action, unchanged, and --pending / --chat ride raw as
- *  before (a status and a chat id, not registry entries).
- *  A refused list reads nothing and creates no store. */
+ *  resolves through actionsListActorBlocker FIRST and a
+ *  GIVEN --chat resolves through findChatForActionsList,
+ *  and only resolved values are read; no --actor and no
+ *  --chat still list every action, unchanged, and
+ *  --pending rides raw as before (a status, not a
+ *  registry entry). A refused list reads nothing and
+ *  creates no store. */
 export function findActionsForList(root: string, opts: { pending?: boolean; chat?: string; actor?: string } = {}): ActionProposal[] {
   if (opts.actor !== undefined) {
     const blocker = actionsListActorBlocker(root, opts.actor);
     if (blocker) throw new Error(blocker);
   }
+  const chatId = opts.chat !== undefined ? findChatForActionsList(root, opts.chat).id : undefined;
   let items = listActions(root);
   if (opts.pending) items = items.filter(a => a.status === "pending");
-  if (opts.chat) items = items.filter(a => a.chatId === opts.chat);
+  if (chatId) items = items.filter(a => a.chatId === chatId);
   if (opts.actor) items = items.filter(a => a.actor === opts.actor);
   return items;
 }
