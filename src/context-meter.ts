@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import type { TurnRoute } from "./budgets.js";
 import { readActivity, recordActivity } from "./activity.js";
 import { errorReason } from "./error-reason.js";
+import { ChatStore } from "./chats.js";
 
 // Context metering (Program H, self-knowledge item D - filed
 // requirement 5): injected-context size per turn is a
@@ -210,6 +211,63 @@ export function contextSummary(
     if (filter.route && entry.route !== filter.route) return false;
     return true;
   }));
+}
+
+function normalizeContextProfileName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+/** The ONE source for why a context summary cannot be filtered
+ *  to this actor: the name is not in the profile registry
+ *  ("sam", the implicit core profile, plus every registered
+ *  agent), so no turn ever recorded context under it - yet the
+ *  raw filter's honest answer for a name with no rows is a
+ *  ZERO summary (0 turns, 0 chars, lastAt null), byte-identical
+ *  in shape to a registered profile that genuinely recorded
+ *  no turns: a folded typo ("DIP" for "dip", "Second Shift"
+ *  for "second-shift") silently reports that the profile
+ *  carried no context, ever, at the door the owner uses to
+ *  read what context a profile's turns injected - the filter
+ *  phantom's same direction as its usage-summary sibling,
+ *  here over the context record itself (live proof
+ *  2026-11-30: --actor DIP, nosuchprofile, and "Second Shift"
+ *  all printed the zero summary exit 0 while exact dip holds
+ *  7 turns / 163,461 chars). When exactly one valid profile
+ *  matches the bad name folded for case and separators, the
+ *  refusal names it. Null means the actor can be named.
+ *  contextSummary itself stays permissive by design: internal
+ *  callers name their actor by construction (or not at all),
+ *  and a profile removed after turns were recorded under it
+ *  leaves those turns readable at the store seam - it is NOT
+ *  gated here. */
+export function contextSummaryBlocker(root: string, actor: string): string | null {
+  const db = new ChatStore(root);
+  let names: string[];
+  try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+  if (names.includes(actor)) return null;
+  const target = normalizeContextProfileName(actor ?? "");
+  const matches = target ? names.filter(n => normalizeContextProfileName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown profile \"" + actor + "\" in usage context filter. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+/** The CLI context door's gated read: a GIVEN --actor
+ *  resolves through contextSummaryBlocker FIRST and only a
+ *  resolved name is read, so its zero summary then truly
+ *  means that profile recorded no turns; no --actor still
+ *  summarizes every profile, unchanged, and the --route
+ *  filter rides raw as before (it names a turn fact, not a
+ *  registry entry). A refused summary reads nothing and
+ *  records nothing. */
+export function findContextSummary(
+  root: string,
+  filter: { actor?: string; route?: string } = {},
+): ContextSummary {
+  if (filter.actor !== undefined) {
+    const blocker = contextSummaryBlocker(root, filter.actor);
+    if (blocker) throw new Error(blocker);
+  }
+  return contextSummary(root, filter);
 }
 
 /** Today's meter only (UTC date of `now`), mirroring
