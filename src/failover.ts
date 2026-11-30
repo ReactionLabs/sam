@@ -385,6 +385,41 @@ export function failoverProfileBlocker(root: string, profile: string): string | 
   return "Unknown profile \"" + profile + "\" in failover route detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
 }
 
+/** The read door's name over the failover profile
+ *  registry's ONE source: `agents fallbacks <name>` is
+ *  the one failover door that still rode the store
+ *  raw - add-fallback and clear-fallbacks both refuse
+ *  an unknown profile through failoverProfileBlocker,
+ *  but the read door passed the raw name into
+ *  fallbackRoutes, whose honest empty list for a
+ *  phantom is byte-identical to a real profile with
+ *  no routes: a folded typo ("Second Shift" for
+ *  "second-shift") silently read as no failover
+ *  routes while the real profile's routes stood, and
+ *  the operator could not tell a typo from a profile
+ *  that genuinely has none. failoverReadBlocker is
+ *  this door's name over failoverProfileBlocker (the
+ *  ONE source the add and clear doors ride, so the
+ *  failover doors can never drift): the CLI door
+ *  resolves the profile FIRST and reads only a
+ *  resolved name. An exact registered name (sam or a
+ *  registered agent) reads no blocker, and its empty
+ *  list then truly means no routes. fallbackRoutes
+ *  itself stays permissive by design (turnRoutes
+ *  names its profile by construction from the
+ *  speaking chat, and a profile removed after routes
+ *  name it keeps its stored row readable at the
+ *  store seam) - it is NOT gated here. */
+export function failoverReadBlocker(root: string, profile: string): string | null {
+  return failoverProfileBlocker(root, profile);
+}
+
+export function findFallbacksForRead(root: string, profile: string): { profile: string; fallbacks: FallbackRoute[] } {
+  const blocker = failoverReadBlocker(root, profile);
+  if (blocker) throw new Error(blocker);
+  return { profile, fallbacks: fallbackRoutes(root, profile) };
+}
+
 export function clearFallbackRoutes(root: string, profile: string): boolean {
   if (!storeExists(root)) return false;
   const db = openFallbacksGuarded(root, "write");
