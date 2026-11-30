@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
-import { ChatStore } from "./chats.js";
+import { ChatStore, chatBackgroundListBlocker, findChatForBackgroundList } from "./chats.js";
 import { readActivity, recordActivity } from "./activity.js";
 import { errorReason } from "./telegram.js";
 
@@ -175,6 +175,29 @@ export function listBackgroundTasks(root: string): BackgroundTask[] {
     return items;
   } catch (error) { failBackgroundStore(root, "read", error); }
   finally { db.close(); }
+}
+/** The background list --chat filter door's names over
+ *  the chat registry's ONE source (chatBackgroundListBlocker
+ *  in chats.ts): backgroundListChatBlocker reads whether a
+ *  GIVEN --chat can be named at all, and
+ *  findBackgroundTasksForList resolves it FIRST through
+ *  findChatForBackgroundList and filters only by the
+ *  resolved canonical id; no --chat lists every task,
+ *  unchanged. The resolution runs BEFORE
+ *  listBackgroundTasks on purpose: a refused list reads
+ *  no task and creates no background store (that read on
+ *  a storeless install creates nothing, and the gate
+ *  keeps it that way). listBackgroundTasks keeps its
+ *  permissive contract for internal callers (dashboard
+ *  status, the morning brief, and the drain name their
+ *  chat by construction or not at all). */
+export function backgroundListChatBlocker(root: string, chat: string): string | null {
+  return chatBackgroundListBlocker(root, chat);
+}
+export function findBackgroundTasksForList(root: string, opts: { chat?: string } = {}): BackgroundTask[] {
+  const chatId = opts.chat !== undefined ? findChatForBackgroundList(root, opts.chat).id : undefined;
+  const items = listBackgroundTasks(root);
+  return chatId === undefined ? items : items.filter(t => t.chatId === chatId);
 }
 export function getBackgroundTask(root: string, id: string): BackgroundTask | null {
   if (!existsSync(bgDbFile(root)) && !existsSync(bgFile(root))) return null;
