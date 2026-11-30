@@ -6,6 +6,7 @@ import { MemoryStore, type MemoryRecord } from "./memory.js";
 import { activeSuppressions, needleMatches, recordSuppressionBlock, MemorySuppressedError, type CaptureSuppression } from "./capture-guard.js";
 import { readActivity, recordActivity } from "./activity.js";
 import { errorReason } from "./error-reason.js";
+import { ChatStore } from "./chats.js";
 
 // Episodic memory (program P4): a dated summary record per profile of what
 // happened in its chats that day, so SAM answers from a lived history, not
@@ -322,4 +323,58 @@ export function listEpisodes(root: string, profile?: string): MemoryRecord[] {
     const records = profile ? store.list(undefined, [episodeScope(profile)]) : store.list(undefined);
     return records.filter(r => r.source.startsWith("episode:"));
   } finally { store.close(); }
+}
+
+function normalizeEpisodeProfileName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+/** The ONE source for why an episodes list cannot be filtered
+ *  to this profile: the name is not in the profile registry
+ *  ("sam", the implicit core profile, plus every registered
+ *  agent), so no episode was ever written under it - yet the
+ *  raw filter's honest answer for a well-formed name with no
+ *  rows is an EMPTY list, byte-identical to a registered
+ *  profile that genuinely holds no episodes, and a folded
+ *  name ("DIP" for "dip", "Second Shift" for "second-shift")
+ *  died on listEpisodes' bare "Invalid profile" with no
+ *  registry named and no correction offered, at the door the
+ *  owner uses to read a profile's episodic history (live
+ *  proof 2026-11-30: --profile nosuchprofile printed []
+ *  exit 0, --profile DIP and --profile "Second Shift" both
+ *  printed exactly "SAM error: Invalid profile", while the
+ *  exact dip profile and the unfiltered list both read [] -
+ *  the live install holds no episodes, so the phantom and
+ *  the truth were the same bytes in the well-formed
+ *  direction). When exactly one valid profile matches the
+ *  bad name folded for case and separators, the refusal
+ *  names it. Null means the profile can be named.
+ *  listEpisodes itself keeps its existing contract for
+ *  internal callers (consolidation and the memory surfaces
+ *  name their profile by construction, and a profile removed
+ *  after episodes were written under it leaves those episodes
+ *  readable at the store seam) - it is NOT gated here. */
+export function episodeListBlocker(root: string, profile: string): string | null {
+  const db = new ChatStore(root);
+  let names: string[];
+  try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+  if (names.includes(profile)) return null;
+  const target = normalizeEpisodeProfileName(profile ?? "");
+  const matches = target ? names.filter(n => normalizeEpisodeProfileName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown profile \"" + profile + "\" in episodes list filter. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+/** The CLI episodes list door's gated read: a GIVEN
+ *  --profile resolves through episodeListBlocker FIRST and
+ *  only a resolved name is read, so its empty list then
+ *  truly means that profile holds no episodes; no --profile
+ *  still lists every profile, unchanged. A refused list
+ *  reads nothing and creates no store. */
+export function findEpisodesForList(root: string, profile?: string): MemoryRecord[] {
+  if (profile !== undefined) {
+    const blocker = episodeListBlocker(root, profile);
+    if (blocker) throw new Error(blocker);
+  }
+  return listEpisodes(root, profile);
 }
