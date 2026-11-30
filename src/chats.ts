@@ -1163,6 +1163,55 @@ export function chatBackgroundListBlocker(root: string, value: unknown): string 
 export function findChatForBackgroundList(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatBackgroundListBlocker);
 }
+/** The chat gate for the coding list --chat filter
+ *  door (refusal-class sweep, 2026-11-30): CLI
+ *  `coding list --chat <id>` filtered listCodingTasks
+ *  in the CLI door itself with a raw id, so an unknown
+ *  id - or a real chat id typed folded (upper-case, or
+ *  without its hyphens) - read as a silent empty list
+ *  with exit 0, byte-identical to a registered chat
+ *  that genuinely queued no coding work, at the door
+ *  the owner uses to audit what coding one
+ *  conversation set running (live proof 2026-11-30:
+ *  the live coding store holds 13 tasks, 1 of them
+ *  under live chat 447baf8d, and --chat deadbeef-0000
+ *  and the upper-case form of 447baf8d both printed []
+ *  with exit 0 - the folded form of a chat that HAS a
+ *  task read as that chat having queued nothing).
+ *  chatCodingListBlocker is this door's name over the
+ *  chat registry's ONE source (the shared
+ *  chatRegistryBlocker the show, read, resume, send,
+ *  reset, resend, react, event, rename, pin, branch,
+ *  archive, actions list, and background list doors
+ *  ride, so the doors can never drift): the CLI door
+ *  resolves a GIVEN --chat FIRST and reads only the
+ *  resolved canonical id. The writer set is graded:
+ *  every stored task's chatId was validated at queue
+ *  time (queueCodingTask rides ChatStore.messages,
+ *  which throws for an unknown chat; the
+ *  sam_coding_task chat tool and the self-work bridge
+ *  name their chat by construction), and chats are
+ *  never hard-deleted, only archived, with the
+ *  registry reading includeArchived - so an exact
+ *  chat id in ANY state reads no blocker and no
+ *  stored chatId is phantomed out; anything else
+ *  refuses before anything is listed, with the value
+ *  echoed and the chats named as the registry, each
+ *  described ONLY by id, profile, and state via
+ *  describeChat - a chat's title and message content
+ *  never enter a refusal - plus a fold correction
+ *  when exactly one chat id matches folded for case
+ *  and separators via normalizeChatId.
+ *  findChatForCodingList resolves an exact id or
+ *  throws the blocker. ChatStore keeps its contracts
+ *  for internal callers - the seam stays as it is by
+ *  design. */
+export function chatCodingListBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForCodingList(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatCodingListBlocker);
+}
 
 export function chatEventProfileBlocker(root: string, profile: string): string | null {
   const db = new ChatStore(root);

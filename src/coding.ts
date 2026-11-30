@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
-import { ChatStore } from "./chats.js";
+import { ChatStore, chatCodingListBlocker, findChatForCodingList } from "./chats.js";
 import { readActivity, recordActivity } from "./activity.js";
 import { codeRoot, codeWrites, type CodeWriteRecord } from "./code.js";
 import { codeRootGitBlocker, commitTaskPaths, prepareTaskBranch, type CodingGitState } from "./git-work.js";
@@ -455,6 +455,30 @@ export function listCodingTasks(root: string): CodingTask[] {
     return items;
   } catch (error) { failCodingStore(root, "read", error); }
   finally { db.close(); }
+}
+/** The coding list --chat filter door's names over
+ *  the chat registry's ONE source (chatCodingListBlocker
+ *  in chats.ts): codingListChatBlocker reads whether a
+ *  GIVEN --chat can be named at all, and
+ *  findCodingTasksForList resolves it FIRST through
+ *  findChatForCodingList and filters only by the
+ *  resolved canonical id; no --chat lists every task,
+ *  unchanged. The resolution runs BEFORE
+ *  listCodingTasks on purpose: a refused list reads
+ *  no task and creates no coding store (that read on
+ *  a storeless install creates nothing, and the gate
+ *  keeps it that way). listCodingTasks keeps its
+ *  permissive contract for internal callers (the
+ *  drain, codingSummary, the push door's registry
+ *  read, and the self-work loop name their chat by
+ *  construction or not at all). */
+export function codingListChatBlocker(root: string, chat: string): string | null {
+  return chatCodingListBlocker(root, chat);
+}
+export function findCodingTasksForList(root: string, opts: { chat?: string } = {}): CodingTask[] {
+  const chatId = opts.chat !== undefined ? findChatForCodingList(root, opts.chat).id : undefined;
+  const items = listCodingTasks(root);
+  return chatId === undefined ? items : items.filter(t => t.chatId === chatId);
 }
 export function getCodingTask(root: string, id: string): CodingTask | null {
   if (!existsSync(codingDbFile(root)) && !existsSync(codingFile(root))) return null;
