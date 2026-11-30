@@ -4,6 +4,7 @@ import type { TurnRoute } from "./budgets.js";
 import type { ModelTier } from "./model-routing.js";
 import { readActivity, recordActivity } from "./activity.js";
 import { errorReason } from "./error-reason.js";
+import { ChatStore } from "./chats.js";
 
 // Token spend accounting (program P11): every model response that carries
 // a provider usage object lands one line in .sam/usage.jsonl, stamped with
@@ -281,6 +282,63 @@ export function usageSummary(
     if (filter.model && entry.model !== filter.model) return false;
     return true;
   }));
+}
+
+function normalizeUsageProfileName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+/** The ONE source for why a usage summary cannot be filtered
+ *  to this actor: the name is not in the profile registry
+ *  ("sam", the implicit core profile, plus every registered
+ *  agent), so no turn ever recorded spend under it - yet the
+ *  raw filter's honest answer for a name with no rows is a
+ *  ZERO summary (0 calls, 0 tokens, lastAt null), byte-
+ *  identical in shape to a registered profile that genuinely
+ *  spent nothing: a folded typo ("DIP" for "dip", "Second
+ *  Shift" for "second-shift") silently reports that the
+ *  profile spent nothing, ever, at the door the owner uses
+ *  to read what a profile has spent - the filter phantom's
+ *  most dangerous direction, here over the spend record
+ *  itself (live proof 2026-11-30: --actor DIP, nosuchprofile,
+ *  and "Second Shift" all printed the zero summary exit 0
+ *  while exact dip holds 121 calls / 1,279,781 tokens).
+ *  When exactly one valid profile matches the bad name
+ *  folded for case and separators, the refusal names it.
+ *  Null means the actor can be named. usageSummary itself
+ *  stays permissive by design: the dashboard status and the
+ *  observability fold name their actor by construction (or
+ *  not at all), and a profile removed after spend was
+ *  recorded under it leaves that spend readable at the store
+ *  seam - it is NOT gated here. */
+export function usageSummaryBlocker(root: string, actor: string): string | null {
+  const db = new ChatStore(root);
+  let names: string[];
+  try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+  if (names.includes(actor)) return null;
+  const target = normalizeUsageProfileName(actor ?? "");
+  const matches = target ? names.filter(n => normalizeUsageProfileName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown profile \"" + actor + "\" in usage summary filter. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+/** The CLI summary door's gated read: a GIVEN --actor
+ *  resolves through usageSummaryBlocker FIRST and only a
+ *  resolved name is read, so its zero summary then truly
+ *  means that profile spent nothing; no --actor still
+ *  summarizes every profile, unchanged, and the --route /
+ *  --model filters ride raw as before (they name provider
+ *  facts, not registry entries). A refused summary reads
+ *  nothing and records nothing. */
+export function findUsageSummary(
+  root: string,
+  filter: { actor?: string; route?: string; model?: string } = {},
+): UsageSummary {
+  if (filter.actor !== undefined) {
+    const blocker = usageSummaryBlocker(root, filter.actor);
+    if (blocker) throw new Error(blocker);
+  }
+  return usageSummary(root, filter);
 }
 
 /** Today's ledger only. The all-time summary is a different number and
