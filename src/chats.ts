@@ -947,6 +947,48 @@ export function findChatForRename(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatRenameBlocker);
 }
 
+/** The chat gate for the chats pin and unpin doors
+ *  (refusal-class sweep, 2026-11-30): CLI `chats pin
+ *  <id>` and `chats unpin <id>` are the next chats
+ *  manage doors the census takes up after rename, and
+ *  both rode pinManagedChat in chat-manage.ts with a
+ *  raw id, so an unknown id - or a real chat id typed
+ *  folded (upper-case, or without its hyphens) - died
+ *  on requireManaged's bare "Chat not found: X": the
+ *  value echoed, but no registry named and no fold
+ *  correction offered, at the doors the owner uses to
+ *  pin or unpin one of SAM's chats from the terminal.
+ *  Pin and unpin are ONE seam with a boolean, so they
+ *  share ONE gate: chatPinBlocker is these doors' name
+ *  over the chat registry's ONE source (the shared
+ *  chatRegistryBlocker the show, read, resume, send,
+ *  reset, resend, react, event, and rename doors ride,
+ *  so the chats doors can never drift): the CLI doors
+ *  resolve the chat FIRST and ride the resolved
+ *  canonical id into pinManagedChat. An exact chat id
+ *  in ANY state reads no blocker (resolution only:
+ *  what pin or unpin does with a resolved chat -
+ *  requireManaged's visitor refusal and its belongs-to
+ *  refusal for a chat bound to another profile - stays
+ *  the manage seam's own answers, unchanged); anything
+ *  else refuses BEFORE any chat is pinned or unpinned,
+ *  with the value echoed and the chats named as the
+ *  registry, each described ONLY by id, profile, and
+ *  state via describeChat - a chat's title and message
+ *  content never enter a refusal - plus a fold
+ *  correction when exactly one chat id matches folded
+ *  for case and separators via normalizeChatId.
+ *  pinManagedChat and requireManaged keep their bare
+ *  contracts for internal callers (the sam_manage_chats
+ *  own tool rides them with ids from its own turn) -
+ *  the seam stays as it is by design. */
+export function chatPinBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForPin(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatPinBlocker);
+}
+
 export function chatEventProfileBlocker(root: string, profile: string): string | null {
   const db = new ChatStore(root);
   let names: string[];
