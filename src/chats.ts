@@ -637,6 +637,51 @@ export function findChatForResume(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatResumeBlocker);
 }
 
+/** The chat gate for the chats send door (refusal-class
+ *  sweep, 2026-11-29): CLI `chats send <id> <message>`
+ *  rode runChatTurn directly with a raw id, and
+ *  runChatTurn resolves the chat deep in its seam (the
+ *  history read, after route resolution), so an unknown
+ *  id - or a real chat id typed folded (upper-case, or
+ *  without its hyphens) - died on the bare "Chat not
+ *  found", echoing not even the value, naming no
+ *  registry and offering no fold correction, at the
+ *  door the owner uses to run a turn from the terminal.
+ *  Send is the chats family's first WRITE door in the
+ *  census: a miss is not a failed read, it is a turn
+ *  that starts against nothing - and because a thrown
+ *  turn ledgers a turn-failed line (the 2026-11-29
+ *  18:04 seam), a typo at this door also polluted the
+ *  failure count the owner reads. chatSendBlocker is
+ *  this door's name over the chat registry's ONE
+ *  source: it shares the show/read/resume doors'
+ *  registry logic through chatRegistryBlocker so the
+ *  chats doors can never drift - an exact id in ANY
+ *  state reads no blocker (resolution only: what a
+ *  turn does with a resolved chat stays runChatTurn's
+ *  own behavior, unchanged); anything else refuses
+ *  BEFORE any turn runs, any model call is spent, any
+ *  message is stored, or any turn-failed line is
+ *  ledgered, with the value echoed and the chats named
+ *  as the registry, each described ONLY by id, profile,
+ *  and state via describeChat - a chat's title, its
+ *  message content, and the message the owner tried to
+ *  send never enter a refusal - plus a fold correction
+ *  when exactly one chat id matches folded for case
+ *  and separators via normalizeChatId.
+ *  findChatForSend resolves an exact id or throws the
+ *  blocker, and the CLI door rides the resolved
+ *  canonical id into runChatTurn and turnActions.
+ *  runChatTurn keeps its contract for internal callers
+ *  (every surface constructs its chat ids) - the seam
+ *  stays as it is by design. */
+export function chatSendBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForSend(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatSendBlocker);
+}
+
 export function chatEventProfileBlocker(root: string, profile: string): string | null {
   const db = new ChatStore(root);
   let names: string[];
