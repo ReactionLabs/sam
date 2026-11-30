@@ -866,6 +866,45 @@ export function findMessageForReact(root: string, chatId: string, messageId: str
   throw new Error(reactMessageBlocker(root, chatId, messageId) ?? "Unknown message \"" + messageId + "\"");
 }
 
+/** The chat gate for the chats event door (refusal-class
+ *  sweep, 2026-11-29): CLI `chats event <chat-id>` gated
+ *  its agent (chatEventProfileBlocker) and its kind
+ *  (teamEventKindBlocker) but rode the chat id RAW into
+ *  ChatStore.addEvent, so an unknown id - or a real chat
+ *  id typed folded (upper-case, or without its hyphens) -
+ *  died on the bare "Chat not found" from inside the
+ *  seam's transaction, echoing not even the value, naming
+ *  no registry and offering no fold correction, at the
+ *  door the owner uses to record a team event into a
+ *  chat's thread. Event is a WRITE door: the CLI door now
+ *  resolves the chat FIRST, before the agent and kind
+ *  gates, through chatEventBlocker / findChatForEvent,
+ *  this door's names over the chat registry's ONE source
+ *  (the shared chatRegistryBlocker the show, read,
+ *  resume, send, reset, resend, and react doors ride, so
+ *  the chats doors can never drift), and rides the
+ *  resolved canonical id into addEvent. An exact chat id
+ *  in ANY state reads no blocker (resolution only: what
+ *  event does with a resolved chat - the agent and kind
+ *  gates, addEvent's own validation and its insert -
+ *  stays exactly as it was, unchanged); anything else
+ *  refuses BEFORE any event is recorded, with the value
+ *  echoed and the chats named as the registry, each
+ *  described ONLY by id, profile, and state via
+ *  describeChat - a chat's title and message content
+ *  never enter a refusal - plus a fold correction when
+ *  exactly one chat id matches folded for case and
+ *  separators via normalizeChatId. addEvent keeps its
+ *  bare "Chat not found" contract for internal callers
+ *  (the team runtime and orchestration writers construct
+ *  their chat ids) - the seam stays as it is by design. */
+export function chatEventBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForEvent(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatEventBlocker);
+}
+
 export function chatEventProfileBlocker(root: string, profile: string): string | null {
   const db = new ChatStore(root);
   let names: string[];
