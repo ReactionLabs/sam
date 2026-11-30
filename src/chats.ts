@@ -905,6 +905,48 @@ export function findChatForEvent(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatEventBlocker);
 }
 
+/** The chat gate for the chats rename door (refusal-class
+ *  sweep, 2026-11-30): CLI `chats rename <id> <title>` is
+ *  the first of the chats manage doors (rename / pin /
+ *  unpin / branch / archive / unarchive) the census takes
+ *  up, and it rode renameManagedChat in chat-manage.ts
+ *  with a raw id, so an unknown id - or a real chat id
+ *  typed folded (upper-case, or without its hyphens) -
+ *  died on requireManaged's bare "Chat not found: X":
+ *  the value echoed, but no registry named and no fold
+ *  correction offered, at the door the owner uses to
+ *  retitle one of SAM's chats from the terminal. Rename
+ *  is a WRITE door: a folded id read as a dead end while
+ *  the retitle the owner meant never landed anywhere.
+ *  chatRenameBlocker is this door's name over the chat
+ *  registry's ONE source (the shared chatRegistryBlocker
+ *  the show, read, resume, send, reset, resend, react,
+ *  and event doors ride, so the chats doors can never
+ *  drift): the CLI door resolves the chat FIRST and rides
+ *  the resolved canonical id into renameManagedChat. An
+ *  exact chat id in ANY state reads no blocker
+ *  (resolution only: what rename does with a resolved
+ *  chat - requireManaged's visitor refusal and its
+ *  belongs-to refusal for a chat bound to another
+ *  profile - stays the manage seam's own answers,
+ *  unchanged); anything else refuses BEFORE any chat is
+ *  retitled, with the value echoed and the chats named
+ *  as the registry, each described ONLY by id, profile,
+ *  and state via describeChat - a chat's title and
+ *  message content never enter a refusal - plus a fold
+ *  correction when exactly one chat id matches folded
+ *  for case and separators via normalizeChatId.
+ *  renameManagedChat and requireManaged keep their bare
+ *  contracts for internal callers (the sam_manage_chats
+ *  own tool rides them with ids from its own turn) - the
+ *  seam stays as it is by design. */
+export function chatRenameBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForRename(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatRenameBlocker);
+}
+
 export function chatEventProfileBlocker(root: string, profile: string): string | null {
   const db = new ChatStore(root);
   let names: string[];
