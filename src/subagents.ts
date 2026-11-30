@@ -578,6 +578,58 @@ export function subagentProfileBlocker(root: string, profile: string): string | 
   return "Unknown profile \"" + profile + "\" in subagent detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
 }
 
+/** The ONE source for why a subagent list cannot be filtered
+ *  to this profile. subagentListBlocker is this door's name
+ *  over subagentProfileBlocker (the profile registry ONE
+ *  source the subagent spawn door rides, so the subagent
+ *  doors can never drift): the name is not in the profile
+ *  registry ("sam", the implicit core profile, plus every
+ *  registered agent), so no helper was ever hired under it -
+ *  yet the raw filter's honest answer for a name with no
+ *  rows is an EMPTY list, byte-identical to a registered
+ *  profile that genuinely never hired a helper, at the door
+ *  the owner uses to audit what helpers a profile started
+ *  (live proof 2026-11-30: the live registry holds 9
+ *  helpers, all under sam; --profile DIP, nosuchprofile, and
+ *  "Second Shift" all printed [] exit 0, and so did the
+ *  exact registered profile trading - the phantom and the
+ *  truth were the same bytes). The registry's writer set IS
+ *  the profile registry alone: every helper record's profile
+ *  is a profile the spawn doors validated or named by
+ *  construction (the sam_spawn_subagent chat tool names the
+ *  speaking chat's own profile; the orchestration lane
+ *  runner carries its job's stored profile), so no system
+ *  actors join the valid set here. A profile removed after a
+ *  spawn leaves its records readable on the unfiltered list;
+ *  it does not resurrect the name as a filter. When exactly
+ *  one valid profile matches the bad name folded for case
+ *  and separators, the refusal names it. Null means the
+ *  profile can be named. */
+export function subagentListBlocker(root: string, profile: string): string | null {
+  return subagentProfileBlocker(root, profile);
+}
+
+/** The CLI subagent list door's gated read: a GIVEN
+ *  --profile resolves through subagentListBlocker FIRST and
+ *  only a resolved name is read, so its empty list then
+ *  truly means that profile hired no helpers; no --profile
+ *  still lists every profile, unchanged. The resolution
+ *  runs BEFORE listSubagents on purpose: that read is not
+ *  pure - its orphan sweep can finish a stale running
+ *  helper as interrupted - so a refused list runs no sweep,
+ *  reads nothing, and creates no registry store.
+ *  listSubagents keeps its permissive contract for internal
+ *  callers (dashboard status, CLI overview, getSubagent,
+ *  and the orchestration surfaces name their profile by
+ *  construction, or not at all) - it is NOT gated here. */
+export function findSubagentsForList(root: string, profile?: string): Subagent[] {
+  if (profile !== undefined) {
+    const blocker = subagentListBlocker(root, profile);
+    if (blocker) throw new Error(blocker);
+  }
+  return listSubagents(root, profile);
+}
+
 function openSubagent(root: string, input: SpawnInput): Subagent {
   const prompt = input.prompt?.trim() ?? "";
   if (!prompt || prompt.length > 2000) throw new Error("Sub-agent prompt must be 1 to 2000 characters");
