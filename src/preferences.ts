@@ -134,6 +134,48 @@ export function findPreference(root: string, id: string): Preference {
     return found;
   } finally { store.close(); }
 }
+/** The read door's name over the profile registry's ONE
+ *  source: `preferences list --profile <name>` was the
+ *  one preferences door that still rode its registry
+ *  raw - add refuses an unknown profile through
+ *  preferenceProfileBlocker and revoke resolves its id
+ *  through findPreference, but the list door passed the
+ *  raw --profile value straight into
+ *  PreferenceStore.list, whose honest answer for a
+ *  profile with no rows is an empty list, byte-identical
+ *  to a registered profile that genuinely holds no
+ *  preferences: a folded typo ("DIP" for "dip", "Second
+ *  Shift" for "second-shift") silently read as that
+ *  profile carrying NO standing law at all, at the door
+ *  the owner uses to check what law a profile holds -
+ *  the fallbacks phantom's dangerous direction (a
+ *  phantom reads as holding nothing), here over law
+ *  itself. preferenceListBlocker is this door's name
+ *  over preferenceProfileBlocker (the ONE source the
+ *  add door rides, so the preferences doors can never
+ *  drift): the CLI door resolves a GIVEN --profile
+ *  FIRST and reads only a resolved name; no --profile
+ *  still lists every profile, unchanged. An exact
+ *  registered name (sam or a registered agent) reads
+ *  no blocker, and its empty list then truly means no
+ *  records. PreferenceStore.list itself stays
+ *  permissive by design (lawsFor and the dashboard
+ *  status name their profile by construction from the
+ *  speaking chat, and a profile removed after a
+ *  preference names it leaves the record readable at
+ *  the store seam) - it is NOT gated here. */
+export function preferenceListBlocker(root: string, profile: string): string | null {
+  return preferenceProfileBlocker(root, profile);
+}
+
+export function findPreferencesForList(root: string, profile?: string): Preference[] {
+  if (profile !== undefined) {
+    const blocker = preferenceListBlocker(root, profile);
+    if (blocker) throw new Error(blocker);
+  }
+  const store = new PreferenceStore(root);
+  try { return store.list(profile); } finally { store.close(); }
+}
 function key(profile:string,statement:string):string{return createHash("sha256").update(profile+"\n"+normalize(statement).toLowerCase()).digest("hex");}
 // Failure visibility (gap found 2026-11-15, hourly run
 // 02:04 EST): preferences.db is the store every profile's
