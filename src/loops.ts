@@ -276,6 +276,45 @@ export function loopProfileBlocker(root: string, profile: string): string | null
   return "Unknown profile \"" + profile + "\" in loop detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
 }
 
+/** The read door's name over the profile registry's ONE
+ *  source: `loops list --profile <name>` was the one
+ *  loops door that still rode its registry raw - open
+ *  refuses an unknown profile through loopProfileBlocker
+ *  and close resolves its id through findLoopToClose, but
+ *  the list door passed the raw --profile value straight
+ *  into listLoops, whose honest answer for a profile with
+ *  no loops is an empty list, byte-identical to a
+ *  registered profile that genuinely holds no open loops:
+ *  a folded typo ("DIP" for "dip", "Second Shift" for
+ *  "second-shift") silently read as that profile carrying
+ *  NO open loops at all, at the door the owner uses to
+ *  check what questions a profile is still watching -
+ *  the preferences list phantom's shape, here over the
+ *  SECOND ANSWERS record. loopListBlocker is this door's
+ *  name over loopProfileBlocker (the ONE source the open
+ *  door rides, so the loops doors can never drift): the
+ *  CLI door resolves a GIVEN --profile FIRST and reads
+ *  only a resolved name; no --profile still lists every
+ *  profile, unchanged. An exact registered name (sam or
+ *  a registered agent) reads no blocker, and its empty
+ *  list then truly means no loops. listLoops itself
+ *  stays permissive by design (recall, dueLoops, and the
+ *  dashboard status name their profile by construction,
+ *  and a profile removed after a loop names it leaves
+ *  the loop readable at the store seam) - it is NOT
+ *  gated here. */
+export function loopListBlocker(root: string, profile: string): string | null {
+  return loopProfileBlocker(root, profile);
+}
+
+export function findLoopsForList(root: string, profile?: string, status?: "open" | "closed"): OpenLoop[] {
+  if (profile !== undefined) {
+    const blocker = loopListBlocker(root, profile);
+    if (blocker) throw new Error(blocker);
+  }
+  return listLoops(root, { profile, status });
+}
+
 export function openLoop(root: string, input: { profile: string; chatId?: string | null; question: string; answer?: string; watchFor: string; dueInHours?: number }): OpenLoop {
   const question = (input.question ?? "").trim();
   const watchFor = (input.watchFor ?? "").trim();
