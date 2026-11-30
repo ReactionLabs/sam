@@ -753,6 +753,64 @@ function resetChatTurnInner(root: string, chatId: string): ChatResetResult {
   return { wasActive, ranForMs, cancelledQueued, abortedRequests };
 }
 
+function normalizeQueueItemId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+function describeQueueItem(item: QueueItem): string {
+  return item.id + " (status \"" + item.status + "\")";
+}
+function allQueueItemsForChat(root: string, chatId: string): QueueItem[] {
+  return chatQueueTouch(root, "read", () => {
+    const db = openStore(root);
+    try {
+      const rows = db.prepare("SELECT * FROM queue_items WHERE chat_id = ? ORDER BY created_at, rowid").all(chatId) as Array<Record<string, unknown>>;
+      return rows.map(rowToItem);
+    } finally { db.close(); }
+  });
+}
+/** The queue-item gate for the chats resend door
+ *  (refusal-class sweep, 2026-11-29): the door's second
+ *  registry. The chat half resolves in chats.ts through
+ *  the chats family's ONE source (chatResendBlocker);
+ *  the item half resolves HERE, against the resolved
+ *  chat's own queue items - an item that exists on
+ *  ANOTHER chat is not in this registry, so the seam's
+ *  old conflation (a row on the wrong chat reading
+ *  exactly like no row at all) becomes a refusal that
+ *  names this chat's items. An exact item id in ANY
+ *  status reads no blocker (resolution only: "Only a
+ *  failed message can be resent" stays
+ *  resendFailedMessage's own answer for a resolved
+ *  non-failed item, unchanged); anything else refuses
+ *  BEFORE any item is re-queued, any drain is kicked,
+ *  or any message-resent line is ledgered, with the
+ *  value echoed and the chat's queue items named as
+ *  the registry, each described ONLY by id and status
+ *  via describeQueueItem - an item's content is the
+ *  owner's message and never enters a refusal - plus
+ *  a fold correction when exactly one of the chat's
+ *  item ids matches folded for case and separators
+ *  via normalizeQueueItemId. findQueueItemForResend
+ *  resolves an exact id or throws the blocker, and
+ *  the CLI door rides the resolved canonical ids of
+ *  BOTH halves into resendFailedMessage, which keeps
+ *  its contract for internal callers (the dashboard
+ *  Resend POST constructs both ids). */
+export function resendItemBlocker(root: string, chatId: string, value: unknown): string | null {
+  const items = allQueueItemsForChat(root, chatId);
+  if (typeof value === "string" && items.some(i => i.id === value)) return null;
+  const registry = items.length ? items.map(describeQueueItem).join(", ") : "none";
+  const target = typeof value === "string" ? normalizeQueueItemId(value) : "";
+  const matches = target ? items.filter(i => normalizeQueueItemId(i.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown queue item \"" + String(value) + "\" for chat \"" + chatId + "\". Queue items for this chat: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function findQueueItemForResend(root: string, chatId: string, itemId: string): QueueItem {
+  const found = allQueueItemsForChat(root, chatId).find(i => i.id === itemId);
+  if (found) return found;
+  throw new Error(resendItemBlocker(root, chatId, itemId) ?? "Unknown queue item \"" + itemId + "\"");
+}
+
 /** Resend (chat trust sprint, Item 3): a failed owner message
  *  goes back on the queue AS ITSELF - the same queue item, the
  *  same saved chat_messages row - so the re-driven turn answers

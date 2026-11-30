@@ -729,6 +729,50 @@ export function findChatForReset(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatResetBlocker);
 }
 
+/** The chat gate for the chats resend door (refusal-class
+ *  sweep, 2026-11-29): CLI `chats resend <id> <item>` rode
+ *  resendFailedMessage with both ids raw, and the seam
+ *  conflates every miss into the one bare "Failed message
+ *  not found" - its item lookup is by item id alone, and a
+ *  row whose chat_id differs from the given chat reads
+ *  exactly like a row that does not exist - so an unknown
+ *  chat, an unknown item, an item from another chat, and a
+ *  folded spelling of either all read identically, naming
+ *  no registry and offering no fold correction, at the
+ *  door that re-drives a failed message. Resend is a
+ *  WRITE door with TWO registries: the chat resolves
+ *  here, through the chats family's ONE source (the
+ *  shared chatRegistryBlocker the show, read, resume,
+ *  send, and reset doors ride, so the chats doors can
+ *  never drift), and the item then resolves against that
+ *  chat's queue registry in chat-queue.ts
+ *  (resendItemBlocker / findQueueItemForResend) - the CLI
+ *  door checks the chat first, then the item, and rides
+ *  both resolved canonical ids into resendFailedMessage.
+ *  An exact chat id in ANY state reads no blocker
+ *  (resolution only: what resend does with a resolved
+ *  chat and item, including "Only a failed message can
+ *  be resent" for a resolved non-failed item, stays
+ *  resendFailedMessage's own behavior, unchanged);
+ *  anything else refuses BEFORE any item is re-queued,
+ *  any drain is kicked, or any message-resent line is
+ *  ledgered, with the value echoed and the chats named
+ *  as the registry, each described ONLY by id, profile,
+ *  and state via describeChat - a chat's title and
+ *  message content never enter a refusal - plus a fold
+ *  correction when exactly one chat id matches folded
+ *  for case and separators via normalizeChatId.
+ *  resendFailedMessage keeps its contract for internal
+ *  callers (the dashboard Resend POST constructs both
+ *  ids from the selected chat and bubble) - the seam
+ *  stays as it is by design. */
+export function chatResendBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForResend(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatResendBlocker);
+}
+
 export function chatEventProfileBlocker(root: string, profile: string): string | null {
   const db = new ChatStore(root);
   let names: string[];
