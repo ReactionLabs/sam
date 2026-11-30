@@ -1032,6 +1032,55 @@ export function findChatForBranch(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatBranchBlocker);
 }
 
+/** The chat gate for the chats archive and unarchive
+ *  doors (refusal-class sweep, 2026-11-30): CLI `chats
+ *  archive <id>` and `chats unarchive <id>` are the
+ *  last chats manage doors the census takes up, and
+ *  both rode archiveManagedChat / unarchiveManagedChat
+ *  in chat-manage.ts with a raw id, so an unknown id -
+ *  or a real chat id typed folded (upper-case, or
+ *  without its hyphens) - died on requireManaged's
+ *  bare "Chat not found: X": the value echoed, but no
+ *  registry named and no fold correction offered, at
+ *  the doors the owner uses to retire or restore one
+ *  of SAM's chats from the terminal. Archive and
+ *  unarchive are ONE seam over the archived flag, so
+ *  they share ONE gate: chatArchiveBlocker is these
+ *  doors' name over the chat registry's ONE source
+ *  (the shared chatRegistryBlocker the show, read,
+ *  resume, send, reset, resend, react, event, rename,
+ *  pin, and branch doors ride, so the chats doors can
+ *  never drift): the CLI doors resolve the chat FIRST
+ *  and ride the resolved canonical id into
+ *  archiveManagedChat / unarchiveManagedChat. An exact
+ *  chat id in ANY state reads no blocker (resolution
+ *  only: what archive or unarchive does with a
+ *  resolved chat - requireManaged's visitor refusal
+ *  and its belongs-to refusal for a chat bound to
+ *  another profile - stays the manage seam's own
+ *  answers, unchanged); anything else refuses BEFORE
+ *  any chat is archived or unarchived, with the value
+ *  echoed and the chats named as the registry, each
+ *  described ONLY by id, profile, and state via
+ *  describeChat - a chat's title and message content
+ *  never enter a refusal - plus a fold correction when
+ *  exactly one chat id matches folded for case and
+ *  separators via normalizeChatId.
+ *  archiveManagedChat, unarchiveManagedChat, and
+ *  requireManaged keep their bare contracts for
+ *  internal callers (the sam_manage_chats own tool and
+ *  the chat organize pass ride them with ids from
+ *  their own turns) - the seam stays as it is by
+ *  design. With this gate the chats manage family
+ *  (rename / pin / unpin / branch / archive /
+ *  unarchive) is fully gated at the CLI door. */
+export function chatArchiveBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForArchive(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatArchiveBlocker);
+}
+
 export function chatEventProfileBlocker(root: string, profile: string): string | null {
   const db = new ChatStore(root);
   let names: string[];
