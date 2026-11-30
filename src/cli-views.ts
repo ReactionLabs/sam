@@ -7,8 +7,66 @@ import { buildStatusPayload } from "./status.js";
 // scriptable operation before any surface rides on it. These views are the
 // read models behind the CLI commands - the same shapes the dashboard shows,
 // so the terminal, the dashboard, and a script all read one truth.
-export function activityView(root: string, opts: { limit?: number; actor?: string; kind?: string } = {}): ActivityLine[] {
+function normalizeActivityActorName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+/** The fixed non-profile actors the ledger's own seams write
+ *  under: "owner" (owner acts: approvals, contacts, setup,
+ *  restores) and "operator" (operator acts: code roots, skill
+ *  installs, vault). They are code literals, never profiles,
+ *  and a gate that named only the profile registry would
+ *  phantom them out of the owner's own ledger view. */
+export const ACTIVITY_SYSTEM_ACTORS = ["owner", "operator"];
+
+/** The ONE source for why an activity view cannot be filtered
+ *  to this actor: the name is neither in the profile registry
+ *  ("sam", the implicit core profile, plus every registered
+ *  agent) nor one of the ledger's fixed system actors (owner,
+ *  operator), so no line was ever written under it - yet the
+ *  raw filter's honest answer for a name with no lines is an
+ *  EMPTY list, byte-identical to a real actor that genuinely
+ *  did nothing in the window: a folded typo ("DIP" for "dip",
+ *  "Second Shift" for "second-shift") silently reports that
+ *  the profile did nothing, ever, at the door the owner uses
+ *  to answer "what did you do today" (live proof 2026-11-30:
+ *  --actor DIP, nosuchprofile, and "Second Shift" all printed
+ *  [] exit 0 while exact dip holds 437 lines, owner 19, and
+ *  operator 7). When exactly one valid actor matches the bad
+ *  name folded for case and separators, the refusal names it.
+ *  Null means the actor can be named. readActivity itself
+ *  stays permissive by design: the scorecards and folds name
+ *  their actor by construction (or not at all), and a profile
+ *  removed after lines were written under it leaves those
+ *  lines readable at the store seam - it is NOT gated here. */
+export function activityActorBlocker(root: string, actor: string): string | null {
+  const db = new ChatStore(root);
+  let names: string[];
+  try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam"), ...ACTIVITY_SYSTEM_ACTORS]; } finally { db.close(); }
+  if (names.includes(actor)) return null;
+  const target = normalizeActivityActorName(actor ?? "");
+  const matches = target ? names.filter(n => normalizeActivityActorName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown actor \"" + actor + "\" in activity filter. Valid actors: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+/** The CLI activity door's gated read: a GIVEN --actor
+ *  resolves through activityActorBlocker FIRST and only a
+ *  resolved name is read, so its empty list then truly means
+ *  that actor did nothing in the window; no --actor still
+ *  reads every actor, unchanged, and --kind rides raw as
+ *  before (it names a ledger kind, not a registry entry).
+ *  A refused view reads nothing and writes nothing. */
+export function findActivityForView(root: string, opts: { limit?: number; actor?: string; kind?: string } = {}): ActivityLine[] {
+  if (opts.actor !== undefined) {
+    const blocker = activityActorBlocker(root, opts.actor);
+    if (blocker) throw new Error(blocker);
+  }
   return readActivity(root, opts.limit ?? 20, { actor: opts.actor, kind: opts.kind });
+}
+
+export function activityView(root: string, opts: { limit?: number; actor?: string; kind?: string } = {}): ActivityLine[] {
+  return findActivityForView(root, opts);
 }
 export function actionsView(root: string, opts: { pending?: boolean; chat?: string; actor?: string } = {}): ActionProposal[] {
   let items = listActions(root);
