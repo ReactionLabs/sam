@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, mkdirSync, lstatSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { readActivity, recordActivity } from "./activity.js";
+import { ChatStore } from "./chats.js";
 import { PreferenceStore } from "./preferences.js";
 import { errorReason } from "./error-reason.js";
 
@@ -106,6 +107,61 @@ export function readDeliveryLedger(root: string, limit = 50, ctx?: { profile: st
     try { out.push(JSON.parse(line) as DeliveryLedgerEntry); } catch { /* a torn line is skipped, never fatal */ }
   }
   return out.slice(-limit);
+}
+
+function normalizeDeliveryProfileName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+/** The ONE source for why a deliveries list cannot be filtered
+ *  to this profile: the name is not in the profile registry
+ *  ("sam", the implicit core profile, plus every registered
+ *  agent), so no delivery was ever assessed under it - yet the
+ *  raw filter's honest answer for a name with no rows is an
+ *  EMPTY list, byte-identical to a registered profile the
+ *  worthiness gate genuinely never judged a delivery for, at
+ *  the door the owner uses to audit what SAM chose to send or
+ *  hold (live proof 2026-11-30: the live ledger holds 18
+ *  entries, all under sam; --profile DIP, nosuchprofile, and
+ *  "Second Shift" all printed [] exit 0, and so did the exact
+ *  registered profile trading - the phantom and the truth were
+ *  the same bytes). The ledger's writer set IS the profile
+ *  registry alone: assessDelivery is called only with a
+ *  heartbeat job's profile (registry-validated when the job
+ *  was created) and an open loop's profile (a registered
+ *  profile by construction), so no system actors join the
+ *  valid set here. When exactly one valid profile matches the
+ *  bad name folded for case and separators, the refusal names
+ *  it. Null means the profile can be named. readDeliveryLedger
+ *  itself keeps its permissive contract for internal callers
+ *  (assessDelivery's own memory read, the status counts, and
+ *  the scorecard name their profile by construction, or not
+ *  at all) - it is NOT gated here. */
+export function deliveryListBlocker(root: string, profile: string): string | null {
+  const db = new ChatStore(root);
+  let names: string[];
+  try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+  if (names.includes(profile)) return null;
+  const target = normalizeDeliveryProfileName(profile ?? "");
+  const matches = target ? names.filter(n => normalizeDeliveryProfileName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown profile \"" + profile + "\" in deliveries list filter. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+/** The CLI deliveries list door's gated read: a GIVEN
+ *  --profile resolves through deliveryListBlocker FIRST and
+ *  only a resolved name is read, so its empty list then truly
+ *  means the gate assessed nothing for that profile; no
+ *  --profile still lists every profile, unchanged (the door's
+ *  standing read: the last 100 entries). A refused list reads
+ *  nothing and creates no delivery ledger. */
+export function findDeliveriesForList(root: string, profile?: string): DeliveryLedgerEntry[] {
+  if (profile !== undefined) {
+    const blocker = deliveryListBlocker(root, profile);
+    if (blocker) throw new Error(blocker);
+  }
+  const entries = readDeliveryLedger(root, 100);
+  return profile === undefined ? entries : entries.filter(e => e.profile === profile);
 }
 
 const RULE_STOPWORDS = new Set(["me", "about", "for", "on", "the", "a", "an", "and", "or", "to", "of", "in", "is", "it", "my", "i"]);
