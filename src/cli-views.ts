@@ -1,5 +1,5 @@
 import { ChatStore, findChatForRead } from "./chats.js";
-import { listActions, type ActionProposal } from "./actions.js";
+import { actionProfileBlocker, listActions, type ActionProposal } from "./actions.js";
 import { readActivity, type ActivityLine } from "./activity.js";
 import { buildStatusPayload } from "./status.js";
 
@@ -68,12 +68,51 @@ export function findActivityForView(root: string, opts: { limit?: number; actor?
 export function activityView(root: string, opts: { limit?: number; actor?: string; kind?: string } = {}): ActivityLine[] {
   return findActivityForView(root, opts);
 }
-export function actionsView(root: string, opts: { pending?: boolean; chat?: string; actor?: string } = {}): ActionProposal[] {
+/** The actions list door's name over the profile registry's
+ *  ONE source for action actors: `actions list --actor
+ *  <name>` rode actionsView with the raw name, so an unknown
+ *  or folded actor read as a silent empty list with exit 0 -
+ *  byte-identical to a real profile that genuinely proposed
+ *  nothing - beside its gated propose sibling (actionProfile
+ *  Blocker), at the door the owner uses to audit what a
+ *  profile has put up on the ONE gate. Live proof
+ *  2026-11-30: --actor DIP, nosuchprofile, and "Second
+ *  Shift" all printed [] exit 0 while exact dip holds 11 of
+ *  the 25 stored actions. actionsListActorBlocker is this
+ *  door's name over actionProfileBlocker (the ONE source the
+ *  actions propose door rides, so the actions doors can
+ *  never drift): the CLI door resolves a GIVEN --actor FIRST
+ *  and reads only a resolved name. Unlike the activity
+ *  ledger, the actions store's writer set IS the profile
+ *  registry alone - proposeAction validates the actor as a
+ *  profile name and every stored card's actor is a profile -
+ *  so no system actors join the valid set here. An exact
+ *  actor reads no blocker, and its empty list then truly
+ *  means that profile proposed nothing. */
+export function actionsListActorBlocker(root: string, actor: string): string | null {
+  return actionProfileBlocker(root, actor);
+}
+
+/** The CLI actions list door's gated read: a GIVEN --actor
+ *  resolves through actionsListActorBlocker FIRST and only
+ *  a resolved name is read; no --actor still lists every
+ *  action, unchanged, and --pending / --chat ride raw as
+ *  before (a status and a chat id, not registry entries).
+ *  A refused list reads nothing and creates no store. */
+export function findActionsForList(root: string, opts: { pending?: boolean; chat?: string; actor?: string } = {}): ActionProposal[] {
+  if (opts.actor !== undefined) {
+    const blocker = actionsListActorBlocker(root, opts.actor);
+    if (blocker) throw new Error(blocker);
+  }
   let items = listActions(root);
   if (opts.pending) items = items.filter(a => a.status === "pending");
   if (opts.chat) items = items.filter(a => a.chatId === opts.chat);
   if (opts.actor) items = items.filter(a => a.actor === opts.actor);
   return items;
+}
+
+export function actionsView(root: string, opts: { pending?: boolean; chat?: string; actor?: string } = {}): ActionProposal[] {
+  return findActionsForList(root, opts);
 }
 export function chatView(root: string, chatId: string): { messages: unknown; actions: ActionProposal[] } {
   // The read door resolves through the chat registry's ONE
