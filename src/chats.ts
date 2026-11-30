@@ -989,6 +989,49 @@ export function findChatForPin(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatPinBlocker);
 }
 
+/** The chat gate for the chats branch door
+ *  (refusal-class sweep, 2026-11-30): CLI `chats branch
+ *  <id> <title>` is the next chats manage door the
+ *  census takes up after pin/unpin, and it rode
+ *  branchManagedChat in chat-manage.ts with a raw id,
+ *  so an unknown id - or a real chat id typed folded
+ *  (upper-case, or without its hyphens) - died on
+ *  requireManaged's bare "Chat not found: X": the
+ *  value echoed, but no registry named and no fold
+ *  correction offered, at the door the owner uses to
+ *  branch one of SAM's chats from the terminal.
+ *  Branch is a WRITE door: a folded id read as a dead
+ *  end while the branch the owner meant never landed
+ *  anywhere. chatBranchBlocker is this door's name
+ *  over the chat registry's ONE source (the shared
+ *  chatRegistryBlocker the show, read, resume, send,
+ *  reset, resend, react, event, rename, and pin doors
+ *  ride, so the chats doors can never drift): the CLI
+ *  door resolves the chat FIRST and rides the resolved
+ *  canonical id into branchManagedChat. An exact chat
+ *  id in ANY state reads no blocker (resolution only:
+ *  what branch does with a resolved chat -
+ *  requireManaged's visitor refusal and its belongs-to
+ *  refusal for a chat bound to another profile - stays
+ *  the manage seam's own answers, unchanged); anything
+ *  else refuses BEFORE any chat is branched, with the
+ *  value echoed and the chats named as the registry,
+ *  each described ONLY by id, profile, and state via
+ *  describeChat - a chat's title and message content
+ *  never enter a refusal - plus a fold correction when
+ *  exactly one chat id matches folded for case and
+ *  separators via normalizeChatId. branchManagedChat
+ *  and requireManaged keep their bare contracts for
+ *  internal callers (the sam_manage_chats own tool
+ *  rides them with ids from its own turn) - the seam
+ *  stays as it is by design. */
+export function chatBranchBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForBranch(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatBranchBlocker);
+}
+
 export function chatEventProfileBlocker(root: string, profile: string): string | null {
   const db = new ChatStore(root);
   let names: string[];
