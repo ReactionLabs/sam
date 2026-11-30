@@ -450,6 +450,43 @@ export function skillAllowlistProfileBlocker(root: string, profile: string): str
   return "Unknown profile \"" + profile + "\" in skill allowlist detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
 }
 
+/** The read door's name over the skill allowlist profile
+ *  registry's ONE source: `skills allowlist <profile>` is
+ *  the one allowlist door that still rode the readers
+ *  raw - allow and allow-clear both refuse an unknown
+ *  profile through skillAllowlistProfileBlocker, but the
+ *  read door passed the raw name into skillAllowlist and
+ *  skillsForProfile, whose honest answer for a profile
+ *  with no allowlist row is null, which the door printed
+ *  as unrestricted beside the FULL installed library as
+ *  the phantom's effective set: a folded typo ("Second
+ *  Shift" for "second-shift") silently read as that
+ *  profile holding every installed skill, and the
+ *  operator could not tell a typo from a profile that is
+ *  genuinely unfenced. skillAllowlistReadBlocker is this
+ *  door's name over skillAllowlistProfileBlocker (the
+ *  ONE source the allow and allow-clear doors ride, so
+ *  the allowlist doors can never drift): the CLI door
+ *  resolves the profile FIRST and reads only a resolved
+ *  name. An exact registered name (sam or a registered
+ *  agent) reads no blocker, and its null allowlist then
+ *  truly means unrestricted. skillAllowlist and
+ *  skillsForProfile themselves stay permissive by design
+ *  (the chat-side readers and the skill catalog name
+ *  their profile by construction from the speaking chat,
+ *  and a profile removed after a fence names it keeps its
+ *  stored row readable at the store seam) - they are NOT
+ *  gated here. */
+export function skillAllowlistReadBlocker(root: string, profile: string): string | null {
+  return skillAllowlistProfileBlocker(root, profile);
+}
+
+export function findSkillAllowlistForRead(root: string, profile: string): { profile: string; allowlist: string[] | null; effective: string[] } {
+  const blocker = skillAllowlistReadBlocker(root, profile);
+  if (blocker) throw new Error(blocker);
+  return { profile, allowlist: skillAllowlist(root, profile), effective: skillsForProfile(root, profile).map(s => s.name) };
+}
+
 export function setSkillAllowlist(workspace: string, profile: string, names: string[] | null): string[] | null {
   if (!profilePattern.test(profile)) throw new Error("Invalid profile: " + profile);
   if (names === null) {
