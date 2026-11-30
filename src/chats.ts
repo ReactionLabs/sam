@@ -773,6 +773,99 @@ export function findChatForResend(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatResendBlocker);
 }
 
+/** The chat gate for the chats react door (refusal-class
+ *  sweep, 2026-11-29): CLI `chats react <chat> <message>
+ *  <emoji>` rode ChatStore.setReaction with both ids raw,
+ *  then read the message back through ChatStore.messages.
+ *  A bogus or folded chat id died on the bare "Chat not
+ *  found" from that read-back (after setReaction had
+ *  already silently matched nothing), naming no registry
+ *  and offering no fold correction, at the door the owner
+ *  uses to stamp or clear a reaction from the terminal.
+ *  React is a WRITE door with TWO registries, mirroring
+ *  resend: the chat resolves here, through the chats
+ *  family's ONE source (the shared chatRegistryBlocker
+ *  the show, read, resume, send, reset, and resend doors
+ *  ride, so the chats doors can never drift), and the
+ *  message then resolves against that chat's own
+ *  messages (reactMessageBlocker / findMessageForReact
+ *  below) - the CLI door checks the chat first, then the
+ *  message, and rides both resolved canonical ids into
+ *  setReaction. An exact chat id in ANY state reads no
+ *  blocker (resolution only: what react does with a
+ *  resolved chat and message, including the "Invalid
+ *  reaction" answer for a bad emoji, stays setReaction's
+ *  own behavior, unchanged); anything else refuses
+ *  BEFORE any reaction is stamped or cleared, with the
+ *  value echoed and the chats named as the registry,
+ *  each described ONLY by id, profile, and state via
+ *  describeChat - a chat's title and message content
+ *  never enter a refusal - plus a fold correction when
+ *  exactly one chat id matches folded for case and
+ *  separators via normalizeChatId. setReaction keeps
+ *  its contract for internal callers (agent-turn's
+ *  setReactionSafe and the dashboard badges construct
+ *  their ids) - the seam stays as it is by design. */
+export function chatReactBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForReact(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatReactBlocker);
+}
+
+function describeMessage(m: ChatMessage): string {
+  return m.id + " (role \"" + m.role + "\")";
+}
+function messagesForReact(root: string, chatId: string): ChatMessage[] {
+  const db = new ChatStore(root);
+  try {
+    if (!db.get(chatId)) return [];
+    return db.messages(chatId);
+  } finally { db.close(); }
+}
+/** The message gate for the chats react door
+ *  (refusal-class sweep, 2026-11-29): the door's second
+ *  registry. The chat half resolves above through the
+ *  chats family's ONE source (chatReactBlocker); the
+ *  message half resolves HERE, against the resolved
+ *  chat's own messages - a message that exists on
+ *  ANOTHER chat is not in this registry, so the seam's
+ *  old silent no-op (setReaction matching nothing and
+ *  the door printing {set:false, message:null} with
+ *  exit 0, indistinguishable from a completed clear)
+ *  becomes a refusal that names this chat's messages.
+ *  An exact message id reads no blocker (resolution
+ *  only: whether the emoji is a valid reaction stays
+ *  setReaction's own answer for a resolved message,
+ *  unchanged); anything else refuses BEFORE any
+ *  reaction is stamped or cleared, with the value
+ *  echoed and the chat's messages named as the
+ *  registry, each described ONLY by id and role via
+ *  describeMessage - a message's content is the owner's
+ *  or SAM's words and never enters a refusal - plus a
+ *  fold correction when exactly one of the chat's
+ *  message ids matches folded for case and separators
+ *  via normalizeChatId. findMessageForReact resolves an
+ *  exact id or throws the blocker, and the CLI door
+ *  rides the resolved canonical ids of BOTH halves into
+ *  setReaction, which keeps its contract for internal
+ *  callers (agent-turn and the dashboard construct
+ *  their ids). */
+export function reactMessageBlocker(root: string, chatId: string, value: unknown): string | null {
+  const items = messagesForReact(root, chatId);
+  if (typeof value === "string" && items.some(m => m.id === value)) return null;
+  const registry = items.length ? items.map(describeMessage).join(", ") : "none";
+  const target = typeof value === "string" ? normalizeChatId(value) : "";
+  const matches = target ? items.filter(m => normalizeChatId(m.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown message \"" + String(value) + "\" for chat \"" + chatId + "\". Messages for this chat: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function findMessageForReact(root: string, chatId: string, messageId: string): ChatMessage {
+  const found = messagesForReact(root, chatId).find(m => m.id === messageId);
+  if (found) return found;
+  throw new Error(reactMessageBlocker(root, chatId, messageId) ?? "Unknown message \"" + messageId + "\"");
+}
+
 export function chatEventProfileBlocker(root: string, profile: string): string | null {
   const db = new ChatStore(root);
   let names: string[];
