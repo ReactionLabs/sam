@@ -682,6 +682,53 @@ export function findChatForSend(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatSendBlocker);
 }
 
+/** The chat gate for the chats reset door (refusal-class
+ *  sweep, 2026-11-29): CLI `chats reset <id>` rode
+ *  resetChatTurn with a raw id, and resetChatTurn never
+ *  checks that the chat exists - it bumps the turn
+ *  generation, aborts in-flight requests, deletes the
+ *  claim, and cancels queued rows for whatever string it
+ *  is given, then reports the counts - so an unknown id,
+ *  or a real chat id typed folded (upper-case, or without
+ *  its hyphens), printed the quiet no-op result
+ *  (wasActive:false, cancelledQueued:0) and exited 0.
+ *  Reset is the owner's emergency stop, so the miss is
+ *  worse than a bare error: a folded id reads as a
+ *  SUCCESSFUL stop while the real chat's turn, if one
+ *  was running, keeps running untouched - and the seam
+ *  is not even side-effect free on a miss, because the
+ *  generation bump inserts a turn_state row for the
+ *  bogus id. A wrong id and an idle chat were
+ *  indistinguishable at this door. chatResetBlocker is
+ *  this door's name over the chat registry's ONE
+ *  source: it shares the show/read/resume/send doors'
+ *  registry logic through chatRegistryBlocker so the
+ *  chats doors can never drift - an exact id in ANY
+ *  state reads no blocker (resolution only: what reset
+ *  does with a resolved chat, including the quiet
+ *  no-op for an idle one, stays resetChatTurn's own
+ *  behavior, unchanged); anything else refuses BEFORE
+ *  any generation is bumped, any request is aborted,
+ *  any claim is touched, or any queue row is
+ *  cancelled, with the value echoed and the chats named
+ *  as the registry, each described ONLY by id, profile,
+ *  and state via describeChat - a chat's title and
+ *  message content never enter a refusal - plus a fold
+ *  correction when exactly one chat id matches folded
+ *  for case and separators via normalizeChatId.
+ *  findChatForReset resolves an exact id or throws the
+ *  blocker, and the CLI door rides the resolved
+ *  canonical id into resetChatTurn. resetChatTurn
+ *  keeps its contract for internal callers (the
+ *  dashboard Reset POST constructs its id from the
+ *  selected chat) - the seam stays as it is by design. */
+export function chatResetBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForReset(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatResetBlocker);
+}
+
 export function chatEventProfileBlocker(root: string, profile: string): string | null {
   const db = new ChatStore(root);
   let names: string[];
