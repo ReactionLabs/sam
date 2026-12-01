@@ -1159,6 +1159,59 @@ export function chatActionsListBlocker(root: string, value: unknown): string | n
 export function findChatForActionsList(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatActionsListBlocker);
 }
+/** The chat gate for the actions propose --chat stamp
+ *  door (refusal-class sweep, 2026-12-01): CLI `actions
+ *  propose` gates its profile through
+ *  actionProfileBlocker and its kind through
+ *  actionKindBlocker, but its --chat option passed the
+ *  raw id straight into proposeAction, which stamps
+ *  input.chatId unchecked - so a phantom chat id, or a
+ *  real chat id typed folded (upper-case, or without
+ *  its hyphens), was stamped verbatim onto a pending
+ *  card, exit 0 (scratch proof 2026-12-01: --chat
+ *  nosuchchat and the folded form of a planted chat
+ *  both proposed, both stamped as typed). Every read
+ *  door matches the exact id (chatView, the actions
+ *  list --chat filter, the dashboard card thread), so
+ *  a phantom stamp orphans the card from every chat -
+ *  it waits on the ONE gate with no thread to render
+ *  in - and a folded stamp silently detaches the card
+ *  from the very chat it was proposed for, at the door
+ *  whose sibling list --chat refuses to even read
+ *  under those forms. chatActionsProposeBlocker is
+ *  this door's name over the chat registry's ONE
+ *  source (the shared chatRegistryBlocker the show,
+ *  read, resume, send, reset, resend, react, event,
+ *  rename, pin, branch, archive, relay, and actions
+ *  list doors ride, so the doors can never drift): the
+ *  CLI door resolves a GIVEN --chat FIRST (after the
+ *  profile and kind gates, before proposeAction) and
+ *  rides only the resolved canonical id into the
+ *  stamp. An exact chat id in ANY state reads no
+ *  blocker (chats are never hard-deleted, only
+ *  archived, and the registry reads includeArchived,
+ *  so a card may still be stamped for an archived chat
+ *  and no stored chatId is phantomed out); anything
+ *  else refuses before anything is proposed, with the
+ *  value echoed and the chats named as the registry,
+ *  each described ONLY by id, profile, and state via
+ *  describeChat - a chat's title and message content
+ *  never enter a refusal - plus a fold correction when
+ *  exactly one chat id matches folded for case and
+ *  separators via normalizeChatId.
+ *  findChatForActionsPropose resolves an exact id or
+ *  throws the blocker. proposeAction keeps its
+ *  permissive contract for internal callers (the chat
+ *  tool, corrections, notes, the coding / engine push
+ *  doors, and the reproposal seam all name their chat
+ *  by construction from a registry record) - the seam
+ *  stays as it is by design. */
+export function chatActionsProposeBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForActionsPropose(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatActionsProposeBlocker);
+}
 /** The chat gate for the background list --chat filter
  *  door (refusal-class sweep, 2026-11-30): CLI
  *  `background list --chat <id>` filtered
