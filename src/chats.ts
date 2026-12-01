@@ -1328,6 +1328,64 @@ export function chatDelegateBlocker(root: string, value: unknown): string | null
 export function findChatForDelegate(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatDelegateBlocker);
 }
+/** The chat gate for the corrections check --chat stamp
+ *  door (refusal-class sweep, 2026-12-01): CLI
+ *  `corrections check` gates its profile through
+ *  correctionProfileBlocker, but its --chat option (the
+ *  chat the correction came from, stamped on the pending
+ *  law proposal so the card renders in that thread)
+ *  passed the raw id into proposeCorrection, which hands
+ *  it to proposeAction unchecked - so a phantom chat id
+ *  and every folded form of a real one were stamped
+ *  verbatim onto a pending law card, exit 0 (scratch
+ *  proof 2026-12-01: --chat nosuchchat proposed a card
+ *  stamped nosuchchat, and the upper-case hyphenless
+ *  fold of a planted chat proposed a second card
+ *  stamped folded). Every read door matches the exact
+ *  id (chatView, the actions list --chat filter, the
+ *  dashboard card thread), so a phantom stamp orphans
+ *  the card from every chat - the owner approves a law
+ *  with no thread showing where the correction was
+ *  spoken - and a folded stamp silently detaches the
+ *  card from the chat the correction actually came
+ *  from, while the gated actions list --chat door
+ *  refuses to even read under those forms.
+ *  chatCorrectionsCheckBlocker is this door's name over
+ *  the chat registry's ONE source (the shared
+ *  chatRegistryBlocker the show, read, resume, send,
+ *  reset, resend, react, event, rename, pin, branch,
+ *  archive, relay, actions list, actions propose,
+ *  engine propose, delegate, and engine list doors
+ *  ride, so the doors can never drift): the CLI door
+ *  resolves a GIVEN --chat FIRST (after the profile
+ *  gate, before the text is even detected) and rides
+ *  only the resolved canonical id into
+ *  proposeCorrection's stamp; no --chat keeps the
+ *  standing unstamped proposal. An exact chat id in
+ *  ANY state reads no blocker (chats are never
+ *  hard-deleted, only archived, and the registry reads
+ *  includeArchived, so a correction may still be
+ *  stamped for an archived chat and no stored chatId
+ *  is phantomed out); anything else refuses before
+ *  anything is proposed, with the value echoed and the
+ *  chats named as the registry, each described ONLY by
+ *  id, profile, and state via describeChat - a chat's
+ *  title and message content never enter a refusal -
+ *  plus a fold correction when exactly one chat id
+ *  matches folded for case and separators via
+ *  normalizeChatId. findChatForCorrectionsCheck
+ *  resolves an exact id or throws the blocker.
+ *  proposeCorrection keeps its permissive contract for
+ *  internal callers (the live turn, consolidation, and
+ *  the eval battery name their chat by construction
+ *  from a registry record) - the seam stays as it is
+ *  by design; the gate lives at the CLI door. */
+export function chatCorrectionsCheckBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForCorrectionsCheck(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatCorrectionsCheckBlocker);
+}
 /** The chat gate for the background list --chat filter
  *  door (refusal-class sweep, 2026-11-30): CLI
  *  `background list --chat <id>` filtered
