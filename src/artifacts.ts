@@ -258,15 +258,70 @@ function normalizeArtifactProfileName(name: string): string {
  *  stored profile, and callers that name a profile by
  *  construction (the chat tool's actor) are not gated here, so
  *  the store functions are NOT gated. */
-export function artifactProfileBlocker(root: string, profile: string): string | null {
+function artifactProfileNames(root: string): string[] {
   const db = new ChatStore(root);
-  let names: string[];
-  try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+  try { return ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+}
+
+export function artifactProfileBlocker(root: string, profile: string): string | null {
+  const names = artifactProfileNames(root);
   if (names.includes(profile)) return null;
   const target = normalizeArtifactProfileName(profile ?? "");
   const matches = target ? names.filter(n => normalizeArtifactProfileName(n) === target) : [];
   const fix = matches.length === 1 ? matches[0] : null;
   return "Unknown profile \"" + profile + "\" in artifact detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+/** The ONE source for why an artifacts list cannot be read
+ *  for this profile: the name is not in the profile registry
+ *  (the same registry artifactProfileBlocker reads - "sam",
+ *  the implicit core profile, plus every registered agent),
+ *  so no artifact was ever stored under it, yet the raw
+ *  filter's honest answers were an EMPTY list for a
+ *  shape-valid phantom (byte-identical to a registered
+ *  profile that genuinely owns no artifacts) and the
+ *  shape-only "Invalid artifact profile" for a folded name -
+ *  two different bad answers at one door, neither able to
+ *  tell a phantom from a true empty at the door the owner
+ *  uses to audit what durable deliverables a profile owns
+ *  (live proof 2026-11-30: the live store holds 2 artifacts,
+ *  both under sam; --profile nosuchprofile printed [] exit
+ *  0, exactly like the registered second-shift, while SAM
+ *  and "Second Shift" died on the bare shape error). The
+ *  store's writer set IS the profile registry alone: every
+ *  creation door (CLI create/update, the dashboard artifacts
+ *  API) rides artifactProfileBlocker, the chat tool names
+ *  its actor (a registered profile) by construction, and
+ *  profiles are never deleted (no agent-removal path
+ *  exists), so no stored profile can be phantomed out by
+ *  this gate. When exactly one valid profile matches the
+ *  bad name folded for case and separators, the refusal
+ *  names it. Null means the profile can be named.
+ *  listArtifacts itself keeps its permissive contract for
+ *  internal callers (the dashboard list route, the
+ *  own-tools list, and the status counts name their profile
+ *  by construction, or not at all) - it is NOT gated here. */
+export function artifactListBlocker(root: string, profile: string): string | null {
+  const names = artifactProfileNames(root);
+  if (names.includes(profile)) return null;
+  const target = normalizeArtifactProfileName(profile ?? "");
+  const matches = target ? names.filter(n => normalizeArtifactProfileName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown profile \"" + profile + "\" in artifacts list filter. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+/** The CLI artifacts list door's gated read: the door's
+ *  --profile (which always carries a value - the CLI
+ *  default is "sam") resolves through artifactListBlocker
+ *  FIRST and only a resolved name is read, so its empty
+ *  list then truly means that profile owns no artifacts.
+ *  The resolution runs BEFORE listArtifacts on purpose: a
+ *  refused list reads no artifact and creates no artifacts
+ *  store. */
+export function findArtifactsForList(root: string, profile: string): ArtifactSummary[] {
+  const blocker = artifactListBlocker(root, profile);
+  if (blocker) throw new Error(blocker);
+  return listArtifacts(root, profile);
 }
 
 function validateTitle(title: string): string {
