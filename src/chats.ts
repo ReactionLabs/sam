@@ -1606,6 +1606,58 @@ export function chatParallelQueueBlocker(root: string, value: unknown): string |
 export function findChatForParallelQueue(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatParallelQueueBlocker);
 }
+/** The chat gate for the subagent spawn --chat door
+ *  (refusal-class sweep, 2026-12-01): CLI `subagent spawn`
+ *  gates its acting profile through subagentProfileBlocker
+ *  and its --tools through subagentToolBlocker, but its
+ *  --chat option (the chat the spawned helper's result is
+ *  delivered into) passed the raw id into spawnSubagent,
+ *  whose only chat check is ChatStore.get inside
+ *  openSubagent - after the prompt, profile, parent,
+ *  depth, concurrency, tool-narrowing, and budget checks -
+ *  which throws the bare "Unknown chat", the value not
+ *  even echoed, naming no registry and offering no fold
+ *  correction (scratch proof 2026-12-01: --chat nosuchchat
+ *  and the upper-case hyphenless fold of a planted chat
+ *  both exited 1 on that bare line, and no helper was
+ *  recorded for either). So a typo and a missing chat read
+ *  identically at the door that hires a helper to report
+ *  back into a chat. This is the queue-enqueue shape (a
+ *  late, bare refusal), not the silent-stamp shape.
+ *  chatSubagentSpawnBlocker is this door's name over the
+ *  chat registry's ONE source (the shared
+ *  chatRegistryBlocker the show, read, resume, send,
+ *  reset, resend, react, event, rename, pin, branch,
+ *  archive, relay, actions list, actions propose, engine
+ *  propose, delegate, corrections check, background
+ *  handoff, coding queue, engine queue, parallel queue,
+ *  and background list doors ride, so the doors can
+ *  never drift): the CLI door resolves a GIVEN --chat
+ *  FIRST (after the profile and tool gates, before
+ *  spawnSubagent) and rides only the resolved canonical
+ *  id into the spawn. An exact chat id in ANY state reads
+ *  no blocker (chats are never hard-deleted, only
+ *  archived, and the registry reads includeArchived, so
+ *  a helper may still be spawned for an archived chat
+ *  and no stored chatId is phantomed out); anything else
+ *  refuses before anything spawns, with the value echoed
+ *  and the chats named as the registry, each described
+ *  ONLY by id, profile, and state via describeChat - a
+ *  chat's title and message content never enter a
+ *  refusal - plus a fold correction when exactly one
+ *  chat id matches folded for case and separators via
+ *  normalizeChatId. findChatForSubagentSpawn resolves an
+ *  exact id or throws the blocker. spawnSubagent keeps
+ *  its bare contract for internal callers (the
+ *  sam_spawn_subagent chat tool names its chat by
+ *  construction from the speaking chat) - the seam stays
+ *  as it is by design; the gate lives at the CLI door. */
+export function chatSubagentSpawnBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForSubagentSpawn(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatSubagentSpawnBlocker);
+}
 /** The chat gate for the background list --chat filter
  *  door (refusal-class sweep, 2026-11-30): CLI
  *  `background list --chat <id>` filtered
