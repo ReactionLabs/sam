@@ -1268,6 +1268,66 @@ export function chatEngineProposeBlocker(root: string, value: unknown): string |
 export function findChatForEnginePropose(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatEngineProposeBlocker);
 }
+/** The chat gate for the delegate --chat stamp door
+ *  (refusal-class sweep, 2026-12-01): CLI `delegate`
+ *  gates its acting profile through
+ *  delegateProfileBlocker, but its --chat option (the
+ *  chat that receives the branch, diff stat, and test
+ *  result) passed the raw id into BOTH proposeDelegation
+ *  and the proposeAction callback that stamps the
+ *  delegation's card. Unlike the actions and engine
+ *  propose doors, the raw id could not stamp silently
+ *  here: proposeDelegation checks the id itself, deep
+ *  inside the call, AFTER validateDelegateSpec has run
+ *  the repo, branch, prompt, and operative-binary
+ *  checks - but its refusals are the bare seam's own
+ *  words, not the registry's: a non-UUID name and a
+ *  real id typed without its hyphens die on "Invalid
+ *  chat id" (the value not even echoed, no registry
+ *  named, no fold correction), and a UUID-shaped
+ *  phantom or an upper-case fold dies on "Unknown
+ *  chat: <id>" (the registry never named, no fold
+ *  correction), so the owner cannot tell a typo from a
+ *  missing chat and gets no path back to the real id
+ *  (scratch proof 2026-12-01: all four forms exited 1
+ *  on those two bare lines; the exact id proposed and
+ *  stamped canonically). chatDelegateBlocker is this
+ *  door's name over the chat registry's ONE source
+ *  (the shared chatRegistryBlocker the show, read,
+ *  resume, send, reset, resend, react, event, rename,
+ *  pin, branch, archive, relay, actions list, actions
+ *  propose, engine propose, and engine list doors
+ *  ride, so the doors can never drift): the CLI door
+ *  resolves a GIVEN --chat FIRST (after the profile
+ *  gate, before proposeDelegation runs any spec
+ *  validation) and rides only the resolved canonical
+ *  id into both the delegation and its card's stamp.
+ *  An exact chat id in ANY state reads no blocker
+ *  (chats are never hard-deleted, only archived, and
+ *  the registry reads includeArchived, so a delegation
+ *  may still report into an archived chat and no
+ *  stored chatId is phantomed out); anything else
+ *  refuses before anything is proposed, with the
+ *  value echoed and the chats named as the registry,
+ *  each described ONLY by id, profile, and state via
+ *  describeChat - a chat's title and message content
+ *  never enter a refusal - plus a fold correction when
+ *  exactly one chat id matches folded for case and
+ *  separators via normalizeChatId.
+ *  findChatForDelegate resolves an exact id or throws
+ *  the blocker. proposeDelegation keeps its own bare
+ *  chat check and proposeAction its permissive
+ *  contract for internal callers (the approved
+ *  execution path and the chat tool name their chat by
+ *  construction from a registry record) - those seams
+ *  stay as they are by design; the gate lives at the
+ *  CLI door. */
+export function chatDelegateBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForDelegate(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatDelegateBlocker);
+}
 /** The chat gate for the background list --chat filter
  *  door (refusal-class sweep, 2026-11-30): CLI
  *  `background list --chat <id>` filtered
