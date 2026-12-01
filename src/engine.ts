@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
 import { commandCandidates, namedExecutable, probeDelimiter, probePlatform, type BinaryProbe } from "./bin-path.js";
-import { ChatStore } from "./chats.js";
+import { ChatStore, chatEngineListBlocker, findChatForEngineList } from "./chats.js";
 import { readActivity, recordActivity } from "./activity.js";
 import { codeRoot, recordExternalChange, runCodeCommand, type CodeRunner } from "./code.js";
 import { codeRootGitBlocker, commitTaskPaths, gitRepoRoot, headFileContent, prepareTaskBranch, worktreeChanges, type CodingGitState } from "./git-work.js";
@@ -269,6 +269,30 @@ export function listEngineTasks(root: string): EngineTask[] {
     return items;
   } catch (error) { failEngineStore(root, "read", error); }
   finally { db.close(); }
+}
+/** The engine list --chat filter door's names over
+ *  the chat registry's ONE source (chatEngineListBlocker
+ *  in chats.ts): engineListChatBlocker reads whether a
+ *  GIVEN --chat can be named at all, and
+ *  findEngineTasksForList resolves it FIRST through
+ *  findChatForEngineList and filters only by the
+ *  resolved canonical id; no --chat lists every task,
+ *  unchanged. The resolution runs BEFORE
+ *  listEngineTasks on purpose: a refused list reads
+ *  no task and creates no engine store (that read on
+ *  a storeless install creates nothing, and the gate
+ *  keeps it that way). listEngineTasks keeps its
+ *  permissive contract for internal callers (the
+ *  drain, engineStatus, the history scorecard, and
+ *  the push door's registry read name their chat by
+ *  construction or not at all). */
+export function engineListChatBlocker(root: string, chat: string): string | null {
+  return chatEngineListBlocker(root, chat);
+}
+export function findEngineTasksForList(root: string, opts: { chat?: string } = {}): EngineTask[] {
+  const chatId = opts.chat !== undefined ? findChatForEngineList(root, opts.chat).id : undefined;
+  const items = listEngineTasks(root);
+  return chatId === undefined ? items : items.filter(t => t.chatId === chatId);
 }
 export function getEngineTask(root: string, id: string): EngineTask | null {
   if (!existsSync(engineDbFile(root)) && !existsSync(engineFile(root))) return null;
