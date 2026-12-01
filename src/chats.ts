@@ -1550,6 +1550,62 @@ export function chatEngineQueueBlocker(root: string, value: unknown): string | n
 export function findChatForEngineQueue(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatEngineQueueBlocker);
 }
+/** The chat gate for the parallel queue --chat door
+ *  (refusal-class sweep, 2026-12-01): CLI `parallel queue`
+ *  gates its acting profile through parallelProfileBlocker,
+ *  but its --chat option (the chat the queued job reports
+ *  back into) passed the raw id into queueParallelJob,
+ *  whose only chat check is ChatStore.messages near the
+ *  END of the seam - after the actor, spec, code-root,
+ *  git-tree, HEAD, slice, and engine-installed checks -
+ *  which throws the bare "Chat not found", the value not
+ *  even echoed, naming no registry and offering no fold
+ *  correction (scratch proof 2026-12-01: --chat
+ *  nosuchchat and the upper-case hyphenless fold of a
+ *  planted chat both exited 1 on that bare line, while
+ *  the exact id queued cleanly). So a typo and a missing
+ *  chat read identically at the door that queues parallel
+ *  work to report back into a chat, and on an install
+ *  with no code root or no engine the same bad id dies
+ *  even earlier on those refusals, so the refusal a bad
+ *  --chat gets depends on unrelated install state. This
+ *  is the delegate / background handoff / coding queue /
+ *  engine queue shape (a late, bare refusal), not the
+ *  silent-stamp shape. chatParallelQueueBlocker is this
+ *  door's name over the chat registry's ONE source (the
+ *  shared chatRegistryBlocker the show, read, resume,
+ *  send, reset, resend, react, event, rename, pin,
+ *  branch, archive, relay, actions list, actions
+ *  propose, engine propose, delegate, corrections
+ *  check, background handoff, coding queue, engine
+ *  queue, and background list doors ride, so the doors
+ *  can never drift): the CLI door resolves --chat FIRST
+ *  (after the profile gate, before queueParallelJob and
+ *  its code-root, git, HEAD, slice, and engine checks)
+ *  and rides only the resolved canonical id into the
+ *  queued job. An exact chat id in ANY state reads no
+ *  blocker (chats are never hard-deleted, only archived,
+ *  and the registry reads includeArchived, so a job may
+ *  still be queued for an archived chat and no stored
+ *  chatId is phantomed out); anything else refuses
+ *  before anything is queued, with the value echoed and
+ *  the chats named as the registry, each described ONLY
+ *  by id, profile, and state via describeChat - a chat's
+ *  title and message content never enter a refusal -
+ *  plus a fold correction when exactly one chat id
+ *  matches folded for case and separators via
+ *  normalizeChatId. findChatForParallelQueue resolves an
+ *  exact id or throws the blocker. queueParallelJob
+ *  keeps its bare contract for internal callers (the
+ *  sam_parallel_task chat tool names its chat by
+ *  construction from a registry record) - the seam stays
+ *  as it is by design; the gate lives at the CLI door. */
+export function chatParallelQueueBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForParallelQueue(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatParallelQueueBlocker);
+}
 /** The chat gate for the background list --chat filter
  *  door (refusal-class sweep, 2026-11-30): CLI
  *  `background list --chat <id>` filtered
