@@ -321,7 +321,7 @@ function normalizeSuppressionProfileName(name: string): string {
 }
 
 // The ONE source carrying the profile refusal for the
-// suppression door: a suppression binds by profile name, and
+// suppression doors: a suppression binds by profile name, and
 // matching only ever consults "sam" and real profile scopes,
 // so a suppression recorded under a name that is no profile
 // can never match anything - the owner's standing do-not-store
@@ -331,8 +331,10 @@ function normalizeSuppressionProfileName(name: string): string {
 // removed after a suppression names it keeps its stored
 // record, and captureSuppressionsFromText names its profile
 // by construction from the speaking chat), so it is NOT gated
-// here.
-export function suppressionProfileBlocker(root: string, profile: string): string | null {
+// here. Each door's blocker names its own surface in the
+// refusal; the registry and the fold correction are the same
+// for all of them. Null means the profile can be named.
+function suppressionProfileRefusal(root: string, profile: string, where: string): string | null {
   const db = new ChatStore(root);
   let names: string[];
   try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
@@ -340,7 +342,64 @@ export function suppressionProfileBlocker(root: string, profile: string): string
   const target = normalizeSuppressionProfileName(profile ?? "");
   const matches = target ? names.filter(n => normalizeSuppressionProfileName(n) === target) : [];
   const fix = matches.length === 1 ? matches[0] : null;
-  return "Unknown profile \"" + profile + "\" in suppression detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+  return "Unknown profile \"" + profile + "\" in " + where + ". Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+export function suppressionProfileBlocker(root: string, profile: string): string | null {
+  return suppressionProfileRefusal(root, profile, "suppression detail");
+}
+
+/** The ONE source for why a suppressions list cannot be
+ *  read for this profile: the name is not in the profile
+ *  registry (the same registry suppressionProfileBlocker
+ *  reads - "sam", the implicit core profile, plus every
+ *  registered agent), so no suppression was ever recorded
+ *  under it through a gated door, yet the raw filter's
+ *  honest answer was an EMPTY list for a shape-valid
+ *  phantom and for every folded form - byte-identical to
+ *  a registered profile that genuinely holds no
+ *  suppressions - at the door the owner uses to audit
+ *  which standing do-not-store instructions bind which
+ *  profile (live proof 2026-12-01: the live store holds
+ *  suppressions under sam and dip; --profile nosuchprofile,
+ *  SAM, and "Second Shift" all printed [] exit 0, exactly
+ *  like the exact registered second-shift and trading,
+ *  while exact sam listed its record). The store's writer
+ *  set IS the profile registry: the CLI suppress door
+ *  rides suppressionProfileBlocker, captureSuppressionsFromText
+ *  names its profile by construction from the speaking
+ *  chat, and profiles are never deleted (no agent-removal
+ *  path exists), so no stored suppression's profile is
+ *  phantomed out by gating a GIVEN filter - and the
+ *  unfiltered list, which names no profile, still shows
+ *  every record. When exactly one valid profile matches
+ *  the bad name folded for case and separators, the
+ *  refusal names it. Null means the profile can be named.
+ *  CaptureGuardStore.list itself keeps its permissive
+ *  contract for internal callers (activeSuppressions, the
+ *  MemoryStore backstop, and the revoke gate name their
+ *  profile by construction, or not at all) - it is NOT
+ *  gated here. */
+export function suppressionListProfileBlocker(root: string, profile: string): string | null {
+  return suppressionProfileRefusal(root, profile, "suppressions list filter");
+}
+
+/** The CLI memory suppressions door's gated read: a GIVEN
+ *  --profile resolves through suppressionListProfileBlocker
+ *  FIRST and only a resolved name is listed, so its empty
+ *  list then truly means that profile holds no
+ *  suppressions; no --profile still reads the standing
+ *  unfiltered list, unchanged. The resolution runs BEFORE
+ *  the CaptureGuardStore opens on purpose: that
+ *  constructor creates preferences.db, so a refused list
+ *  reads no suppression and creates no guard store. */
+export function findSuppressionsForList(root: string, profile: string | undefined, includeRevoked: boolean): CaptureSuppression[] {
+  if (profile !== undefined) {
+    const blocker = suppressionListProfileBlocker(root, profile);
+    if (blocker) throw new Error(blocker);
+  }
+  const guard = new CaptureGuardStore(root);
+  try { return guard.list(profile, includeRevoked); } finally { guard.close(); }
 }
 
 function normalizeSuppressionId(id: string): string {

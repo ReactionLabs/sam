@@ -142,7 +142,7 @@ import { dashboardConfigFailedHistoryScorecardText } from "./dashboard-config.js
 import { activityFailedHistoryScorecardText, recordActivity } from "./activity.js";
 import { findUsageSummary, usageSummaryBlocker, readUsage, usageFailedHistoryScorecardText } from "./usage.js";
 import { contextFailedHistoryScorecardText, contextSummaryBlocker, contextToday, findContextSummary } from "./context-meter.js";
-import { CaptureGuardStore, addSuppression, captureGuardFailedHistoryScorecardText, findSuppression, suppressionProfileBlocker, suppressionScorecardText } from "./capture-guard.js";
+import { CaptureGuardStore, addSuppression, captureGuardFailedHistoryScorecardText, findSuppression, findSuppressionsForList, suppressionProfileBlocker, suppressionScorecardText } from "./capture-guard.js";
 
 const program=new Command();
 program.name("sam").description("S.A.M. | Secret Agent Man mission commander").version("0.1.0");
@@ -1094,9 +1094,7 @@ memory.command("suppress").argument("<phrase...>").option("--profile <name>","Pr
   const root=program.opts().workspace; const profileBlocker=suppressionProfileBlocker(root,o.profile); if(profileBlocker)throw new Error(profileBlocker);
   output(addSuppression(root,{profile:o.profile,needle:phrase.join(" "),source:"cli"}));
 });
-memory.command("suppressions").option("--profile <name>","Only this profile").option("--all","Include revoked").description("List capture suppressions (standing do-not-store instructions), active first-class; the needle is shown because this is the operator's own door").action((o:{profile?:string;all?:boolean})=>{
-  const guard=new CaptureGuardStore(program.opts().workspace); try{output(guard.list(o.profile,!!o.all));}finally{guard.close();}
-});
+memory.command("suppressions").option("--profile <name>","Only this profile").option("--all","Include revoked").description("List capture suppressions (standing do-not-store instructions), active first-class; the needle is shown because this is the operator's own door; a given --profile must be a registered profile (sam or a registered agent - an unknown or folded profile refuses before anything is listed, naming the registry with a fold correction when exactly one matches, instead of reading as a silent empty list byte-identical to a registered profile that holds no suppressions)").action((o:{profile?:string;all?:boolean})=>output(findSuppressionsForList(program.opts().workspace,o.profile,!!o.all)));
 memory.command("unsuppress").argument("<id>").description("Revoke a capture suppression by id (a status flip, never a delete - the instruction's record survives like revoked law) for an id that must be an active capture suppression in the suppressions registry; an unknown id, a folded id (upper-case, or without its hyphens), or an already-revoked id refuses before anything is revoked, naming the registry").action((id:string)=>{
   const root=program.opts().workspace; const resolved=findSuppression(root,id);
   const guard=new CaptureGuardStore(root); try{output({revoked:guard.revoke(resolved.id)});}finally{guard.close();}
