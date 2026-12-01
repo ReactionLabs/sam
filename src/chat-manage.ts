@@ -289,6 +289,60 @@ export function pinManagedChatForProfile(root: string, profile: string, chatId: 
   return pinManagedChat(root, profile, chatId, pinned);
 }
 
+/** The ONE source for why a chats branch cannot run
+ *  for this acting profile: the name is not in the
+ *  profile registry ("sam", the implicit core profile,
+ *  plus every registered agent), so it owns no chats
+ *  and can branch none - yet the CLI door passed the
+ *  raw name into branchManagedChat, where
+ *  requireManaged's belongs-to refusal answered "That
+ *  chat belongs to profile 'sam', not
+ *  'nosuchprofile'": the same misleading failure the
+ *  rename and pin doors carried until their gates - it
+ *  blames the chat's ownership for an actor that does
+ *  not exist, names no registry, and offers no fold
+ *  correction, so "SAM" and "Second Shift" dead-ended
+ *  on the same line even though the intended profiles
+ *  are unambiguous (live proof 2026-12-01: branch of a
+ *  real sam chat under --profile nosuchprofile, SAM,
+ *  and "Second Shift" all died on that belongs-to
+ *  line, three probes; no chat was branched). The
+ *  writer set graded: every stored chat's binding was
+ *  registry-validated at creation (CLI chats new rides
+ *  chatProfileBlocker, the dashboard chat door checks
+ *  the agent against the registry, mini spawn and
+ *  team leads name registered profiles, the chat tool
+ *  names its actor by construction), unbound chats
+ *  resolve to coreActor - "sam" by default, or a
+ *  dashboard-saved defaultAgent that
+ *  dashboardAgentBlocker validated against the same
+ *  registry at save time - and profiles are never
+ *  deleted (no agent-removal path exists), so no
+ *  stored chat's profile is phantomed out by gating
+ *  this door. When exactly one valid profile matches
+ *  the bad name folded for case and separators, the
+ *  refusal names it. Null means the profile can be
+ *  named. branchManagedChat itself keeps its
+ *  permissive contract for internal callers (the
+ *  sam_manage_chats own tool names its actor by
+ *  construction) - it is NOT gated here. */
+export function chatBranchProfileBlocker(root: string, profile: string): string | null {
+  return chatProfileRefusal(root, profile, "chats branch acting profile");
+}
+
+/** The CLI chats branch door's gated act: the acting
+ *  profile resolves through chatBranchProfileBlocker
+ *  FIRST and only a resolved name branches, so the
+ *  belongs-to refusal that follows is then the true
+ *  answer for a real actor; the CLI door resolves the
+ *  chat id through its own registry gate after this
+ *  one. A refused branch creates no chat. */
+export function branchManagedChatForProfile(root: string, profile: string, chatId: string, title: string): ChatRecord {
+  const blocker = chatBranchProfileBlocker(root, profile);
+  if (blocker) throw new Error(blocker);
+  return branchManagedChat(root, profile, chatId, title);
+}
+
 export function pinManagedChat(root: string, actor: string, chatId: string, pinned: boolean): ChatRecord {
   return withStore(root, store => { requireManaged(root, actor, store, chatId); store.pin(chatId, pinned); return store.get(chatId) as ChatRecord; });
 }
