@@ -845,7 +845,62 @@ export function artifactVersionsBlocker(artifacts: readonly Pick<ArtifactSummary
   return artifactRegistryRefusal(artifacts, value, profile);
 }
 
+/** The ONE source for why an artifact's versions cannot
+ *  be listed for this profile: the name is not in the
+ *  profile registry (the same registry
+ *  artifactProfileBlocker, artifactListBlocker, and
+ *  artifactShowProfileBlocker read), so the profile is
+ *  no profile and nothing was ever stored under it - yet
+ *  the versions door passed the raw name into its
+ *  registry read, so a REAL artifact id under a phantom
+ *  profile refused as "Unknown artifact" with the
+ *  phantom's registry reading "none" (the refusal blamed
+ *  the id for a profile that is no profile, and was
+ *  byte-identical in shape to a registered profile that
+ *  genuinely owns no such artifact), and a folded name
+ *  died on the shape-only "Invalid artifact profile",
+ *  naming no registry and offering no correction - two
+ *  bad answers at the door the owner uses to read back
+ *  one durable deliverable's version history, while
+ *  create / update / list / show on the same command
+ *  group already resolved the same value through the
+ *  registry (live proof 2026-11-30: the live store's
+ *  real id c1238b3a under --profile nosuchprofile printed
+ *  "Unknown artifact ... Artifacts for profile
+ *  \"nosuchprofile\": none", exactly the registered
+ *  second-shift's answer for that id, while SAM and
+ *  "Second Shift" died on the bare shape error). The
+ *  store's writer set IS the profile registry alone
+ *  (every creation door rides artifactProfileBlocker;
+ *  the chat tool names its actor by construction), and
+ *  profiles are never deleted, so no stored profile can
+ *  be phantomed out by this gate. When exactly one
+ *  valid profile matches the bad name folded for case
+ *  and separators, the refusal names it. Null means
+ *  the profile can be named. listArtifactVersions
+ *  itself keeps its permissive contract for internal
+ *  callers (the dashboard and the chat tool ride it) -
+ *  it is NOT gated here. */
+export function artifactVersionsProfileBlocker(root: string, profile: string): string | null {
+  return artifactProfileRefusal(root, profile, "artifacts versions filter");
+}
+
+/** The CLI artifacts versions door's gated read: the
+ *  door's --profile resolves through
+ *  artifactVersionsProfileBlocker FIRST, before the id
+ *  is looked up at all, and only a resolved profile's
+ *  registry is read for the id - so a refusal for a bad
+ *  profile names the profile registry, and the id
+ *  refusal that follows it is then the true answer for
+ *  a real profile. The resolution runs BEFORE
+ *  listArtifacts on purpose: a refused versions reads
+ *  no artifact and creates no artifacts store. The gate
+ *  is resolution only, so the door then lists through
+ *  listArtifactVersions, whose own contract stays
+ *  exactly as it is. */
 export function findArtifactForVersions(root: string, id: string, profile: string): ArtifactSummary {
+  const profileBlocker = artifactVersionsProfileBlocker(root, profile);
+  if (profileBlocker) throw new Error(profileBlocker);
   const registry = listArtifacts(root, profile);
   const blocker = artifactVersionsBlocker(registry, id, profile);
   if (blocker) throw new Error(blocker);
