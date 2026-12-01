@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ChatStore } from "./chats.js";
 import { artifactShowBlocker, createArtifact, findArtifactForShow, getArtifact, listArtifacts } from "./artifacts.js";
 
 // The artifact gate for the artifact show door:
@@ -84,6 +85,12 @@ test("artifact show gate: an empty registry reads none", () => {
 test("artifact show gate: another profile's artifact is not in this door's registry and never leaks into a refusal", () => {
   const root = fresh();
   try {
+    // The show door's --profile resolves through the profile
+    // registry (artifacts-show-profile-gate), so the owning
+    // profile is a registered agent here, as every profile a
+    // creation door can write is.
+    const db = new ChatStore(root);
+    try { db.createAgent("dip", "Test profile dip"); } finally { db.close(); }
     const theirs = createArtifact(root, { profile: "dip", title: "Dip Only Title", kind: "markdown", content: "dip only body" });
     const blocker = artifactShowBlocker(listArtifacts(root, "sam"), theirs.id, "sam");
     assert.equal(blocker, "Unknown artifact \"" + theirs.id + "\" for profile \"sam\". Artifacts for profile \"sam\": none");

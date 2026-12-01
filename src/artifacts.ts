@@ -263,13 +263,25 @@ function artifactProfileNames(root: string): string[] {
   try { return ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
 }
 
-export function artifactProfileBlocker(root: string, profile: string): string | null {
+/** The shared shape of every artifact door's profile
+ *  refusal over the ONE profile registry: the value
+ *  echoed, the registry named, and a fold correction
+ *  when exactly one valid profile matches the bad name
+ *  folded for case and separators. Each door's blocker
+ *  names its own surface in the refusal; the registry
+ *  and the correction are the same for all of them.
+ *  Null means the profile can be named. */
+function artifactProfileRefusal(root: string, profile: string, where: string): string | null {
   const names = artifactProfileNames(root);
   if (names.includes(profile)) return null;
   const target = normalizeArtifactProfileName(profile ?? "");
   const matches = target ? names.filter(n => normalizeArtifactProfileName(n) === target) : [];
   const fix = matches.length === 1 ? matches[0] : null;
-  return "Unknown profile \"" + profile + "\" in artifact detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+  return "Unknown profile \"" + profile + "\" in " + where + ". Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+export function artifactProfileBlocker(root: string, profile: string): string | null {
+  return artifactProfileRefusal(root, profile, "artifact detail");
 }
 
 /** The ONE source for why an artifacts list cannot be read
@@ -302,12 +314,7 @@ export function artifactProfileBlocker(root: string, profile: string): string | 
  *  own-tools list, and the status counts name their profile
  *  by construction, or not at all) - it is NOT gated here. */
 export function artifactListBlocker(root: string, profile: string): string | null {
-  const names = artifactProfileNames(root);
-  if (names.includes(profile)) return null;
-  const target = normalizeArtifactProfileName(profile ?? "");
-  const matches = target ? names.filter(n => normalizeArtifactProfileName(n) === target) : [];
-  const fix = matches.length === 1 ? matches[0] : null;
-  return "Unknown profile \"" + profile + "\" in artifacts list filter. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+  return artifactProfileRefusal(root, profile, "artifacts list filter");
 }
 
 /** The CLI artifacts list door's gated read: the door's
@@ -729,7 +736,61 @@ export function artifactShowBlocker(artifacts: readonly Pick<ArtifactSummary, "i
   return artifactRegistryRefusal(artifacts, value, profile);
 }
 
+/** The ONE source for why an artifact cannot be shown
+ *  for this profile: the name is not in the profile
+ *  registry (the same registry artifactProfileBlocker
+ *  and artifactListBlocker read), so the profile is no
+ *  profile and nothing was ever stored under it - yet
+ *  the show door passed the raw name into its registry
+ *  read, so a REAL artifact id under a phantom profile
+ *  refused as "Unknown artifact" with the phantom's
+ *  registry reading "none" (the refusal blamed the id
+ *  for a profile that is no profile, and was
+ *  byte-identical in shape to a registered profile that
+ *  genuinely owns no such artifact), and a folded name
+ *  died on the shape-only "Invalid artifact profile",
+ *  naming no registry and offering no correction - two
+ *  bad answers at the door the owner uses to read back
+ *  one durable deliverable with its content, while
+ *  create / update / list on the same command group
+ *  already resolved the same value through the registry
+ *  (live proof 2026-11-30: the live store's real id
+ *  c1238b3a under --profile nosuchprofile printed
+ *  "Unknown artifact ... Artifacts for profile
+ *  \"nosuchprofile\": none", exactly the registered
+ *  second-shift's answer for that id, while SAM and
+ *  "Second Shift" died on the bare shape error). The
+ *  store's writer set IS the profile registry alone
+ *  (every creation door rides artifactProfileBlocker;
+ *  the chat tool names its actor by construction), and
+ *  profiles are never deleted, so no stored profile can
+ *  be phantomed out by this gate. When exactly one
+ *  valid profile matches the bad name folded for case
+ *  and separators, the refusal names it. Null means
+ *  the profile can be named. getArtifact itself keeps
+ *  its permissive contract for internal callers (the
+ *  dashboard and the chat tool ride it) - it is NOT
+ *  gated here. */
+export function artifactShowProfileBlocker(root: string, profile: string): string | null {
+  return artifactProfileRefusal(root, profile, "artifacts show filter");
+}
+
+/** The CLI artifacts show door's gated read: the
+ *  door's --profile resolves through
+ *  artifactShowProfileBlocker FIRST, before the id is
+ *  looked up at all, and only a resolved profile's
+ *  registry is read for the id - so a refusal for a bad
+ *  profile names the profile registry, and the id
+ *  refusal that follows it is then the true answer for
+ *  a real profile. The resolution runs BEFORE
+ *  getArtifact on purpose: a refused show reads no
+ *  artifact and creates no artifacts store. The gate
+ *  is resolution only, so an --at-version read on a
+ *  resolved id still rides getArtifactVersion, whose
+ *  own null keeps its existing line. */
 export function findArtifactForShow(root: string, id: string, profile: string): Artifact {
+  const profileBlocker = artifactShowProfileBlocker(root, profile);
+  if (profileBlocker) throw new Error(profileBlocker);
   const found = getArtifact(root, id, profile);
   if (found) return found;
   throw new Error(artifactShowBlocker(listArtifacts(root, profile), id, profile) ?? "Unknown artifact \"" + id + "\" for profile \"" + profile + "\"");
