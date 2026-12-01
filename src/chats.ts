@@ -1492,6 +1492,64 @@ export function chatCodingQueueBlocker(root: string, value: unknown): string | n
 export function findChatForCodingQueue(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatCodingQueueBlocker);
 }
+/** The chat gate for the engine queue --chat door
+ *  (refusal-class sweep, 2026-12-01): CLI `engine queue`
+ *  gates its acting profile through engineProfileBlocker,
+ *  but its --chat option (the chat the queued run reports
+ *  back into) passed the raw id into queueEngineTask,
+ *  whose only chat check is ChatStore.messages near the
+ *  END of the seam - after the actor, spec, and
+ *  validateEngineDetail's code-root, git-tree, and
+ *  engine-installed checks - which throws the bare
+ *  "Chat not found", the value not even echoed, naming
+ *  no registry and offering no fold correction (scratch
+ *  proof 2026-12-01: --chat nosuchchat and the upper-case
+ *  hyphenless fold of a planted chat both exited 1 on
+ *  that bare line, while the exact id queued cleanly).
+ *  So a typo and a missing chat read identically at the
+ *  door that queues engine work to report back into a
+ *  chat, and on an install with no code root or no engine
+ *  the same bad id dies even earlier on those refusals,
+ *  so the refusal a bad --chat gets depends on unrelated
+ *  install state. This is the delegate / background
+ *  handoff / coding queue shape (a late, bare refusal),
+ *  not the silent-stamp shape. chatEngineQueueBlocker
+ *  is this door's name over the chat registry's ONE
+ *  source (the shared chatRegistryBlocker the show,
+ *  read, resume, send, reset, resend, react, event,
+ *  rename, pin, branch, archive, relay, actions list,
+ *  actions propose, engine propose, delegate,
+ *  corrections check, background handoff, coding queue,
+ *  and background list doors ride, so the doors can
+ *  never drift): the CLI door resolves --chat FIRST
+ *  (after the profile gate, before queueEngineTask and
+ *  its code-root, git, and engine checks) and rides
+ *  only the resolved canonical id into the queued task.
+ *  An exact chat id in ANY state reads no blocker
+ *  (chats are never hard-deleted, only archived, and
+ *  the registry reads includeArchived, so a run may
+ *  still be queued for an archived chat and no stored
+ *  chatId is phantomed out); anything else refuses
+ *  before anything is queued, with the value echoed and
+ *  the chats named as the registry, each described ONLY
+ *  by id, profile, and state via describeChat - a chat's
+ *  title and message content never enter a refusal -
+ *  plus a fold correction when exactly one chat id
+ *  matches folded for case and separators via
+ *  normalizeChatId. findChatForEngineQueue resolves an
+ *  exact id or throws the blocker. queueEngineTask
+ *  keeps its bare contract for internal callers (the
+ *  ONE gate's approved engine execution queues through
+ *  that seam naming its chat by construction from the
+ *  proposal record, and actions.ts re-validates through
+ *  queueEngineTask itself) - the seam stays as it is by
+ *  design; the gate lives at the CLI door. */
+export function chatEngineQueueBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForEngineQueue(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatEngineQueueBlocker);
+}
 /** The chat gate for the background list --chat filter
  *  door (refusal-class sweep, 2026-11-30): CLI
  *  `background list --chat <id>` filtered
