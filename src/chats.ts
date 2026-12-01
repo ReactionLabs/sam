@@ -1437,6 +1437,61 @@ export function chatBackgroundHandoffBlocker(root: string, value: unknown): stri
 export function findChatForBackgroundHandoff(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatBackgroundHandoffBlocker);
 }
+/** The chat gate for the coding queue --chat door
+ *  (refusal-class sweep, 2026-12-01): CLI `coding queue`
+ *  gates its acting profile through codingProfileBlocker,
+ *  but its --chat option (the chat the queued task
+ *  reports back into) passed the raw id into
+ *  queueCodingTask, whose only chat check is
+ *  ChatStore.messages near the END of the seam - after
+ *  the actor, spec, code-root, and git-tree checks -
+ *  which throws the bare "Chat not found", the value not
+ *  even echoed, naming no registry and offering no fold
+ *  correction (scratch proof 2026-12-01: --chat
+ *  nosuchchat and the upper-case hyphenless fold of a
+ *  planted chat both exited 1 on that bare line, while
+ *  the exact id queued cleanly). So a typo and a missing
+ *  chat read identically at the door that queues coding
+ *  work to report back into a chat, and on an install
+ *  with no code root the same bad id dies even earlier
+ *  on the code-root refusal, so the refusal a bad --chat
+ *  gets depends on unrelated install state.
+ *  chatCodingQueueBlocker is this door's name over the
+ *  chat registry's ONE source (the shared
+ *  chatRegistryBlocker the show, read, resume, send,
+ *  reset, resend, react, event, rename, pin, branch,
+ *  archive, relay, actions list, actions propose,
+ *  engine propose, delegate, corrections check,
+ *  background handoff, and background list doors ride,
+ *  so the doors can never drift): the CLI door resolves
+ *  --chat FIRST (after the profile gate, before
+ *  queueCodingTask and its code-root and git checks)
+ *  and rides only the resolved canonical id into the
+ *  queued task. An exact chat id in ANY state reads no
+ *  blocker (chats are never hard-deleted, only archived,
+ *  and the registry reads includeArchived, so a task may
+ *  still be queued for an archived chat and no stored
+ *  chatId is phantomed out); anything else refuses
+ *  before anything is queued, with the value echoed and
+ *  the chats named as the registry, each described ONLY
+ *  by id, profile, and state via describeChat - a chat's
+ *  title and message content never enter a refusal -
+ *  plus a fold correction when exactly one chat id
+ *  matches folded for case and separators via
+ *  normalizeChatId. findChatForCodingQueue resolves an
+ *  exact id or throws the blocker. queueCodingTask
+ *  keeps its bare contract for internal callers (the
+ *  sam_coding_task chat tool names its chat by
+ *  construction from a registry record, and the
+ *  self-work bridge queues into a chat it creates in
+ *  the same act) - the seam stays as it is by design; the
+ *  gate lives at the CLI door. */
+export function chatCodingQueueBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForCodingQueue(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatCodingQueueBlocker);
+}
 /** The chat gate for the background list --chat filter
  *  door (refusal-class sweep, 2026-11-30): CLI
  *  `background list --chat <id>` filtered
