@@ -1658,6 +1658,62 @@ export function chatSubagentSpawnBlocker(root: string, value: unknown): string |
 export function findChatForSubagentSpawn(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatSubagentSpawnBlocker);
 }
+/** The chat gate for the team run --chat door
+ *  (refusal-class sweep, 2026-12-01): CLI `team run`'s
+ *  legacy research exchange passed --chat (the chat the
+ *  research and QA events are recorded into) raw into
+ *  runResearchTeam, behind the branch's model endpoint /
+ *  SAM_MODEL / web-key checks, and the seam's only chat
+ *  check is ChatStore.messages near its head, which
+ *  throws the bare "Chat not found", the value not even
+ *  echoed, naming no registry and offering no fold
+ *  correction (scratch proof 2026-12-01: --chat
+ *  nosuchchat and the upper-case hyphenless fold of a
+ *  planted chat both exited 1 on that bare line once the
+ *  model env was set, and with no model env the same bad
+ *  id died even earlier on "Configure model endpoint and
+ *  SAM_MODEL"). So a typo and a missing chat read
+ *  identically at the door that runs the research
+ *  exchange into a chat, and the refusal a bad --chat
+ *  gets depends on unrelated install state. This is the
+ *  queue-enqueue shape (a late, bare refusal), not the
+ *  silent-stamp shape. chatTeamRunBlocker is this door's
+ *  name over the chat registry's ONE source (the shared
+ *  chatRegistryBlocker the show, read, resume, send,
+ *  reset, resend, react, event, rename, pin, branch,
+ *  archive, relay, actions list, actions propose, engine
+ *  propose, delegate, corrections check, background
+ *  handoff, coding queue, engine queue, parallel queue,
+ *  subagent spawn, and background list doors ride, so
+ *  the doors can never drift): the CLI door resolves
+ *  --chat FIRST in the legacy branch (after the
+ *  --chat/--objective/--live presence check, before the
+ *  model endpoint, model, and web-key checks and before
+ *  runResearchTeam) and rides only the resolved
+ *  canonical id into the exchange. An exact chat id in
+ *  ANY state reads no blocker (chats are never
+ *  hard-deleted, only archived, and the registry reads
+ *  includeArchived, so an exchange may still run into an
+ *  archived chat and no stored chatId is phantomed out);
+ *  anything else refuses before anything runs, with the
+ *  value echoed and the chats named as the registry,
+ *  each described ONLY by id, profile, and state via
+ *  describeChat - a chat's title and message content
+ *  never enter a refusal - plus a fold correction when
+ *  exactly one chat id matches folded for case and
+ *  separators via normalizeChatId. findChatForTeamRun
+ *  resolves an exact id or throws the blocker.
+ *  runResearchTeam keeps its bare contract for internal
+ *  callers (it has no other caller today; a future
+ *  internal caller names its chat by construction) -
+ *  the seam stays as it is by design; the gate lives at
+ *  the CLI door. */
+export function chatTeamRunBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForTeamRun(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatTeamRunBlocker);
+}
 /** The chat gate for the background list --chat filter
  *  door (refusal-class sweep, 2026-11-30): CLI
  *  `background list --chat <id>` filtered
