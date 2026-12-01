@@ -1,4 +1,4 @@
-import { ChatStore } from "./chats.js";
+import { ChatStore, chatRelayBlocker } from "./chats.js";
 import { readProviderKey, resolveTurnConnection } from "./providers.js";
 import { turnRoutes } from "./failover.js";
 import { OpenAICompatibleProvider, type TokenUsage } from "./openai-compatible.js";
@@ -93,6 +93,24 @@ export function relayProfileBlocker(root: string, profile: string): string | nul
   const matches = target ? names.filter(n => normalizeRelayProfileName(n) === target) : [];
   const fix = matches.length === 1 ? matches[0] : null;
   return "Unknown profile \"" + profile + "\" in relay detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+/** The relay --chat door's name over the chat registry's
+ *  ONE source (chatRelayBlocker in chats.ts): relayChatBlocker
+ *  reads whether a GIVEN --chat can be named at all, and the
+ *  CLI door resolves it FIRST through findChatForRelay and
+ *  stores only into the resolved canonical id; no --chat
+ *  stores nothing, unchanged. The resolution runs BEFORE
+ *  relayPrompt on purpose: the relay spends a real model
+ *  call per route and ledgers its line, so a refused store
+ *  spends nothing, ledgers nothing, and stores nothing -
+ *  where the raw door spent the whole relay and then died
+ *  on ChatStore.add's bare "Chat not found", losing the
+ *  answers it had just produced. ChatStore.add keeps its
+ *  permissive contract for internal callers (every turn's
+ *  message writes name their chat by construction). */
+export function relayChatBlocker(root: string, chat: string): string | null {
+  return chatRelayBlocker(root, chat);
 }
 
 export function relayTargetsForProfile(root: string, profileName: string, profile: { provider?: string | null; model?: string | null } | null, env: NodeJS.ProcessEnv = process.env): RelayTarget[] {

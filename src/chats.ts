@@ -682,6 +682,48 @@ export function findChatForSend(root: string, id: string): ChatRecord {
   return findChatInRegistry(root, id, chatSendBlocker);
 }
 
+/** The chat gate for the relay door (refusal-class
+ *  sweep, 2026-12-01): CLI `sam relay --chat <id>` never
+ *  resolved the id through the chat registry at all -
+ *  the action ran the FULL relay first (every route's
+ *  model call spent, the relay ledger line written) and
+ *  only then handed the raw id to ChatStore.add, which
+ *  throws the bare "Chat not found", echoing not even
+ *  the value, naming no registry and offering no fold
+ *  correction - and because the throw precedes
+ *  output(result), the answers the operator just paid
+ *  for were never printed. A real chat id typed folded
+ *  (upper-case, or without its hyphens) died the same
+ *  way, after the same spend. chatRelayBlocker is this
+ *  door's name over the chat registry's ONE source: it
+ *  shares the show/read/send doors' registry logic
+ *  through chatRegistryBlocker so the doors can never
+ *  drift - an exact id in ANY state reads no blocker
+ *  (resolution only: what ChatStore.add does with a
+ *  resolved chat stays its own behavior, unchanged);
+ *  anything else refuses BEFORE any route is resolved,
+ *  any model call is spent, any relay line is
+ *  ledgered, or any message is stored, with the value
+ *  echoed and the chats named as the registry, each
+ *  described ONLY by id, profile, and state via
+ *  describeChat - a chat's title, its message content,
+ *  and the relay prompt never enter a refusal - plus
+ *  a fold correction when exactly one chat id matches
+ *  folded for case and separators via normalizeChatId.
+ *  findChatForRelay resolves an exact id or throws the
+ *  blocker, and the CLI door rides the resolved
+ *  canonical id into the two adds. ChatStore.add keeps
+ *  its bare "Chat not found" contract for internal
+ *  callers (every turn's message writes name their
+ *  chat by construction) - the seam stays as it is by
+ *  design. */
+export function chatRelayBlocker(root: string, value: unknown): string | null {
+  return chatRegistryBlocker(root, value);
+}
+export function findChatForRelay(root: string, id: string): ChatRecord {
+  return findChatInRegistry(root, id, chatRelayBlocker);
+}
+
 /** The chat gate for the chats reset door (refusal-class
  *  sweep, 2026-11-29): CLI `chats reset <id>` rode
  *  resetChatTurn with a raw id, and resetChatTurn never

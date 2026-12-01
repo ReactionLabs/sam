@@ -116,7 +116,11 @@ test("dashboard, telegram, api, and the ts cli stamp their own source", async ()
   // the turn rides the resolved canonical id; the source
   // stamp this pin exists to prove is unchanged.
   assert.match(cli, /runChatTurn\(ws,resolved\.id,message,\{source:"ts-cli"\}\)/);
-  assert.match(cli, /db\.add\(o\.chat,"user",prompt,"ts-cli"\)/);
+  // The relay door likewise resolves a given --chat through
+  // its registry gate first (2026-12-01 relay chat gate), so
+  // the store rides the resolved canonical id; the source
+  // stamp this pin exists to prove is unchanged.
+  assert.match(cli, /db\.add\(relayChatId,"user",prompt,"ts-cli"\)/);
   assert.match(cli, /new DashboardSamClient\([\s\S]*?,"telegram"\)/);
   assert.match(cli, /new DashboardSamClient\([\s\S]*?,"api"\)/);
   assert.match(dash, /sourceFromApiBody\(body\.source\)/);

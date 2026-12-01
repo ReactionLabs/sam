@@ -57,7 +57,7 @@ import { minis, spawnMini, removeMini, findMini } from "./minis.js";
 import { links, createLink, addLinkMember, removeLinkMember, deleteLink, findLink, findLinkMemberToRemove, findLinkForTalk, linkFailedHistoryScorecardText } from "./links.js";
 import { linkExchange } from "./collab.js";
 import { issueDoorKey, disableDoor, findDoorToDisable } from "./mini-door.js";
-import { ChatStore, chatEventBlocker, chatEventProfileBlocker, chatProfileBlocker, chatReactBlocker, chatRenameBlocker, findChatForRename, chatPinBlocker, findChatForPin, chatBranchBlocker, findChatForBranch, chatArchiveBlocker, findChatForArchive, chatResendBlocker, chatResetBlocker, chatResumeBlocker, chatSendBlocker, chatShowBlocker, findChatForEvent, findChatForReact, findChatForResend, findChatForReset, findChatForResume, findChatForSend, findChatForShow, findMessageForReact, reactMessageBlocker, teamEventKindBlocker } from "./chats.js";
+import { ChatStore, chatEventBlocker, chatEventProfileBlocker, chatProfileBlocker, chatReactBlocker, chatRenameBlocker, findChatForRename, chatPinBlocker, findChatForPin, chatBranchBlocker, findChatForBranch, chatArchiveBlocker, findChatForArchive, chatResendBlocker, chatResetBlocker, chatResumeBlocker, chatSendBlocker, chatShowBlocker, findChatForEvent, findChatForReact, findChatForRelay, findChatForResend, findChatForReset, findChatForResume, findChatForSend, findChatForShow, findMessageForReact, reactMessageBlocker, teamEventKindBlocker } from "./chats.js";
 import { addTeamMember, findTeamMember, listTeamMembers, listTeamRuns, removeTeamMember, runResearchTeam, runStandingTeam, teamLeadProfileBlocker, teamMemberHistoryScorecardText, teamMessagesFailedHistoryScorecardText, teamRunHistoryScorecardText, teamStatus } from "./team-runtime.js";
 import { STANDING_FILES, listStandingFiles, readStandingFile, standingFileFailedHistoryScorecardText, writeStandingFile, clearStandingFile } from "./standing-files.js";
 import { proposeModelEdit } from "./model-edit.js";
@@ -95,7 +95,7 @@ import { loadWorkspaceEnv, runSetup, terminalSetupIo } from "./setup.js";
 import { authProbeHistoryScorecardText, authStatus, authStatusText, probeAuth } from "./auth-status.js";
 import { addProvider, findRemovableProvider, listProviders, providerAddLedgerSummary, providerHistoryScorecardText, providerPinBlocker, providerRemoveLedgerSummary, removeProvider } from "./providers.js";
 import { addFallbackRoute, clearFallbackRoutes, failoverHistoryScorecardText, failoverProfileBlocker, failoverReadBlocker, failoverRouteLedgerSummary, fallbackRoutes, findFallbacksForRead } from "./failover.js";
-import { parseRelayRoute, relayProfileBlocker, relayPrompt, relayTargetsForProfile } from "./relay.js";
+import { parseRelayRoute, relayChatBlocker, relayProfileBlocker, relayPrompt, relayTargetsForProfile } from "./relay.js";
 import { startCodexLogin, codexAuthState } from "./codex-auth.js";
 import { samBanner } from "./banner.js";
 import { grooveEnabled, makeTheme } from "./theme.js";
@@ -671,8 +671,10 @@ usageCmd.command("summary").option("--actor <name>","Only this profile").option(
 usageCmd.command("list").option("--limit <n>","How many recent calls","20").action((o:{limit:string})=>output(readUsage(program.opts().workspace).slice(-Math.max(1,Number(o.limit)||20))));
 usageCmd.command("context").option("--actor <name>","Only this profile").description("Injected-context size per turn (Program H): chars and words measured at assembly in .sam/context.jsonl, with the memory-derived tiers (law, recall, standing, summary, history) broken out - the size metric that rides beside token spend; a given --actor must be a registered profile (sam or a registered agent - an unknown or folded profile refuses before anything is read, naming the registry with a fold correction when exactly one matches, instead of reading as a zero summary for a profile that may hold recorded turns under its exact name)").action((o:{actor?:string})=>{const root=program.opts().workspace as string;if(o.actor!==undefined){const blocker=contextSummaryBlocker(root,o.actor);if(blocker)throw new Error(blocker);}output({today:contextToday(root),allTime:findContextSummary(root,o.actor?{actor:o.actor}:{})});});
 usageCmd.command("context-failed-history").description("Context failed history as plain text with no clock reading - verdict, the failed count, the distinct-phase count as a number only, and the total (never a stamp, an actor, a phase name, a reason, or a verbatim summary), the trending surface a daily script job P3-diffs, so a quiet day stays silent and a recorded meter-ledger failure is the news (this is the sam-context-failed-history script job's stdout; a pure read over the same activity ledger the context meter failure seam ledgers: creates nothing, sends nothing, retries nothing, records no context; exits 0 always, the verdict lives in the text)").action(()=>output(contextFailedHistoryScorecardText(program.opts().workspace)));
-program.command("relay").description("Send one prompt to 2 or more configured models and print their answers side by side, with latency and token usage. Pass --route provider:model at least twice, or omit it to use a profile's primary route plus its fallbacks. No tools run").argument("<prompt>").option("--route <provider:model>","One provider:model route; repeat for each model",(value:string,prev:string[])=>{prev.push(value);return prev;},[] as string[]).option("--profile <name>","Profile whose routes to use when --route is omitted; must be a registered profile (sam or a registered agent - an unknown profile refuses before any route is resolved, naming the registry)","sam").option("--chat <id>","Also store the prompt and the side-by-side reply in this chat").action(async(prompt:string,o:{route:string[];profile:string;chat?:string})=>{
+program.command("relay").description("Send one prompt to 2 or more configured models and print their answers side by side, with latency and token usage. Pass --route provider:model at least twice, or omit it to use a profile's primary route plus its fallbacks. No tools run").argument("<prompt>").option("--route <provider:model>","One provider:model route; repeat for each model",(value:string,prev:string[])=>{prev.push(value);return prev;},[] as string[]).option("--profile <name>","Profile whose routes to use when --route is omitted; must be a registered profile (sam or a registered agent - an unknown profile refuses before any route is resolved, naming the registry)","sam").option("--chat <id>","Also store the prompt and the side-by-side reply in this chat; the id must name a chat exactly (an unknown or folded id - upper-case or without its hyphens - refuses before any route is resolved or any model call is spent, naming the chats with a fold correction when exactly one matches, instead of spending the whole relay and then dying on a bare Chat not found with the answers lost)").action(async(prompt:string,o:{route:string[];profile:string;chat?:string})=>{
   const root=program.opts().workspace as string;
+  let relayChatId:string|null=null;
+  if(o.chat){const chatBlocker=relayChatBlocker(root,o.chat);if(chatBlocker)throw new Error(chatBlocker);relayChatId=findChatForRelay(root,o.chat).id;}
   let targets;
   if(o.route.length)targets=o.route.map(parseRelayRoute);
   else{
@@ -686,9 +688,9 @@ program.command("relay").description("Send one prompt to 2 or more configured mo
     targets=relayTargetsForProfile(root,o.profile,profile);
   }
   const result=await relayPrompt(root,prompt,targets,{actor:o.profile});
-  if(o.chat){
+  if(relayChatId){
     const db=new ChatStore(root);
-    try{db.add(o.chat,"user",prompt,"ts-cli");db.add(o.chat,"assistant",result.text.length>20000?result.text.slice(0,19900)+"\n[truncated]":result.text);}finally{db.close();}
+    try{db.add(relayChatId,"user",prompt,"ts-cli");db.add(relayChatId,"assistant",result.text.length>20000?result.text.slice(0,19900)+"\n[truncated]":result.text);}finally{db.close();}
   }
   output(result);
   if(result.answers.every(a=>!a.ok))process.exitCode=1;
