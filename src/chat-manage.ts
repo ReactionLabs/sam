@@ -103,6 +103,67 @@ export function listManagedChats(root: string, actor: string, opts?: { includeAr
     .filter(c => isManagedChat(root, actor, c) && (opts?.includeArchived || !c.archived)));
 }
 
+function normalizeManagedProfileName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+/** The ONE source for why a chats managed list cannot be
+ *  read for this acting profile: the name is not in the
+ *  profile registry ("sam", the implicit core profile, plus
+ *  every registered agent), so no chat was ever bound to it
+ *  and it manages nothing - yet the raw filter's honest
+ *  answer for a name that manages no chats is an EMPTY list,
+ *  byte-identical to a registered profile that genuinely
+ *  manages none, and a folded name ("SAM" for "sam",
+ *  "Second Shift" for "second-shift") read the same empty
+ *  bytes instead of refusing, at the door the owner uses to
+ *  see one profile's conversation space (live proof
+ *  2026-12-01: --profile nosuchprofile, SAM, and
+ *  "Second Shift" all printed [] exit 0, and so did the
+ *  exact registered second-shift, while exact sam listed
+ *  its real chats). The writer set graded: every stored
+ *  chat's binding was registry-validated at creation (CLI
+ *  chats new rides chatProfileBlocker, the dashboard chat
+ *  door checks the agent against the registry, mini spawn
+ *  and team leads name registered profiles, the chat tool
+ *  names its actor by construction), unbound chats resolve
+ *  to coreActor - "sam" by default, or a dashboard-saved
+ *  defaultAgent that dashboardAgentBlocker validated
+ *  against the same registry at save time - and profiles
+ *  are never deleted (no agent-removal path exists), so
+ *  no stored chat's profile is phantomed out by gating
+ *  this door. When exactly one valid profile matches the
+ *  bad name folded for case and separators, the refusal
+ *  names it. Null means the profile can be named.
+ *  listManagedChats itself keeps its permissive contract
+ *  for internal callers (the sam_manage_chats own tool
+ *  names its actor by construction) - it is NOT gated
+ *  here. */
+export function chatManagedProfileBlocker(root: string, profile: string): string | null {
+  const db = new ChatStore(root);
+  let names: string[];
+  try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+  if (names.includes(profile)) return null;
+  const target = normalizeManagedProfileName(profile ?? "");
+  const matches = target ? names.filter(n => normalizeManagedProfileName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown profile \"" + profile + "\" in chats managed filter. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+/** The CLI chats managed door's gated read: a GIVEN
+ *  --profile resolves through chatManagedProfileBlocker
+ *  FIRST and only a resolved name is read, so its empty
+ *  list then truly means that profile manages no chats;
+ *  no --profile still reads the CLI's standing sam
+ *  default, unchanged. A refused list reads no chat and
+ *  creates, retitles, and archives nothing. */
+export function findManagedChatsForList(root: string, profile?: string, opts?: { includeArchived?: boolean }): ChatRecord[] {
+  const actor = profile ?? "sam";
+  const blocker = chatManagedProfileBlocker(root, actor);
+  if (blocker) throw new Error(blocker);
+  return listManagedChats(root, actor, opts);
+}
+
 export function createManagedChat(root: string, actor: string, title: string): ChatRecord {
   return withStore(root, store => store.create(title, actor === coreActor(root) ? null : actor));
 }
