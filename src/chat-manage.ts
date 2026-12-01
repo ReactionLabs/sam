@@ -234,6 +234,61 @@ export function renameManagedChatForProfile(root: string, profile: string, chatI
   return renameManagedChat(root, profile, chatId, title);
 }
 
+/** The ONE source for why a chats pin or unpin cannot
+ *  run for this acting profile: the name is not in the
+ *  profile registry ("sam", the implicit core profile,
+ *  plus every registered agent), so it owns no chats
+ *  and can pin none - yet the CLI doors passed the raw
+ *  name into pinManagedChat, where requireManaged's
+ *  belongs-to refusal answered "That chat belongs to
+ *  profile 'sam', not 'nosuchprofile'": the same
+ *  misleading failure the rename door carried until
+ *  the 03:04 gate - it blames the chat's ownership for
+ *  an actor that does not exist, names no registry,
+ *  and offers no fold correction, so "SAM" and
+ *  "Second Shift" dead-ended on the same line even
+ *  though the intended profiles are unambiguous (live
+ *  proof 2026-12-01: pin and unpin of a real sam chat
+ *  under --profile nosuchprofile, SAM, and "Second
+ *  Shift" all died on that belongs-to line, six probes;
+ *  no pin state changed). Pin and unpin are one seam
+ *  with a boolean, so they share this one gate. The
+ *  writer set graded: every stored chat's binding was
+ *  registry-validated at creation (CLI chats new rides
+ *  chatProfileBlocker, the dashboard chat door checks
+ *  the agent against the registry, mini spawn and team
+ *  leads name registered profiles, the chat tool names
+ *  its actor by construction), unbound chats resolve
+ *  to coreActor - "sam" by default, or a dashboard-saved
+ *  defaultAgent that dashboardAgentBlocker validated
+ *  against the same registry at save time - and
+ *  profiles are never deleted (no agent-removal path
+ *  exists), so no stored chat's profile is phantomed
+ *  out by gating this door. When exactly one valid
+ *  profile matches the bad name folded for case and
+ *  separators, the refusal names it. Null means the
+ *  profile can be named. pinManagedChat itself keeps
+ *  its permissive contract for internal callers (the
+ *  sam_manage_chats own tool names its actor by
+ *  construction) - it is NOT gated here. */
+export function chatPinProfileBlocker(root: string, profile: string): string | null {
+  return chatProfileRefusal(root, profile, "chats pin acting profile");
+}
+
+/** The CLI chats pin/unpin doors' gated act: the
+ *  acting profile resolves through
+ *  chatPinProfileBlocker FIRST and only a resolved
+ *  name pins or unpins, so the belongs-to refusal
+ *  that follows is then the true answer for a real
+ *  actor; the CLI door resolves the chat id through
+ *  its own registry gate after this one. A refused
+ *  pin or unpin changes no pin state. */
+export function pinManagedChatForProfile(root: string, profile: string, chatId: string, pinned: boolean): ChatRecord {
+  const blocker = chatPinProfileBlocker(root, profile);
+  if (blocker) throw new Error(blocker);
+  return pinManagedChat(root, profile, chatId, pinned);
+}
+
 export function pinManagedChat(root: string, actor: string, chatId: string, pinned: boolean): ChatRecord {
   return withStore(root, store => { requireManaged(root, actor, store, chatId); store.pin(chatId, pinned); return store.get(chatId) as ChatRecord; });
 }
