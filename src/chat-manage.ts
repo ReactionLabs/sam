@@ -351,6 +351,66 @@ export function branchManagedChat(root: string, actor: string, chatId: string, t
   return withStore(root, store => { requireManaged(root, actor, store, chatId); const branch = store.branch(chatId, title); if (boundProfile(root, branch) !== actor) store.setAgent(branch.id, actor === coreActor(root) ? null : actor); return store.get(branch.id) as ChatRecord; });
 }
 
+/** The ONE source for why a chats archive or
+ *  unarchive cannot run for this acting profile: the
+ *  name is not in the profile registry ("sam", the
+ *  implicit core profile, plus every registered
+ *  agent), so it owns no chats and can archive none -
+ *  yet the CLI doors passed the raw name into
+ *  archiveManagedChat / unarchiveManagedChat, where
+ *  requireManaged's belongs-to refusal answered "That
+ *  chat belongs to profile 'sam', not
+ *  'nosuchprofile'": the same misleading failure the
+ *  rename, pin, and branch doors carried until their
+ *  gates - it blames the chat's ownership for an
+ *  actor that does not exist, names no registry, and
+ *  offers no fold correction, so "SAM" and "Second
+ *  Shift" dead-ended on the same line even though the
+ *  intended profiles are unambiguous (live proof
+ *  2026-12-01: archive and unarchive of a real sam
+ *  chat under --profile nosuchprofile, SAM, and
+ *  "Second Shift" all died on that belongs-to line,
+ *  six probes; no archive state changed). Archive and
+ *  unarchive are one seam with a boolean, so they
+ *  share one gate. The writer set graded: every
+ *  stored chat's binding was registry-validated at
+ *  creation (CLI chats new rides chatProfileBlocker,
+ *  the dashboard chat door checks the agent against
+ *  the registry, mini spawn and team leads name
+ *  registered profiles, the chat tool names its actor
+ *  by construction), unbound chats resolve to
+ *  coreActor - "sam" by default, or a dashboard-saved
+ *  defaultAgent that dashboardAgentBlocker validated
+ *  against the same registry at save time - and
+ *  profiles are never deleted (no agent-removal path
+ *  exists), so no stored chat's profile is phantomed
+ *  out by gating this door. When exactly one valid
+ *  profile matches the bad name folded for case and
+ *  separators, the refusal names it. Null means the
+ *  profile can be named. archiveManagedChat and
+ *  unarchiveManagedChat themselves keep their
+ *  permissive contract for internal callers (the
+ *  sam_manage_chats own tool names its actor by
+ *  construction) - they are NOT gated here. */
+export function chatArchiveProfileBlocker(root: string, profile: string): string | null {
+  return chatProfileRefusal(root, profile, "chats archive acting profile");
+}
+
+/** The CLI chats archive / unarchive doors' gated
+ *  act: the acting profile resolves through
+ *  chatArchiveProfileBlocker FIRST and only a resolved
+ *  name archives or unarchives, so the belongs-to
+ *  refusal that follows is then the true answer for a
+ *  real actor; the CLI doors resolve the chat id
+ *  through their own registry gate after this one. A
+ *  refused archive or unarchive changes no archive
+ *  state. */
+export function archiveManagedChatForProfile(root: string, profile: string, chatId: string, archived: boolean): ChatRecord {
+  const blocker = chatArchiveProfileBlocker(root, profile);
+  if (blocker) throw new Error(blocker);
+  return archived ? archiveManagedChat(root, profile, chatId) : unarchiveManagedChat(root, profile, chatId);
+}
+
 export function archiveManagedChat(root: string, actor: string, chatId: string): ChatRecord {
   return withStore(root, store => { requireManaged(root, actor, store, chatId); store.archive(chatId, true); return store.get(chatId) as ChatRecord; });
 }
