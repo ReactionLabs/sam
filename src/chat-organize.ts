@@ -1,5 +1,5 @@
 import { ChatStore, type ChatRecord } from "./chats.js";
-import { archiveManagedChat, isManagedChat } from "./chat-manage.js";
+import { archiveManagedChat, chatProfileRefusal, isManagedChat } from "./chat-manage.js";
 import { autotitleChat, provisionalTitle, type TitleCompleter } from "./chat-title.js";
 import { readActivity, recordActivity } from "./activity.js";
 
@@ -87,6 +87,63 @@ export function organizeSummary(scanned: number, renamed: OrganizeRenamed[], arc
   for (const a of archived) lines.push("Archived: \"" + a.title + "\" (" + a.reason + ").");
   lines.push("Archiving is reversible: ask me to unarchive any of these. Nothing was deleted, and no pinned chat was touched.");
   return lines.join("\n");
+}
+
+/** The ONE source for why a chats organize pass cannot run
+ *  for this acting profile: the name is not in the profile
+ *  registry ("sam", the implicit core profile, plus every
+ *  registered agent), so it manages no chats - yet the raw
+ *  pass's honest answer for a name that manages no chats is
+ *  a "nothing to do" summary over scanned 0 with exit 0,
+ *  byte-identical to a registered profile whose chats are
+ *  all tidy, and WORSE than the list doors this census has
+ *  closed: the pass is an act, so it also writes its ONE
+ *  chat-organize ledger line under the phantom or folded
+ *  actor, minting a history for a profile that does not
+ *  exist (scratch proof 2026-12-01: --profile nosuchprofile
+ *  and --profile SAM each printed the scanned-0 summary,
+ *  exit 0, and each ledgered a chat-organize line under
+ *  that exact actor; the live box was not probed with this
+ *  door, because the probe itself would ledger the phantom
+ *  pass it proves). This blocker is the shared
+ *  chatProfileRefusal in chat-manage.ts with this door's
+ *  name - the same registry the chats managed door reads.
+ *  The writer set graded: every stored chat's binding was
+ *  registry-validated at creation (CLI chats new rides
+ *  chatProfileBlocker, the dashboard chat door checks the
+ *  agent against the registry, mini spawn and team leads
+ *  name registered profiles, the chat tool names its actor
+ *  by construction), unbound chats resolve to coreActor -
+ *  "sam" by default, or a dashboard-saved defaultAgent
+ *  that dashboardAgentBlocker validated against the same
+ *  registry at save time - and profiles are never deleted
+ *  (no agent-removal path exists), so no stored chat's
+ *  profile is phantomed out by gating this door. When
+ *  exactly one valid profile matches the bad name folded
+ *  for case and separators, the refusal names it. Null
+ *  means the profile can be named. organizeChats itself
+ *  keeps its permissive contract for internal callers (the
+ *  sam_manage_chats own tool names its actor by
+ *  construction) - it is NOT gated here. */
+export function chatOrganizeProfileBlocker(root: string, profile: string): string | null {
+  return chatProfileRefusal(root, profile, "chats organize");
+}
+
+/** The CLI chats organize door's gated pass: the acting
+ *  profile resolves through chatOrganizeProfileBlocker
+ *  FIRST and only a resolved name is organized, so its
+ *  scanned-0 summary then truly means that profile's chats
+ *  are all tidy. A refused pass organizes nothing and
+ *  ledgers nothing - no rename, no archive, and no
+ *  chat-organize line under a name that is no profile. */
+export async function organizeChatsForProfile(
+  root: string,
+  profile: string,
+  opts?: { now?: Date; currentChatId?: string; env?: NodeJS.ProcessEnv; complete?: TitleCompleter },
+): Promise<OrganizeResult> {
+  const blocker = chatOrganizeProfileBlocker(root, profile);
+  if (blocker) throw new Error(blocker);
+  return organizeChats(root, profile, opts);
 }
 
 export async function organizeChats(

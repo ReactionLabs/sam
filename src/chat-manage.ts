@@ -140,6 +140,16 @@ function normalizeManagedProfileName(name: string): string {
  *  names its actor by construction) - it is NOT gated
  *  here. */
 export function chatManagedProfileBlocker(root: string, profile: string): string | null {
+  return chatProfileRefusal(root, profile, "chats managed filter");
+}
+
+/** The shared registry refusal the chats doors ride:
+ *  chatManagedProfileBlocker above is this source with the
+ *  managed door's name, and the chats organize door's
+ *  blocker (chat-organize.ts) is this source with its own
+ *  name - one registry, one fold rule, one refusal shape,
+ *  only the door named in the text differs. */
+export function chatProfileRefusal(root: string, profile: string, where: string): string | null {
   const db = new ChatStore(root);
   let names: string[];
   try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
@@ -147,7 +157,7 @@ export function chatManagedProfileBlocker(root: string, profile: string): string
   const target = normalizeManagedProfileName(profile ?? "");
   const matches = target ? names.filter(n => normalizeManagedProfileName(n) === target) : [];
   const fix = matches.length === 1 ? matches[0] : null;
-  return "Unknown profile \"" + profile + "\" in chats managed filter. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+  return "Unknown profile \"" + profile + "\" in " + where + ". Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
 }
 
 /** The CLI chats managed door's gated read: a GIVEN
