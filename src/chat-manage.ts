@@ -214,3 +214,58 @@ export function searchManagedChats(root: string, actor: string, query: string, l
     }));
   });
 }
+
+/** The ONE source for why a chats search cannot be read
+ *  for this acting profile: the name is not in the
+ *  profile registry ("sam", the implicit core profile,
+ *  plus every registered agent), so no chat was ever
+ *  bound to it and it holds nothing to search - yet the
+ *  raw filter's honest answer for a name that holds no
+ *  chats is an EMPTY hit list, byte-identical to a
+ *  registered profile whose chats genuinely contain no
+ *  match, and a folded name ("SAM" for "sam",
+ *  "Second Shift" for "second-shift") read the same
+ *  empty bytes instead of refusing, at the door the
+ *  owner uses to ask what was said in one profile's
+ *  conversations (live proof 2026-12-01: --profile
+ *  nosuchprofile and SAM both printed [] exit 0 for a
+ *  no-hit query, exactly the registered profiles'
+ *  answer). The writer set graded: every stored chat's
+ *  binding was registry-validated at creation (CLI
+ *  chats new rides chatProfileBlocker, the dashboard
+ *  chat door checks the agent against the registry,
+ *  mini spawn and team leads name registered profiles,
+ *  the chat tool names its actor by construction),
+ *  unbound chats resolve to coreActor - "sam" by
+ *  default, or a dashboard-saved defaultAgent that
+ *  dashboardAgentBlocker validated against the same
+ *  registry at save time - and profiles are never
+ *  deleted (no agent-removal path exists), so no
+ *  stored chat's profile is phantomed out by gating
+ *  this door. When exactly one valid profile matches
+ *  the bad name folded for case and separators, the
+ *  refusal names it. Null means the profile can be
+ *  named. searchManagedChats itself keeps its
+ *  permissive contract for internal callers (the
+ *  sam_search_chats and sam_manage_chats own tools
+ *  name their actor by construction) - it is NOT
+ *  gated here. */
+export function chatSearchProfileBlocker(root: string, profile: string): string | null {
+  return chatProfileRefusal(root, profile, "chats search filter");
+}
+
+/** The CLI chats search door's gated read: a GIVEN
+ *  --profile resolves through chatSearchProfileBlocker
+ *  FIRST and only a resolved name is searched, so its
+ *  empty hit list then truly means that profile's
+ *  chats contain no match; no --profile still reads
+ *  the CLI's standing sam default, unchanged. The
+ *  resolution runs BEFORE searchManagedChats: a
+ *  refused search reads no message and creates,
+ *  retitles, and archives nothing. */
+export function findManagedChatsForSearch(root: string, profile: string | undefined, query: string, limit = 20): ChatSearchHit[] {
+  const actor = profile ?? "sam";
+  const blocker = chatSearchProfileBlocker(root, actor);
+  if (blocker) throw new Error(blocker);
+  return searchManagedChats(root, actor, query, limit);
+}
