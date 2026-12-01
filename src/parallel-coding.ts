@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
-import { ChatStore } from "./chats.js";
+import { ChatStore, chatParallelListBlocker, findChatForParallelList } from "./chats.js";
 import { readActivity, recordActivity } from "./activity.js";
 import { codeRoot, defaultCodeRunner, type CodeRunner } from "./code.js";
 import { proposeAction } from "./actions.js";
@@ -253,6 +253,31 @@ export function listParallelJobs(root: string): ParallelJob[] {
     return items;
   } catch (error) { failParallelStore(root, "read", error); }
   finally { db.close(); }
+}
+/** The parallel list --chat filter door's names over
+ *  the chat registry's ONE source (chatParallelListBlocker
+ *  in chats.ts): parallelListChatBlocker reads whether a
+ *  GIVEN --chat can be named at all, and
+ *  findParallelJobsForList resolves it FIRST through
+ *  findChatForParallelList and filters only by the
+ *  resolved canonical id; no --chat lists every job,
+ *  unchanged. The resolution runs BEFORE
+ *  listParallelJobs on purpose: a refused list reads
+ *  no job and creates no parallel store (that read on
+ *  a storeless install creates nothing, and the gate
+ *  keeps it that way). listParallelJobs keeps its
+ *  permissive contract for internal callers (the
+ *  drain, parallelSummary, the show/push doors'
+ *  registry reads, and the queue's own capacity
+ *  count name their chat by construction or not at
+ *  all). */
+export function parallelListChatBlocker(root: string, chat: string): string | null {
+  return chatParallelListBlocker(root, chat);
+}
+export function findParallelJobsForList(root: string, opts: { chat?: string } = {}): ParallelJob[] {
+  const chatId = opts.chat !== undefined ? findChatForParallelList(root, opts.chat).id : undefined;
+  const items = listParallelJobs(root);
+  return chatId === undefined ? items : items.filter(j => j.chatId === chatId);
 }
 export function getParallelJob(root: string, id: string): ParallelJob | null {
   if (!existsSync(parallelDbFile(root))) return null;
