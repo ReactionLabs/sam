@@ -359,6 +359,96 @@ export function findOperativeForAssignmentRenew(reg: OperativeRegistry, id: stri
   if (found) return found;
   throw new Error(operativeAssignmentRenewBlocker(reg, id) ?? "Unknown operative \"" + id + "\"");
 }
+export function foldOperativeCapability(value: string): string {
+  return (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+/** The declared-capability vocabulary: the union of the
+ *  capabilities every operative in the registry declared
+ *  at register time, sorted. This is the ONE source the
+ *  candidates door's gate reads - the vocabulary exists
+ *  nowhere else as a runtime value, because register
+ *  writes it per operative and candidates filters by it,
+ *  so the gate derives it from the registry itself and
+ *  the two can never drift. */
+export function declaredOperativeCapabilities(reg: OperativeRegistry): string[] {
+  return [...new Set(reg.list().flatMap(o => o.capabilities))].sort();
+}
+function describeDeclaredCapabilities(reg: OperativeRegistry): string {
+  const declared = declaredOperativeCapabilities(reg);
+  return declared.length ? declared.join(", ") : "none";
+}
+/** The ONE source for why the CLI `operative candidates`
+ *  door cannot name these capabilities: the door rode
+ *  OperativeRegistry.candidates with the raw list, and
+ *  that seam answers any undeclared capability with []
+ *  by contract (the filter matches no operative), so a
+ *  phantom capability, a separator-folded form of a
+ *  declared capability ("code_review" for
+ *  "code-review"), and a declared capability whose
+ *  operatives are all offline, paused, stale, or at
+ *  capacity all printed [] and exited 0, byte-identical
+ *  (scratch proof 2026-12-02: exact "code-review" read
+ *  its operative back while "nosuchcap", "code_review",
+ *  and the mixed "code-review,nosuchcap" all printed
+ *  [] exit 0 - the mixed list even hid the real
+ *  operative; the case-folded "Code-Review" died on the
+ *  seam's bare "Invalid capabilities", naming no
+ *  registry and offering no correction; live proof the
+ *  same run: the live registry is genuinely empty and
+ *  a phantom still printed [] exit 0), at the door the
+ *  owner uses to ask who can take work requiring a
+ *  capability - a typo and a missing capability read
+ *  identically to nobody being available. An exact
+ *  declared capability reads no blocker, in any
+ *  operative state. Anything else is refused with the
+ *  value echoed and the declared capabilities named
+ *  (capability names are the registry keys this door
+ *  queries by, so they are the safe fields here; no
+ *  operative id, name, adapter, or state enters the
+ *  refusal), plus, when exactly one declared capability
+ *  matches the bad value folded for case and
+ *  separators via foldOperativeCapability, that
+ *  correction. The first undeclared capability in the
+ *  list is the one refused. An empty list, or an empty
+ *  name in it, refuses the same way (the seam's bare
+ *  "Invalid capabilities" named nothing).
+ *  findCapabilitiesForOperativeCandidates resolves
+ *  through the same source and rides only the resolved
+ *  canonical capabilities into candidates, so an exact
+ *  declared capability whose operatives are all
+ *  unavailable still reads [] past the gate, now a
+ *  true statement about a declared capability.
+ *  candidates keeps its [] / throw contract for
+ *  internal callers (it has none today beyond this
+ *  door; a future internal caller names its
+ *  capabilities by construction). The writer set
+ *  graded: every declared capability was written by
+ *  OperativeRegistry.register with identifier
+ *  validation, deduped and sorted per operative, and
+ *  operatives are never deleted (state flips only),
+ *  so the union is exactly the stored capability set
+ *  and no stored capability is phantomed out. Null
+ *  means every capability can be named. */
+export function operativeCandidatesBlocker(reg: OperativeRegistry, values: unknown): string | null {
+  const declared = declaredOperativeCapabilities(reg);
+  if (!Array.isArray(values) || values.length === 0) {
+    return "Unknown capability \"\" in operative candidates filter. Declared capabilities: " + (declared.length ? declared.join(", ") : "none");
+  }
+  for (const value of values) {
+    if (typeof value === "string" && declared.includes(value)) continue;
+    const target = typeof value === "string" ? foldOperativeCapability(value) : "";
+    const matches = target ? declared.filter(c => foldOperativeCapability(c) === target) : [];
+    const fix = matches.length === 1 ? matches[0] : null;
+    return "Unknown capability \"" + String(value) + "\" in operative candidates filter. Declared capabilities: " + (declared.length ? declared.join(", ") : "none") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+  }
+  return null;
+}
+export function findCapabilitiesForOperativeCandidates(reg: OperativeRegistry, values: string[]): string[] {
+  const blocker = operativeCandidatesBlocker(reg, values);
+  if (blocker) throw new Error(blocker);
+  const declared = declaredOperativeCapabilities(reg);
+  return values.map(v => declared.find(c => c === v) as string);
+}
 export function operativeAssignmentClaimBlocker(reg: OperativeRegistry, value: unknown): string | null {
   return operativeIdBlocker(reg, value);
 }

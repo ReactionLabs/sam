@@ -81,7 +81,7 @@ import { recallFailedHistoryScorecardText } from "./recall.js";
 import { runMemoryToolTurn } from "./memory-tool.js";
 import { AgentLoopJournal, findLoopForInspect } from "./agent-loop-journal.js";
 import { ApprovalStore, findApprovalForInspect, riskClassBlocker, type RiskClass } from "./approvals.js";
-import { OperativeRegistry, findOperativeForAssignmentActive, findOperativeForAssignmentClaim, findOperativeForAssignmentFinish, findOperativeForAssignmentRenew, findOperativeForHeartbeat, findOperativeForState, operativeAssignmentActiveBlocker, operativeAssignmentClaimBlocker, operativeAssignmentFinishBlocker, operativeAssignmentRenewBlocker, operativeHeartbeatBlocker, operativeStateBlocker, operativeStateIdBlocker, type OperativeState } from "./operatives.js";
+import { OperativeRegistry, findOperativeForAssignmentActive, findOperativeForAssignmentClaim, findOperativeForAssignmentFinish, findOperativeForAssignmentRenew, findOperativeForHeartbeat, findOperativeForState, operativeAssignmentActiveBlocker, operativeAssignmentClaimBlocker, operativeAssignmentFinishBlocker, operativeAssignmentRenewBlocker, operativeHeartbeatBlocker, operativeStateBlocker, operativeStateIdBlocker, findCapabilitiesForOperativeCandidates, operativeCandidatesBlocker, type OperativeState } from "./operatives.js";
 import { cancelSubagent, findSubagentForSpawnParent, findSubagentForStatus, findSubagentToCancel, findSubagentsForList, getSubagent, smallSpawnPool, spawnSubagent, subagentListBlocker, subagentProfileBlocker, subagentScorecardText, subagentToolBlocker, withSpawnPool } from "./subagents.js";
 import { errorReason } from "./error-reason.js";
 import { findOrchestrationJob, listJobs, listLanes, orchestrate, orchestrationFailedHistoryScorecardText, orchestrationProfileBlocker, orchestrationScorecardText, planJob, remainingPool } from "./orchestration.js";
@@ -1141,9 +1141,9 @@ operative.command("state").argument("<id>").argument("<state>").description("Set
 operative.command("heartbeat").argument("<id>").description("Renew one operative's liveness (only an available operative renews); the id must name an operative exactly (an unknown or folded id - upper-case or without its hyphens - refuses before anything is renewed, naming the operatives by id, name, and state only, with a fold correction when exactly one matches, instead of reading renewed:false for a phantom; an exact id for an operative that is not available still reads renewed:false, now provably about a real operative)").action((id:string)=>{
   const reg=new OperativeRegistry(dbPath()); try{const blocker=operativeHeartbeatBlocker(reg,id);if(blocker)throw new Error(blocker);output({renewed:reg.heartbeat(findOperativeForHeartbeat(reg,id).id)});}finally{reg.close();}
 });
-operative.command("candidates").argument("<capabilities>").action((capabilities:string)=>{
+operative.command("candidates").argument("<capabilities>").description("Operatives that can take work requiring these capabilities (comma-separated); every capability must be a declared capability in the operative registry (an unknown or folded name - upper-case, or with its separators spelled differently - refuses before anything is read, naming the declared capabilities with a fold correction when exactly one matches, instead of reading as an empty list byte-identical to a declared capability whose operatives are all offline, paused, stale, or at capacity; an exact declared capability in any operative state still reads its candidates, often an empty list, now provably about a declared capability)").action((capabilities:string)=>{
   const reg=new OperativeRegistry(dbPath());
-  try{ output(reg.candidates(capabilities.split(",").map(x=>x.trim()).filter(Boolean))); }
+  try{ const requested=capabilities.split(",").map(x=>x.trim()).filter(Boolean); const blocker=operativeCandidatesBlocker(reg,requested); if(blocker) throw new Error(blocker); output(reg.candidates(findCapabilitiesForOperativeCandidates(reg,requested))); }
   finally{reg.close();}
 });
 
