@@ -81,12 +81,12 @@ import { recallFailedHistoryScorecardText } from "./recall.js";
 import { runMemoryToolTurn } from "./memory-tool.js";
 import { AgentLoopJournal, findLoopForInspect } from "./agent-loop-journal.js";
 import { ApprovalStore, findApprovalForInspect, riskClassBlocker, type RiskClass } from "./approvals.js";
-import { OperativeRegistry, findOperativeForAssignmentActive, findOperativeForAssignmentClaim, findOperativeForAssignmentFinish, findOperativeForHeartbeat, findOperativeForState, operativeAssignmentActiveBlocker, operativeAssignmentClaimBlocker, operativeAssignmentFinishBlocker, operativeHeartbeatBlocker, operativeStateBlocker, operativeStateIdBlocker, type OperativeState } from "./operatives.js";
+import { OperativeRegistry, findOperativeForAssignmentActive, findOperativeForAssignmentClaim, findOperativeForAssignmentFinish, findOperativeForAssignmentRenew, findOperativeForHeartbeat, findOperativeForState, operativeAssignmentActiveBlocker, operativeAssignmentClaimBlocker, operativeAssignmentFinishBlocker, operativeAssignmentRenewBlocker, operativeHeartbeatBlocker, operativeStateBlocker, operativeStateIdBlocker, type OperativeState } from "./operatives.js";
 import { cancelSubagent, findSubagentForStatus, findSubagentToCancel, findSubagentsForList, getSubagent, smallSpawnPool, spawnSubagent, subagentListBlocker, subagentProfileBlocker, subagentScorecardText, subagentToolBlocker, withSpawnPool } from "./subagents.js";
 import { errorReason } from "./error-reason.js";
 import { findOrchestrationJob, listJobs, listLanes, orchestrate, orchestrationFailedHistoryScorecardText, orchestrationProfileBlocker, orchestrationScorecardText, planJob, remainingPool } from "./orchestration.js";
 import { cancelDelegation, delegateHistoryScorecardText, delegateProfileBlocker, delegationCancelBlocker, delegationStatusBlocker, findDelegationForCancel, findDelegationForStatus, getDelegation, listDelegations, operativeLiveness, proposeDelegation } from "./coding-operatives.js";
-import { AssignmentLeases, findLeaseForAssignmentFinish, leaseAssignmentFinishBlocker } from "./assignment-leases.js";
+import { AssignmentLeases, findLeaseForAssignmentFinish, findLeaseForAssignmentRenew, leaseAssignmentFinishBlocker, leaseAssignmentRenewBlocker } from "./assignment-leases.js";
 import { parseSamConfig, configReadiness } from "./config.js";
 import { CONFIG_SECTIONS, configSectionBlocker, configSections, configWizardHistoryScorecardText, detectSetup, readSetupRecord, runConfigWizard, setupHistoryScorecardText, verifyAndSaveSetup, verifyModel } from "./config-wizard.js";
 import { configActsScorecardText } from "./config-acts.js";
@@ -1191,8 +1191,15 @@ assignment.command("finish").argument("<lease-id>").argument("<operative-id>").a
     output({finished:leases.finish(resolvedLease,resolvedOp,Number(generation))});
   }finally{leases.close();}
 });
-assignment.command("renew").argument("<lease-id>").argument("<operative-id>").argument("<generation>").option("--ttl <ms>","Lease TTL in milliseconds").action((leaseId:string,operativeId:string,generation:string,options:{ttl?:string})=>{
-  const leases=new AssignmentLeases(dbPath()); try{output({renewed:leases.renew(leaseId,operativeId,Number(generation),Date.now(),options.ttl?Number(options.ttl):undefined)});}finally{leases.close();}
+assignment.command("renew").argument("<lease-id>").argument("<operative-id>").argument("<generation>").option("--ttl <ms>","Lease TTL in milliseconds").description("Renew one assignment lease; the lease id must name a lease exactly (an unknown or folded id - upper-case or without its hyphens - refuses before anything is renewed, naming the leases by id, operative, generation, and state only, with a fold correction when exactly one matches, instead of reading {renewed: false} byte-identical to a real lease refused on generation) and the operative id must name an operative exactly (an unknown or folded id refuses the same way, naming the operatives by id, name, and state only, instead of reading {renewed: false} byte-identical to a real operative that does not hold the lease); an exact lease and operative refused on generation, completion, expiry, or operative availability still read {renewed: false}, now provably about a real lease held by a real operative").action((leaseId:string,operativeId:string,generation:string,options:{ttl?:string})=>{
+  const leases=new AssignmentLeases(dbPath());
+  try{
+    const leaseBlocker=leaseAssignmentRenewBlocker(leases,leaseId); if(leaseBlocker) throw new Error(leaseBlocker);
+    const resolvedLease=findLeaseForAssignmentRenew(leases,leaseId).id;
+    const reg=new OperativeRegistry(dbPath()); let resolvedOp:string;
+    try{const blocker=operativeAssignmentRenewBlocker(reg,operativeId); if(blocker) throw new Error(blocker); resolvedOp=findOperativeForAssignmentRenew(reg,operativeId).id;}finally{reg.close();}
+    output({renewed:leases.renew(resolvedLease,resolvedOp,Number(generation),Date.now(),options.ttl?Number(options.ttl):undefined)});
+  }finally{leases.close();}
 });
 
 const approval=program.command("approval").description("Action-bound approval ledger (request and inspect only; deciding requires an owner-authenticated boundary that is not built yet, so there is no decide command)");

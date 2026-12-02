@@ -139,3 +139,47 @@ export function findLeaseForAssignmentFinish(leases: AssignmentLeases, id: strin
   if (found) return found;
   throw new Error(leaseAssignmentFinishBlocker(leases, id) ?? "Unknown lease \"" + id + "\"");
 }
+/** The ONE source for why the CLI `assignment renew`
+ *  door cannot name this lease: the door rode
+ *  AssignmentLeases.renew with a raw id, and that seam
+ *  answers an unknown id with false by contract (the
+ *  UPDATE matches no row), so a phantom id and every
+ *  folded form of a real lease id (upper-case, or
+ *  without its hyphens) printed {renewed: false} and
+ *  exited 0, byte-identical to a real lease whose
+ *  renew was refused on generation (scratch proof
+ *  2026-12-02), at the door the owner uses to extend
+ *  one operative's lease by hand - a typo and a missing
+ *  lease read identically to an unrenewed lease. An
+ *  exact id in any state (active, completed, expired)
+ *  reads no blocker. Anything else is refused with the
+ *  value echoed and the registry named by id, operative,
+ *  generation, and state only (a lease's task id never
+ *  enters a refusal), plus, when exactly one lease id
+ *  matches the bad value folded for case and separators
+ *  via foldLeaseId, that correction.
+ *  findLeaseForAssignmentRenew resolves through the
+ *  same source and rides only the canonical id into
+ *  renew, so an exact lease whose renew is refused past
+ *  the gate (wrong operative or generation, an
+ *  already-completed or expired lease, an operative no
+ *  longer available) still reads {renewed: false}, now
+ *  a true statement about a real lease. renew keeps its
+ *  boolean contract for internal callers
+ *  (coding-operatives and team-runtime ride it for a
+ *  lease named by construction). Null means the lease
+ *  can be named. */
+export function leaseAssignmentRenewBlocker(leases: AssignmentLeases, value: unknown): string | null {
+  const items = leases.leaseRegistry();
+  if (typeof value === "string" && items.some(l => l.id === value)) return null;
+  const registry = items.length ? items.map(describeLease).join(", ") : "none";
+  const target = typeof value === "string" ? foldLeaseId(value) : "";
+  const matches = target ? items.filter(l => foldLeaseId(l.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown lease \"" + String(value) + "\". Leases: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function findLeaseForAssignmentRenew(leases: AssignmentLeases, id: string): AssignmentLeaseRegistryEntry {
+  const found = leases.leaseRegistry().find(l => l.id === id);
+  if (found) return found;
+  throw new Error(leaseAssignmentRenewBlocker(leases, id) ?? "Unknown lease \"" + id + "\"");
+}

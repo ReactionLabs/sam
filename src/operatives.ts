@@ -320,6 +320,45 @@ export function findOperativeForAssignmentFinish(reg: OperativeRegistry, id: str
   if (found) return found;
   throw new Error(operativeAssignmentFinishBlocker(reg, id) ?? "Unknown operative \"" + id + "\"");
 }
+/** The ONE source for why the CLI `assignment renew`
+ *  door cannot name this operative: the door rode
+ *  AssignmentLeases.renew with a raw operative id
+ *  beside the lease id, and that seam answers an
+ *  unknown id with false by contract (the UPDATE
+ *  matches no row), so a phantom operative id beside a
+ *  real lease printed {renewed: false} and exited 0,
+ *  byte-identical to a real operative whose renew was
+ *  refused on generation (scratch proof 2026-12-02), at
+ *  the door the owner uses to extend one operative's
+ *  lease by hand - a typo and a missing operative read
+ *  identically to an unrenewed lease. An exact id in
+ *  any state reads no blocker. Anything else is refused
+ *  with the value echoed and the registry named by id,
+ *  name, and state only (an operative's capabilities
+ *  never enter a refusal), plus, when exactly one
+ *  operative id matches the bad value folded for case
+ *  and separators via foldOperativeId, that correction.
+ *  findOperativeForAssignmentRenew resolves through
+ *  the same source and rides only the canonical id into
+ *  renew, so an exact operative refused past the gate
+ *  (the lease is another operative's, the generation is
+ *  stale, or the operative is no longer available)
+ *  still reads {renewed: false}, now a true statement
+ *  about a real operative. The lease id rides its own
+ *  gate in assignment-leases.ts first, so a refused
+ *  lease names no operative. renew keeps its boolean
+ *  contract for internal callers (coding-operatives and
+ *  team-runtime ride it for an operative named by
+ *  construction). Null means the operative can be
+ *  named. */
+export function operativeAssignmentRenewBlocker(reg: OperativeRegistry, value: unknown): string | null {
+  return operativeIdBlocker(reg, value);
+}
+export function findOperativeForAssignmentRenew(reg: OperativeRegistry, id: string): Operative {
+  const found = reg.list().find(o => o.id === id);
+  if (found) return found;
+  throw new Error(operativeAssignmentRenewBlocker(reg, id) ?? "Unknown operative \"" + id + "\"");
+}
 export function operativeAssignmentClaimBlocker(reg: OperativeRegistry, value: unknown): string | null {
   return operativeIdBlocker(reg, value);
 }
