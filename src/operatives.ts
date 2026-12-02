@@ -154,7 +154,7 @@ function describeOperative(operative: Operative): string {
  *  callers (coding-operatives and team-runtime ride it
  *  for an operative named by construction). Null means
  *  the operative can be named. */
-export function operativeHeartbeatBlocker(reg: OperativeRegistry, value: unknown): string | null {
+function operativeIdBlocker(reg: OperativeRegistry, value: unknown): string | null {
   const items = reg.list();
   if (typeof value === "string" && items.some(o => o.id === value)) return null;
   const registry = items.length ? items.map(describeOperative).join(", ") : "none";
@@ -163,8 +163,45 @@ export function operativeHeartbeatBlocker(reg: OperativeRegistry, value: unknown
   const fix = matches.length === 1 ? matches[0] : null;
   return "Unknown operative \"" + String(value) + "\". Operatives: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
 }
+export function operativeHeartbeatBlocker(reg: OperativeRegistry, value: unknown): string | null {
+  return operativeIdBlocker(reg, value);
+}
 export function findOperativeForHeartbeat(reg: OperativeRegistry, id: string): Operative {
   const found = reg.list().find(o => o.id === id);
   if (found) return found;
   throw new Error(operativeHeartbeatBlocker(reg, id) ?? "Unknown operative \"" + id + "\"");
+}
+/** The ONE source for why the CLI `operative state`
+ *  door cannot name this operative: the door validated
+ *  its state argument through operativeStateBlocker but
+ *  passed the id raw into OperativeRegistry.setState,
+ *  and that seam answers an unknown id with false by
+ *  contract (the UPDATE matches no row), so a phantom id
+ *  and every folded form of a real operative id (upper-
+ *  case, or without its hyphens) printed {updated: false}
+ *  and exited 0, byte-identical (scratch proof
+ *  2026-12-01), at the door the owner uses to pause,
+ *  resume, or offline one operative by hand - a typo and
+ *  a missing operative read identically. An exact id in
+ *  any state reads no blocker. Anything else is refused
+ *  with the value echoed and the registry named by id,
+ *  name, and state only (an operative's capabilities
+ *  never enter a refusal), plus, when exactly one
+ *  operative id matches the bad value folded for case
+ *  and separators via foldOperativeId, that correction.
+ *  findOperativeForState resolves through the same
+ *  source and rides only the canonical id into setState.
+ *  The state argument keeps riding operativeStateBlocker
+ *  first, so a bad state still refuses before the
+ *  registry is opened. setState keeps its boolean
+ *  contract for internal callers (a future internal
+ *  caller names its operative by construction). Null
+ *  means the operative can be named. */
+export function operativeStateIdBlocker(reg: OperativeRegistry, value: unknown): string | null {
+  return operativeIdBlocker(reg, value);
+}
+export function findOperativeForState(reg: OperativeRegistry, id: string): Operative {
+  const found = reg.list().find(o => o.id === id);
+  if (found) return found;
+  throw new Error(operativeStateIdBlocker(reg, id) ?? "Unknown operative \"" + id + "\"");
 }

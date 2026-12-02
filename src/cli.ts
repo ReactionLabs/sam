@@ -81,7 +81,7 @@ import { recallFailedHistoryScorecardText } from "./recall.js";
 import { runMemoryToolTurn } from "./memory-tool.js";
 import { AgentLoopJournal, findLoopForInspect } from "./agent-loop-journal.js";
 import { ApprovalStore, findApprovalForInspect, riskClassBlocker, type RiskClass } from "./approvals.js";
-import { OperativeRegistry, findOperativeForHeartbeat, operativeHeartbeatBlocker, operativeStateBlocker, type OperativeState } from "./operatives.js";
+import { OperativeRegistry, findOperativeForHeartbeat, findOperativeForState, operativeHeartbeatBlocker, operativeStateBlocker, operativeStateIdBlocker, type OperativeState } from "./operatives.js";
 import { cancelSubagent, findSubagentForStatus, findSubagentToCancel, findSubagentsForList, getSubagent, smallSpawnPool, spawnSubagent, subagentListBlocker, subagentProfileBlocker, subagentScorecardText, subagentToolBlocker, withSpawnPool } from "./subagents.js";
 import { errorReason } from "./error-reason.js";
 import { findOrchestrationJob, listJobs, listLanes, orchestrate, orchestrationFailedHistoryScorecardText, orchestrationProfileBlocker, orchestrationScorecardText, planJob, remainingPool } from "./orchestration.js";
@@ -1132,9 +1132,9 @@ operative.command("status").description("Each operative with its liveness (fresh
   const reg=new OperativeRegistry(dbPath());
   try{output(reg.list().map(o=>({...o,liveness:operativeLiveness(o)})));}finally{reg.close();}
 });
-operative.command("state").argument("<id>").argument("<state>").description("Set an operative's state; the state must name an operative state exactly (available, paused, or offline - an unknown or folded name refuses before anything is touched, naming the states with a fold correction when exactly one matches)").action((id:string,state:string)=>{
+operative.command("state").argument("<id>").argument("<state>").description("Set an operative's state; the state must name an operative state exactly (available, paused, or offline - an unknown or folded name refuses before anything is touched, naming the states with a fold correction when exactly one matches); the id must name an operative exactly (an unknown or folded id - upper-case or without its hyphens - refuses before anything is touched, naming the operatives by id, name, and state only, with a fold correction when exactly one matches, instead of reading updated:false for a phantom)").action((id:string,state:string)=>{
   const stateBlocker=operativeStateBlocker(state);if(stateBlocker)throw new Error(stateBlocker);
-  const reg=new OperativeRegistry(dbPath()); try{output({updated:reg.setState(id,state as OperativeState)});}finally{reg.close();}
+  const reg=new OperativeRegistry(dbPath()); try{const blocker=operativeStateIdBlocker(reg,id);if(blocker)throw new Error(blocker);output({updated:reg.setState(findOperativeForState(reg,id).id,state as OperativeState)});}finally{reg.close();}
 });
 operative.command("heartbeat").argument("<id>").description("Renew one operative's liveness (only an available operative renews); the id must name an operative exactly (an unknown or folded id - upper-case or without its hyphens - refuses before anything is renewed, naming the operatives by id, name, and state only, with a fold correction when exactly one matches, instead of reading renewed:false for a phantom; an exact id for an operative that is not available still reads renewed:false, now provably about a real operative)").action((id:string)=>{
   const reg=new OperativeRegistry(dbPath()); try{const blocker=operativeHeartbeatBlocker(reg,id);if(blocker)throw new Error(blocker);output({renewed:reg.heartbeat(findOperativeForHeartbeat(reg,id).id)});}finally{reg.close();}
