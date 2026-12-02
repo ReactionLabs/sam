@@ -198,3 +198,61 @@ export class TaskScheduler {
     });
   }
 }
+
+function normalizeDependencyId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+function describeDependencyTask(task: Task): string {
+  return task.id + " (status \"" + task.status + "\")";
+}
+/** The dependency gate for the task add door
+ *  (refusal-class sweep, 2026-12-02): CLI `task add
+ *  --after <ids>` gated its mission code through
+ *  missionCodeBlocker but passed the dependency ids raw
+ *  into TaskScheduler.add, and that seam answers ANY
+ *  unresolvable dep with the one bare line "Dependency
+ *  must belong to mission" (the value not echoed, no
+ *  registry named, no fold correction), so the CLI died
+ *  on that line for a phantom id, for every folded form
+ *  of a real task id of the same mission, AND for a real
+ *  task of another mission (scratch proof 2026-12-02:
+ *  all three byte-identical; the exact id created the
+ *  task), at the door the owner uses to plan one
+ *  mission's task order by hand. A typo, a missing
+ *  task, a folded real dependency, and a cross-mission
+ *  dependency dead-ended identically.
+ *  taskAddDependencyBlocker is the ONE source over the
+ *  mission's own task registry for this door: every dep
+ *  that is an exact id of a task of THIS mission reads
+ *  no blocker; the first other dep refuses with the
+ *  value echoed and this mission's tasks named as the
+ *  registry, each described ONLY by id and status via
+ *  describeDependencyTask - a task's objective is the
+ *  owner's plan words and never enters a refusal - plus
+ *  a fold correction when exactly one of this mission's
+ *  task ids matches folded for case and separators via
+ *  normalizeDependencyId. resolveTaskAddDependencies
+ *  resolves the whole list or throws the first blocker,
+ *  and the CLI door rides only the resolved canonical
+ *  ids into add, the gate running before add so a
+ *  refused add creates no task. add keeps its
+ *  "Dependency must belong to mission" contract for
+ *  internal callers (it has none riding deps today
+ *  beyond this door; a future internal caller names its
+ *  dependencies by construction) - the seam stays as it
+ *  is by design. */
+export function taskAddDependencyBlocker(existing: Task[], value: unknown): string | null {
+  if (typeof value === "string" && existing.some(t => t.id === value)) return null;
+  const registry = existing.length ? existing.map(describeDependencyTask).join(", ") : "none";
+  const target = typeof value === "string" ? normalizeDependencyId(value) : "";
+  const matches = target ? existing.filter(t => normalizeDependencyId(t.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown dependency \"" + String(value) + "\". Mission tasks: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function resolveTaskAddDependencies(existing: Task[], deps: string[]): string[] {
+  return deps.map(dep => {
+    const blocker = taskAddDependencyBlocker(existing, dep);
+    if (blocker) throw new Error(blocker);
+    return existing.find(t => t.id === dep)!.id;
+  });
+}

@@ -2,7 +2,7 @@
 import { Command, type Help } from "commander";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
-import { TaskScheduler } from "./tasks.js";
+import { TaskScheduler, resolveTaskAddDependencies } from "./tasks.js";
 import { OfflineMissionRunner, findTaskForResult } from "./offline-runner.js";
 import { LocalEchoAdapter } from "./execution.js";
 import { converse, FakeModelProvider } from "./model-conversation.js";
@@ -917,13 +917,14 @@ mission.command("transition").argument("<code>").argument("<status>").descriptio
   const db=store();try{output(db.transition(code,status as MissionStatus));}finally{db.close();}
 });
 const task=program.command("task").description("Plan and inspect mission tasks (execution requires a worker runtime)");
-task.command("add").argument("<mission>").argument("<objective>").description("Add a task to a mission; the mission code must name a mission (an unknown or folded code refuses before anything is created, naming the existing codes with a fold correction when exactly one matches)")
+task.command("add").argument("<mission>").argument("<objective>").description("Add a task to a mission; the mission code must name a mission (an unknown or folded code refuses before anything is created, naming the existing codes with a fold correction when exactly one matches); each --after dependency must name a task of this mission exactly (an unknown or folded id, or a task of another mission, refuses before anything is created, naming this mission's tasks by id and status only, with a fold correction when exactly one matches)")
   .option("--after <task-ids>","Comma-separated dependency task UUIDs")
   .action((code:string,objective:string,options:{after?:string})=>{
     output(withTasks((tasks,missions)=>{
       const mission=missions.get(code);
       if(!mission)throw new Error(missionCodeBlocker(missions.list(),code)!);
-      const deps=options.after?.split(",").map(x=>x.trim()).filter(Boolean)??[];
+      const rawDeps=options.after?.split(",").map(x=>x.trim()).filter(Boolean)??[];
+      const deps=resolveTaskAddDependencies(tasks.list(mission.id),rawDeps);
       return tasks.add(mission.id,objective,deps);
     }));
   });
