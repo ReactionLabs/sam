@@ -3,7 +3,7 @@ import { Command, type Help } from "commander";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
 import { TaskScheduler } from "./tasks.js";
-import { OfflineMissionRunner } from "./offline-runner.js";
+import { OfflineMissionRunner, findTaskForResult } from "./offline-runner.js";
 import { LocalEchoAdapter } from "./execution.js";
 import { converse, FakeModelProvider } from "./model-conversation.js";
 import { OpenAICompatibleProvider } from "./openai-compatible.js";
@@ -943,8 +943,8 @@ task.command("run-offline").argument("<mission>").description("Execute one task 
     output(result??{status:"NO_ELIGIBLE_TASK"});
   } finally {db.close();missions.close();}
 });
-task.command("result").argument("<task-id>").description("Inspect persisted verified offline evidence").action((id:string)=>{
-  output(withDb((db)=>new OfflineMissionRunner(db, Date.now, program.opts().workspace as string).result(id)??{status:"NO_RESULT"}));
+task.command("result").argument("<task-id>").description("Inspect one task's persisted verified offline evidence (NO_RESULT when the task exists but has not run); the id must name a task exactly (an unknown or folded id - upper-case or without its hyphens - refuses before anything is read back, naming the tasks by id and status only with a fold correction when exactly one matches, instead of printing a NO_RESULT that cannot tell an unknown task from an unrun one)").action((id:string)=>{
+  output(withDb((db)=>{const runner=new OfflineMissionRunner(db, Date.now, program.opts().workspace as string);const resolved=findTaskForResult(runner,id);return runner.result(resolved.id)??{status:"NO_RESULT"};}));
 });
 program.command("chat").description("Offline smoke test by default; --live explicitly enables one model API request")
   .argument("<message>").option("--model <id>","Model identifier")
