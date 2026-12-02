@@ -282,6 +282,44 @@ export function findOperativeForAssignmentActive(reg: OperativeRegistry, id: str
  *  callers (coding-operatives and team-runtime ride it
  *  for an operative named by construction). Null means
  *  the operative can be named. */
+/** The ONE source for why the CLI `assignment finish`
+ *  door cannot name this operative: the door rode
+ *  AssignmentLeases.finish with a raw operative id
+ *  beside the lease id, and that seam answers an
+ *  unknown id with false by contract (the UPDATE
+ *  matches no row), so a phantom operative id beside a
+ *  real lease printed {finished: false} and exited 0,
+ *  byte-identical to a real operative whose finish was
+ *  refused on generation (scratch proof 2026-12-02), at
+ *  the door the owner uses to close out one operative's
+ *  lease by hand - a typo and a missing operative read
+ *  identically to an unfinished lease. An exact id in
+ *  any state reads no blocker. Anything else is refused
+ *  with the value echoed and the registry named by id,
+ *  name, and state only (an operative's capabilities
+ *  never enter a refusal), plus, when exactly one
+ *  operative id matches the bad value folded for case
+ *  and separators via foldOperativeId, that correction.
+ *  findOperativeForAssignmentFinish resolves through
+ *  the same source and rides only the canonical id into
+ *  finish, so an exact operative refused past the gate
+ *  (the lease is another operative's, or the generation
+ *  is stale) still reads {finished: false}, now a true
+ *  statement about a real operative. The lease id rides
+ *  its own gate in assignment-leases.ts first, so a
+ *  refused lease names no operative. finish keeps its
+ *  boolean contract for internal callers
+ *  (coding-operatives and team-runtime ride it for an
+ *  operative named by construction). Null means the
+ *  operative can be named. */
+export function operativeAssignmentFinishBlocker(reg: OperativeRegistry, value: unknown): string | null {
+  return operativeIdBlocker(reg, value);
+}
+export function findOperativeForAssignmentFinish(reg: OperativeRegistry, id: string): Operative {
+  const found = reg.list().find(o => o.id === id);
+  if (found) return found;
+  throw new Error(operativeAssignmentFinishBlocker(reg, id) ?? "Unknown operative \"" + id + "\"");
+}
 export function operativeAssignmentClaimBlocker(reg: OperativeRegistry, value: unknown): string | null {
   return operativeIdBlocker(reg, value);
 }
