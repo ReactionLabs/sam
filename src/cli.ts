@@ -71,7 +71,7 @@ import { skillCatalogFailedHistoryScorecardText } from "./own-tools.js";
 import { authoredSkills, curatorFindings, proposeAuthoredSkill, runSkillCurator, skillAuthorHistoryScorecardText, skillAuthorProfileBlocker, writeAuthoredSkill } from "./skill-author.js";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
-import { requestDaemon, serveDaemon } from "./daemon.js";
+import { requestDaemon, samVersion, serveDaemon } from "./daemon.js";
 import { doctorScorecardText, runDoctor } from "./doctor.js";
 import { buildStatusPayload } from "./status.js";
 import { missionStatusText } from "./mission-status.js";
@@ -145,7 +145,7 @@ import { contextFailedHistoryScorecardText, contextSummaryBlocker, contextToday,
 import { CaptureGuardStore, addSuppression, captureGuardFailedHistoryScorecardText, findSuppression, findSuppressionsForList, suppressionProfileBlocker, suppressionScorecardText } from "./capture-guard.js";
 
 const program=new Command();
-program.name("sam").description("S.A.M. | Secret Agent Man mission commander").version("0.1.0");
+program.name("sam").description("S.A.M. | Secret Agent Man mission commander").version(samVersion());
 // The poster theme (theme.ts owns the decision): paint exists only on
 // a human's TTY with NO_COLOR unset and SAM_PLAIN not "1". When the
 // theme is off every helper below is the identity, so piped and --json
