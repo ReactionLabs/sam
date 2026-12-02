@@ -2,7 +2,7 @@ import type { ConversationRequest, ConversationResponse, ModelProvider } from ".
 import { validateConversation } from "./model-conversation.js";
 import { isTransientHttpStatus, providerHttpStatus, TRANSIENT_RETRY_DELAYS_MS, TRANSIENT_RETRY_LIMIT } from "./provider-retry.js";
 import { WORKSPACE_TOOLS } from "./workspace-tools.js";
-import { MEMORY_SEARCH_TOOL, validateToolTurn, type ToolMessage, type ToolTurn } from "./memory-tool.js";
+import { MEMORY_SEARCH_TOOL, MalformedToolTurnError, validateToolTurn, type ToolMessage, type ToolTurn } from "./memory-tool.js";
 
 /** One tool call's arguments string, in characters. The bound is
  * the whole-response bound (1,000,000 bytes, enforced on the
@@ -214,8 +214,9 @@ export class OpenAICompatibleProvider implements ModelProvider {
   // failing sink never breaks a model call.
   onProviderRetry?: (info: { status: number; retry: number; limit: number; delayMs: number }) => void;
   // Malformed completions (Dip live defect, 2026-11-15): when a
-  // completion's tool calls fail validation and
-  // completeConnectorTurn schedules a fresh attempt, the
+  // completion's tool calls fail validation and a turn path
+  // (completeConnectorTurn, or completeToolTurn since the
+  // 2026-12-02 validator class) schedules a fresh attempt, the
   // rejection is reported here - which check failed and the
   // sizes, never the content - so the turn layer can ledger the
   // class. Best-effort, like every sink on this class.
@@ -293,13 +294,40 @@ export class OpenAICompatibleProvider implements ModelProvider {
     // scheduled retry is reported through onProviderRetry.
     // A non-transient status surfaces immediately, and the
     // empty-completion contract above is unchanged.
+    // Malformed completions ride the connector path's
+    // malformed class too (2026-12-02, hourly run 18:04
+    // EST): validateToolTurn's rejections used to be plain
+    // Errors, so this path's malformed class could not see
+    // them - an unsupported tool name, a fourth call, a
+    // duplicate id killed a team run or a memory-tool turn
+    // on the first attempt while the connector path
+    // redrew. They are now MalformedToolTurnError with a
+    // detail naming the check and the sizes, reported
+    // through onMalformedCompletion and retried on the
+    // MALFORMED_COMPLETION_ATTEMPTS budget on their own
+    // counter; nothing has executed for a malformed
+    // completion, so every fresh attempt is safe. The
+    // validator's own "Empty model response" joins the
+    // empty class below beside the two standing messages:
+    // it IS an empty completion (the connector path keys
+    // its empty class on that exact message), and it used
+    // to bypass the empty retry for the same plain-Error
+    // reason.
     let lastError: unknown;
     let emptyRetried = false;
     let transientRetries = 0;
+    let malformedAttempts = 0;
     for (;;) {
       try { return await this.toolTurnOnce(model, messages, toolsEnabled, workspaceEnabled); }
       catch (e) {
-        if (e instanceof Error && (e.message === "Empty model tool response" || e.message === "Model returned no safe visible content")) {
+        if (e instanceof MalformedToolTurnError) {
+          lastError = e;
+          malformedAttempts++;
+          this.reportMalformedCompletion(e.detail, malformedAttempts);
+          if (malformedAttempts < MALFORMED_COMPLETION_ATTEMPTS) continue;
+          throw lastError;
+        }
+        if (e instanceof Error && (e.message === "Empty model tool response" || e.message === "Model returned no safe visible content" || e.message === "Empty model response")) {
           lastError = e;
           if (!emptyRetried) { emptyRetried = true; continue; }
           throw lastError;
