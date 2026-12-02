@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import type { TurnRoute } from "./budgets.js";
+import { TURN_ROUTES, type TurnRoute } from "./budgets.js";
 import type { ModelTier } from "./model-routing.js";
 import { readActivity, recordActivity } from "./activity.js";
 import { errorReason } from "./error-reason.js";
@@ -322,13 +322,59 @@ export function usageSummaryBlocker(root: string, actor: string): string | null 
   return "Unknown profile \"" + actor + "\" in usage summary filter. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
 }
 
+function normalizeUsageRouteName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+/** The ONE source for why a usage summary cannot be filtered
+ *  to this route: the value is not one of SAM's own turn
+ *  routes (TURN_ROUTES in budgets.ts - "chat", "heartbeat",
+ *  "background", the closed TurnRoute vocabulary every usage
+ *  row is stamped from), so no row was ever recorded under
+ *  it - yet the raw filter's honest answer for a route with
+ *  no rows is the ZERO summary (0 calls, 0 tokens, lastAt
+ *  null), byte-identical in shape to a real route that
+ *  genuinely spent nothing: a folded typo ("Heart-Beat" for
+ *  "heartbeat") silently reports that the route spent
+ *  nothing, ever, at the door the owner uses to read what a
+ *  route has spent (live proof 2026-12-02: exact "heartbeat"
+ *  read 138 calls / 1,442,752 tokens on the live install
+ *  while "Heart-Beat" printed the zero summary exit 0).
+ *  The route gate sat unbuilt beside the actor gate under
+ *  the note that --route / --model "name provider facts,
+ *  not registry entries" - true for --model (a provider's
+ *  model id, free-form, still raw below), but the route is
+ *  SAM's own fixed vocabulary, the class this census gates
+ *  (run kinds, memory kinds, risk classes, operative
+ *  states). When exactly one valid route matches the bad
+ *  value folded for case and separators, the refusal names
+ *  it. Null means the route can be named. */
+export function usageRouteBlocker(route: string): string | null {
+  if ((TURN_ROUTES as readonly string[]).includes(route)) return null;
+  const target = normalizeUsageRouteName(route ?? "");
+  const matches = target ? TURN_ROUTES.filter(r => normalizeUsageRouteName(r) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown route \"" + route + "\" in usage summary filter. Valid routes: " + TURN_ROUTES.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+/** The CLI summary door's name for a resolved route: an
+ *  exact route reads back as itself; anything else throws
+ *  the usageRouteBlocker refusal, so the door rides only a
+ *  canonical TurnRoute into the summary. */
+export function findRouteForUsageSummary(route: string): TurnRoute {
+  const blocker = usageRouteBlocker(route);
+  if (blocker) throw new Error(blocker);
+  return route as TurnRoute;
+}
+
 /** The CLI summary door's gated read: a GIVEN --actor
- *  resolves through usageSummaryBlocker FIRST and only a
- *  resolved name is read, so its zero summary then truly
- *  means that profile spent nothing; no --actor still
- *  summarizes every profile, unchanged, and the --route /
- *  --model filters ride raw as before (they name provider
- *  facts, not registry entries). A refused summary reads
+ *  resolves through usageSummaryBlocker FIRST and a GIVEN
+ *  --route through usageRouteBlocker, and only resolved
+ *  values are read, so its zero summary then truly means
+ *  that profile / route spent nothing; no --actor and no
+ *  --route still summarize everything, unchanged, and the
+ *  --model filter rides raw as before (it names a provider
+ *  fact, not a SAM registry entry). A refused summary reads
  *  nothing and records nothing. */
 export function findUsageSummary(
   root: string,
@@ -338,7 +384,8 @@ export function findUsageSummary(
     const blocker = usageSummaryBlocker(root, filter.actor);
     if (blocker) throw new Error(blocker);
   }
-  return usageSummary(root, filter);
+  const route = filter.route !== undefined ? findRouteForUsageSummary(filter.route) : undefined;
+  return usageSummary(root, { ...filter, route });
 }
 
 /** Today's ledger only. The all-time summary is a different number and

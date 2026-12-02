@@ -8,6 +8,11 @@ import { readActivity } from "./activity.js";
 // never starve a deep question by burning the same allowance - and a deep
 // question never has to fit inside a poll's allowance.
 export type TurnRoute = "chat" | "heartbeat" | "background";
+/** The route vocabulary as a runtime value: the ONE source
+ *  every surface that must name the valid routes reads
+ *  (the usage summary --route gate refuses against exactly
+ *  this list), so the type and the refusal can never drift. */
+export const TURN_ROUTES: readonly TurnRoute[] = ["chat", "heartbeat", "background"];
 export interface ToolBudget { rounds: number; maxCalls: number }
 const BUDGETS: Record<TurnRoute, ToolBudget> = {
   heartbeat: { rounds: 2, maxCalls: 4 },
