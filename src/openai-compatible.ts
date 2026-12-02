@@ -279,11 +279,41 @@ export class OpenAICompatibleProvider implements ModelProvider {
     // Same empty-completion retry as the connector path: an
     // empty or reasoning-only reply executes nothing, so one
     // fresh attempt is safe before the failure surfaces.
-    try { return await this.toolTurnOnce(model, messages, toolsEnabled, workspaceEnabled); }
-    catch (e) {
-      if (e instanceof Error && (e.message === "Empty model tool response" || e.message === "Model returned no safe visible content"))
-        return await this.toolTurnOnce(model, messages, toolsEnabled, workspaceEnabled);
-      throw e;
+    // Transient provider failures ride the connector path's
+    // schedule too (2026-12-02, hourly run 16:04 EST): this
+    // path used to throw on the first 429 / 5xx while the
+    // chat loops retried in place, so a seconds-long
+    // overload window (the 2026-11-15 MiniMax 529 class,
+    // whose provider-retry module names "Model tool request
+    // failed" as one of its three shapes) killed a team
+    // run or a memory-tool turn instantly. Nothing has
+    // executed for a failed request, so every retry is
+    // safe; the backoff rides the turn's abort signal
+    // exactly as the connector path's does, and each
+    // scheduled retry is reported through onProviderRetry.
+    // A non-transient status surfaces immediately, and the
+    // empty-completion contract above is unchanged.
+    let lastError: unknown;
+    let emptyRetried = false;
+    let transientRetries = 0;
+    for (;;) {
+      try { return await this.toolTurnOnce(model, messages, toolsEnabled, workspaceEnabled); }
+      catch (e) {
+        if (e instanceof Error && (e.message === "Empty model tool response" || e.message === "Model returned no safe visible content")) {
+          lastError = e;
+          if (!emptyRetried) { emptyRetried = true; continue; }
+          throw lastError;
+        }
+        const status = providerHttpStatus(e);
+        if (status !== null && isTransientHttpStatus(status) && transientRetries < TRANSIENT_RETRY_LIMIT) {
+          transientRetries++;
+          const delayMs = TRANSIENT_RETRY_DELAYS_MS[Math.min(transientRetries - 1, TRANSIENT_RETRY_DELAYS_MS.length - 1)];
+          this.reportProviderRetry(status, transientRetries, delayMs);
+          if (!await this.waitForRetry(delayMs)) throw e;
+          continue;
+        }
+        throw e;
+      }
     }
   }
   private async toolTurnOnce(model: string, messages: ToolMessage[], toolsEnabled: boolean, workspaceEnabled = false): Promise<ToolTurn> {
