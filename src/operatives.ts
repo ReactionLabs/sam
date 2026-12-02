@@ -245,3 +245,48 @@ export function findOperativeForAssignmentActive(reg: OperativeRegistry, id: str
   if (found) return found;
   throw new Error(operativeAssignmentActiveBlocker(reg, id) ?? "Unknown operative \"" + id + "\"");
 }
+/** The ONE source for why the CLI `assignment claim`
+ *  door cannot name this operative: the door opened the
+ *  operative registry and closed it unused, then rode
+ *  AssignmentLeases.claim with a raw id, and that seam
+ *  answers an unknown id with undefined by contract (the
+ *  operative SELECT matches no row), so a phantom id,
+ *  every folded form of a real operative id (upper-case,
+ *  or without its hyphens), and a real operative that is
+ *  simply unavailable all threw the one line "No lease
+ *  granted: operative unavailable, at capacity, or task
+ *  already claimed" and exited 1, byte-identical (scratch
+ *  proof 2026-12-02: phantom, folded, and exact-but-
+ *  offline all identical; live proof the same run: the
+ *  live registry is genuinely empty and a phantom claim
+ *  still threw the generic line), at the door the owner
+ *  uses to grant one operative a lease by hand - a typo,
+ *  a missing operative, an unavailable operative, a full
+ *  operative, and an already-claimed task read
+ *  identically. An exact id in any state reads no
+ *  blocker. Anything else is refused with the value
+ *  echoed and the registry named by id, name, and state
+ *  only (an operative's capabilities never enter a
+ *  refusal), plus, when exactly one operative id matches
+ *  the bad value folded for case and separators via
+ *  foldOperativeId, that correction.
+ *  findOperativeForAssignmentClaim resolves through the
+ *  same source and rides only the canonical id into
+ *  claim, so an exact id whose claim is refused by
+ *  capacity, availability, or task state still throws
+ *  the standing "No lease granted" line past the gate,
+ *  now a true statement about a real operative. The
+ *  gate runs before the leases store is opened, so a
+ *  refused claim creates no lease and no lease store.
+ *  claim keeps its undefined contract for internal
+ *  callers (coding-operatives and team-runtime ride it
+ *  for an operative named by construction). Null means
+ *  the operative can be named. */
+export function operativeAssignmentClaimBlocker(reg: OperativeRegistry, value: unknown): string | null {
+  return operativeIdBlocker(reg, value);
+}
+export function findOperativeForAssignmentClaim(reg: OperativeRegistry, id: string): Operative {
+  const found = reg.list().find(o => o.id === id);
+  if (found) return found;
+  throw new Error(operativeAssignmentClaimBlocker(reg, id) ?? "Unknown operative \"" + id + "\"");
+}

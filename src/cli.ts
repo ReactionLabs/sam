@@ -81,7 +81,7 @@ import { recallFailedHistoryScorecardText } from "./recall.js";
 import { runMemoryToolTurn } from "./memory-tool.js";
 import { AgentLoopJournal, findLoopForInspect } from "./agent-loop-journal.js";
 import { ApprovalStore, findApprovalForInspect, riskClassBlocker, type RiskClass } from "./approvals.js";
-import { OperativeRegistry, findOperativeForAssignmentActive, findOperativeForHeartbeat, findOperativeForState, operativeAssignmentActiveBlocker, operativeHeartbeatBlocker, operativeStateBlocker, operativeStateIdBlocker, type OperativeState } from "./operatives.js";
+import { OperativeRegistry, findOperativeForAssignmentActive, findOperativeForAssignmentClaim, findOperativeForHeartbeat, findOperativeForState, operativeAssignmentActiveBlocker, operativeAssignmentClaimBlocker, operativeHeartbeatBlocker, operativeStateBlocker, operativeStateIdBlocker, type OperativeState } from "./operatives.js";
 import { cancelSubagent, findSubagentForStatus, findSubagentToCancel, findSubagentsForList, getSubagent, smallSpawnPool, spawnSubagent, subagentListBlocker, subagentProfileBlocker, subagentScorecardText, subagentToolBlocker, withSpawnPool } from "./subagents.js";
 import { errorReason } from "./error-reason.js";
 import { findOrchestrationJob, listJobs, listLanes, orchestrate, orchestrationFailedHistoryScorecardText, orchestrationProfileBlocker, orchestrationScorecardText, planJob, remainingPool } from "./orchestration.js";
@@ -1171,10 +1171,10 @@ delegateCmd.command("cancel").argument("<id>").description("Cancel a pending car
   output(cancelDelegation(root,current.id));
 });
 const assignment=program.command("assignment").description("Durable operative assignment leases (a lease is not execution permission)");
-assignment.command("claim").argument("<operative-id>").argument("<task-id>").option("--ttl <ms>","Lease TTL in milliseconds").action((operativeId:string,taskId:string,options:{ttl?:string})=>{
-  const reg=new OperativeRegistry(dbPath()); reg.close();
+assignment.command("claim").argument("<operative-id>").argument("<task-id>").option("--ttl <ms>","Lease TTL in milliseconds").description("Claim one assignment lease for an operative; the operative id must name an operative exactly (an unknown or folded id - upper-case or without its hyphens - refuses before anything is claimed, naming the operatives by id, name, and state only, with a fold correction when exactly one matches, instead of throwing the generic no-lease line byte-identical to a real operative that is unavailable, at capacity, or whose task is already claimed; an exact id refused on those grounds still throws that line, now provably about a real operative)").action((operativeId:string,taskId:string,options:{ttl?:string})=>{
+  const reg=new OperativeRegistry(dbPath()); let resolved:string; try{const blocker=operativeAssignmentClaimBlocker(reg,operativeId);if(blocker)throw new Error(blocker);resolved=findOperativeForAssignmentClaim(reg,operativeId).id;}finally{reg.close();}
   const leases=new AssignmentLeases(dbPath());
-  try{ const lease=leases.claim(operativeId,taskId,Date.now(),options.ttl?Number(options.ttl):undefined); if(!lease) throw new Error("No lease granted: operative unavailable, at capacity, or task already claimed"); output(lease); }
+  try{ const lease=leases.claim(resolved,taskId,Date.now(),options.ttl?Number(options.ttl):undefined); if(!lease) throw new Error("No lease granted: operative unavailable, at capacity, or task already claimed"); output(lease); }
   finally{leases.close();}
 });
 assignment.command("active").argument("<operative-id>").description("List one operative's active leases; the operative id must name an operative exactly (an unknown or folded id - upper-case or without its hyphens - refuses before anything is read, naming the operatives by id, name, and state only, with a fold correction when exactly one matches, instead of reading as an empty list byte-identical to a real operative that holds no active leases; an exact id with no active leases still reads [], now provably about a real operative)").action((operativeId:string)=>{
