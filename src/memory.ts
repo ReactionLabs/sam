@@ -500,6 +500,40 @@ export function findMemoryRecordForAliases(root: string, value: unknown): Memory
 export function findMemoryRecordToArchive(root: string, value: unknown): MemoryRecord {
   return findMemoryRecordInRegistry(root, value, memoryArchiveBlocker);
 }
+/** The note-patch id gate (refusal-class sweep, 2026-12-02):
+ *  CLI `notes patch <id>` rode patchNote /
+ *  validatePatchTarget with a raw id, and that seam's
+ *  notePatchBlocker answers an unknown id with the bare
+ *  "Cannot patch: record X no longer exists", so a
+ *  phantom id and every folded form of a real record id
+ *  (upper-case, or without its hyphens) died on that one
+ *  line - the folded forms falsely claiming a live
+ *  record is gone - naming no registry and offering no
+ *  fold correction, at the door the owner uses to
+ *  supersede one stored record by hand. notePatchIdBlocker
+ *  is this door's name over the memory registry's ONE
+ *  source (the shared memoryRegistryBlocker the archive
+ *  and aliases doors already ride): an exact record id
+ *  in ANY state reads no blocker (resolution only; the
+ *  standing archived and scope refusals inside patchNote
+ *  keep answering for an exact id, now provably about a
+ *  real record); anything else refuses with the value
+ *  echoed, the records named by id, scope, kind, and
+ *  status only, and a fold correction when exactly one
+ *  record id matches folded for case and separators.
+ *  patchNote / notePatchBlocker keep their contracts for
+ *  internal callers (the proposal gate and the executor
+ *  name their record by construction). */
+export function notePatchIdBlocker(root: string, value: unknown): string | null {
+  return memoryRegistryBlocker(root, value, false);
+}
+/** Resolve a note-patch target: the record the exact id
+ *  names, or throw notePatchIdBlocker. The CLI patch door
+ *  resolves through here before anything is proposed and
+ *  rides the resolved canonical id into patchNote. */
+export function findMemoryRecordForNotePatch(root: string, value: unknown): MemoryRecord {
+  return findMemoryRecordInRegistry(root, value, notePatchIdBlocker);
+}
 
 // The note-patch target checks as the ONE source (hourly run
 // 2026-11-24 13:04 EST, the gate sweep's supersedes tail): a
