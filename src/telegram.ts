@@ -445,16 +445,41 @@ export function bridgeFailedHistoryScorecardText(root:string):string{
  if(unparseable>0)parts.push(String(unparseable)+" unparseable");
  return parts.join(", ");
 }
-export async function runTelegramBridge(opts:{root:string;channel:Channel;sam:SamClient;api:TelegramApi;pollTimeoutSec?:number;pollRetryDelayMs?:number;stop?:()=>boolean}):Promise<void>{
+// The poll retry backoff (2026-12-02, hourly run 14:04 EST):
+// the bridge used to wait a FIXED delay between failed polls,
+// forever - during a long Telegram or network outage (the
+// ledger's largest failure class: 359 coalesced bursts and
+// still accruing) it hammered a dead path every few seconds
+// for hours. The delay now doubles per consecutive failed
+// poll from the caller's base up to a cap, and the first
+// successful poll resets it to the base, so a live path is
+// polled at the standing cadence and a dead one is left
+// alone for longer and longer stretches. The ledger
+// contract is unchanged: still one bridge-poll-failed line
+// per burst, still re-armed by the next success - a burst
+// just stops being thousands of attempts. Fixing the
+// network path itself stays the operator's call.
+export const BRIDGE_POLL_MAX_RETRY_DELAY_MS=60000;
+export function bridgePollBackoffMs(consecutiveFailures:number,baseMs:number,maxMs:number):number{
+ const base=Math.max(0,baseMs);
+ const cap=Math.max(base,maxMs);
+ if(consecutiveFailures<=1||base===0)return base;
+ return Math.min(cap,base*2**(consecutiveFailures-1));
+}
+export async function runTelegramBridge(opts:{root:string;channel:Channel;sam:SamClient;api:TelegramApi;pollTimeoutSec?:number;pollRetryDelayMs?:number;pollRetryMaxDelayMs?:number;sleep?:(ms:number)=>Promise<void>;stop?:()=>boolean}):Promise<void>{
  const state=loadBridgeState(opts.root);
  const timeout=opts.pollTimeoutSec??30;
  const retryDelayMs=opts.pollRetryDelayMs??3000;
+ const retryMaxDelayMs=opts.pollRetryMaxDelayMs??BRIDGE_POLL_MAX_RETRY_DELAY_MS;
+ const sleep=opts.sleep??((ms:number)=>new Promise<void>(r=>setTimeout(r,ms)));
  let pollFailureOpen=false;
+ let consecutivePollFailures=0;
  while(!opts.stop?.()){
   let updates:TelegramUpdate[]=[];
-  try{updates=await opts.api.getUpdates(state.offset,timeout);pollFailureOpen=false;}catch(error){
+  try{updates=await opts.api.getUpdates(state.offset,timeout);pollFailureOpen=false;consecutivePollFailures=0;}catch(error){
+   consecutivePollFailures+=1;
    if(!pollFailureOpen){try{recordBridgePollFailure(opts.root,opts.channel,error);}catch{/* the ledger never breaks the bridge */}pollFailureOpen=true;}
-   await new Promise(r=>setTimeout(r,retryDelayMs));continue;
+   await sleep(bridgePollBackoffMs(consecutivePollFailures,retryDelayMs,retryMaxDelayMs));continue;
   }
   for(const update of updates){
    try{await handleTelegramUpdate({channel:opts.channel,sam:opts.sam,send:(id,text)=>opts.api.sendMessage(id,text),state,root:opts.root},update);}catch(error){/* one bad update never kills the bridge - and it is ledgered, never silent */
