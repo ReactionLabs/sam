@@ -570,6 +570,45 @@ export function noteSaveSupersedesIdBlocker(root: string, value: unknown): strin
 export function findMemoryRecordForNoteSaveSupersedes(root: string, value: unknown): MemoryRecord {
   return findMemoryRecordInRegistry(root, value, noteSaveSupersedesIdBlocker);
 }
+/** The note-classify supersedes id gate (refusal-class
+ *  sweep, 2026-12-02): CLI `notes classify --supersedes
+ *  <id>` rode classifyNote with a raw id, and that seam
+ *  answers ANY non-empty supersedes value with the hard
+ *  tier and the reason "it names a record it supersedes
+ *  (<value>)", never consulting the registry, so a
+ *  phantom id and every folded form of a real record id
+ *  (upper-case, or without its hyphens) printed that
+ *  verdict and exited 0 - the folded and phantom forms
+ *  asserting a supersession of a record that does not
+ *  exist under that name - naming no registry and
+ *  offering no fold correction, at the door the owner
+ *  uses to preview a note's tier before saving it.
+ *  noteClassifySupersedesIdBlocker is this door's name
+ *  over the memory registry's ONE source (the shared
+ *  memoryRegistryBlocker the archive, aliases,
+ *  note-patch, and note-save doors already ride): an
+ *  exact record id in ANY state reads no blocker
+ *  (resolution only; the classification then names the
+ *  canonical id, a true statement about a real record);
+ *  anything else refuses with the value echoed, the
+ *  records named by id, scope, kind, and status only,
+ *  and a fold correction when exactly one record id
+ *  matches folded for case and separators. classifyNote
+ *  keeps its contract for internal callers (saveNote
+ *  rides it with a supersedes id it validates itself
+ *  through validatePatchTarget). */
+export function noteClassifySupersedesIdBlocker(root: string, value: unknown): string | null {
+  return memoryRegistryBlocker(root, value, false);
+}
+/** Resolve a note-classify supersedes target: the record
+ *  the exact id names, or throw
+ *  noteClassifySupersedesIdBlocker. The CLI classify door
+ *  resolves through here before anything is classified
+ *  and rides the resolved canonical id into
+ *  classifyNote. */
+export function findMemoryRecordForNoteClassifySupersedes(root: string, value: unknown): MemoryRecord {
+  return findMemoryRecordInRegistry(root, value, noteClassifySupersedesIdBlocker);
+}
 
 // The note-patch target checks as the ONE source (hourly run
 // 2026-11-24 13:04 EST, the gate sweep's supersedes tail): a
