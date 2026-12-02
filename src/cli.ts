@@ -79,7 +79,7 @@ import { MemoryStore, findMemoryRecordForAliases, findMemoryRecordToArchive, typ
 import { recallMemory } from "./memory-recall.js";
 import { recallFailedHistoryScorecardText } from "./recall.js";
 import { runMemoryToolTurn } from "./memory-tool.js";
-import { AgentLoopJournal } from "./agent-loop-journal.js";
+import { AgentLoopJournal, findLoopForInspect } from "./agent-loop-journal.js";
 import { ApprovalStore, findApprovalForInspect, riskClassBlocker, type RiskClass } from "./approvals.js";
 import { OperativeRegistry, operativeStateBlocker, type OperativeState } from "./operatives.js";
 import { cancelSubagent, findSubagentForStatus, findSubagentToCancel, findSubagentsForList, getSubagent, smallSpawnPool, spawnSubagent, subagentListBlocker, subagentProfileBlocker, subagentScorecardText, subagentToolBlocker, withSpawnPool } from "./subagents.js";
@@ -970,9 +970,9 @@ loops.command("list").option("--limit <n>","Number of recent loops","20").action
   try { output(journal.list(Number(options.limit))); }
   finally { journal.close(); }
 });
-loops.command("inspect").argument("<id>").action((id:string)=>{
+loops.command("inspect").argument("<id>").description("Inspect one agent loop and its events; the id must name a loop exactly (an unknown or folded id - upper-case or without its hyphens - refuses before anything is read back, naming the loops registry with a fold correction when exactly one matches)").action((id:string)=>{
   const journal=new AgentLoopJournal(dbPath());
-  try { output({loop:journal.get(id)??null,events:journal.events(id)}); }
+  try { const loop=findLoopForInspect(journal,id); output({loop,events:journal.events(loop.id)}); }
   finally { journal.close(); }
 });
 loops.command("recover").description("Fence orphaned running loops after a crash; never replay tool calls").action(()=>{

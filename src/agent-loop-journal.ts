@@ -82,6 +82,13 @@ export class AgentLoopJournal {
     return this.db.prepare("SELECT * FROM agent_loops ORDER BY created_at DESC, rowid DESC LIMIT ?")
       .all(limit) as LoopRecord[];
   }
+  /** Every loop in the journal, newest first, with no limit:
+   *  the registry enumeration the inspect gate reads (list
+   *  above keeps its capped contract for display callers). */
+  all(): LoopRecord[] {
+    return this.db.prepare("SELECT * FROM agent_loops ORDER BY created_at DESC, rowid DESC")
+      .all() as LoopRecord[];
+  }
   /** On restart, old running loops become interrupted. Never replay tool calls automatically. */
   interruptOrphans(): number {
     return this.db.prepare(`UPDATE agent_loops SET state='interrupted',
@@ -89,4 +96,51 @@ export class AgentLoopJournal {
       updated_at=? WHERE state='running'`).run(new Date().toISOString()).changes;
   }
   close(): void { this.db.close(); }
+}
+
+function normalizeLoopId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+function describeLoop(record: LoopRecord): string {
+  return record.id + " (state \"" + record.state + "\")";
+}
+/** The loop gate for the loop inspect door (refusal-class
+ *  sweep, 2026-12-01): CLI `loop inspect <id>` rode
+ *  AgentLoopJournal.get / events with a raw id, so an
+ *  unknown id - or a real loop id typed folded (upper-case,
+ *  or without its hyphens) - printed {loop: null, events: []}
+ *  and exited 0, byte-identical to the answer a script would
+ *  read as "no such loop, nothing happened", at the door the
+ *  owner uses to read back one loop's evidence after a crash
+ *  (scratch proof 2026-12-01: a phantom id and the folded
+ *  form of a planted loop both printed null/[] exit 0, while
+ *  the exact id read the loop back). loopInspectBlocker is
+ *  the ONE source over the loop registry for this door: an
+ *  exact id in ANY state reads no blocker (inspect is a pure
+ *  read, and a finished or interrupted loop stays
+ *  inspectable - that is the door's whole purpose); anything
+ *  else refuses with the value echoed and the loops named as
+ *  the registry, each described ONLY by id and state via
+ *  describeLoop - a loop's goal and result are the owner's
+ *  words and never enter a refusal - plus a fold correction
+ *  when exactly one loop id matches folded for case and
+ *  separators via normalizeLoopId. findLoopForInspect
+ *  resolves an exact id or throws the blocker, and the CLI
+ *  door rides the resolved canonical id into events. get
+ *  keeps its undefined contract for internal callers (the
+ *  journal's own event seam rides it and throws its own
+ *  "Loop not found") - the seam stays as it is by design. */
+export function loopInspectBlocker(journal: AgentLoopJournal, value: unknown): string | null {
+  const items = journal.all();
+  if (typeof value === "string" && items.some(r => r.id === value)) return null;
+  const registry = items.length ? items.map(describeLoop).join(", ") : "none";
+  const target = typeof value === "string" ? normalizeLoopId(value) : "";
+  const matches = target ? items.filter(r => normalizeLoopId(r.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown loop \"" + String(value) + "\". Loops: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function findLoopForInspect(journal: AgentLoopJournal, id: string): LoopRecord {
+  const found = journal.get(id);
+  if (found) return found;
+  throw new Error(loopInspectBlocker(journal, id) ?? "Unknown loop \"" + id + "\"");
 }
