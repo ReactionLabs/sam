@@ -321,6 +321,57 @@ export function updateTeamRun(root: string, id: string, patch: Partial<TeamRunRe
 
 export function listTeamMembers(root: string): StandingMember[] { return readMembers(root); }
 export function listTeamRuns(root: string): TeamRunRecord[] { return readRuns(root); }
+export function foldTeamRunId(value: string): string {
+  return (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+function describeTeamRun(run: TeamRunRecord): string {
+  return run.id + " (status \"" + run.status + "\", worker \"" + run.worker + "\", reviewer \"" + run.reviewer + "\")";
+}
+/** The ONE source for why the CLI `review show`
+ *  door cannot name this team run: the door rode
+ *  listTeamRuns with a raw id and threw the bare
+ *  "Unknown team run" - the value not echoed, no
+ *  registry named, no fold correction - for a phantom
+ *  id and for every folded form of a real run id
+ *  (upper-case, or without its hyphens), byte-identical
+ *  (scratch proof 2026-12-02: both died on that one
+ *  line exit 1 while the exact id read the run back;
+ *  live proof the same run: the live registry is
+ *  genuinely empty, review list [], and a phantom
+ *  show still died on the same bare line), at the door
+ *  the owner uses to read back one standing team run's
+ *  review trail - a typo and a missing run dead-ended
+ *  identically. An exact id in any status reads no
+ *  blocker. Anything else is refused with the value
+ *  echoed and the registry named by id, status, worker,
+ *  and reviewer only (a run's task and result never
+ *  enter a refusal), plus, when exactly one run id
+ *  matches the bad value folded for case and separators
+ *  via foldTeamRunId, that correction.
+ *  findTeamRunForReviewShow resolves through the same
+ *  source and rides only the canonical id into the
+ *  read, so an exact id still reads its run and
+ *  messages back past the gate. No id is not this
+ *  door's argument: the CLI keeps reading the latest
+ *  run, and "No team runs yet" on an empty registry.
+ *  listTeamRuns keeps its [] contract for internal
+ *  callers (teamStatus and the review list door ride
+ *  it for runs named by construction or no run at
+ *  all). Null means the run can be named. */
+export function reviewShowBlocker(root: string, value: unknown): string | null {
+  const items = listTeamRuns(root);
+  if (typeof value === "string" && items.some(r => r.id === value)) return null;
+  const registry = items.length ? items.map(describeTeamRun).join(", ") : "none";
+  const target = typeof value === "string" ? foldTeamRunId(value) : "";
+  const matches = target ? items.filter(r => foldTeamRunId(r.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown team run \"" + String(value) + "\". Team runs: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function findTeamRunForReviewShow(root: string, id: string): TeamRunRecord {
+  const found = listTeamRuns(root).find(r => r.id === id);
+  if (found) return found;
+  throw new Error(reviewShowBlocker(root, id) ?? "Unknown team run \"" + id + "\"");
+}
 // The team-messages ledger follows the house contract, split
 // by what the append records (gap found 2026-11-14, hourly run
 // 00:04). APPENDING never breaks the work it records and never

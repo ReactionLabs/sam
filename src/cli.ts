@@ -58,7 +58,7 @@ import { links, createLink, addLinkMember, removeLinkMember, deleteLink, findLin
 import { linkExchange } from "./collab.js";
 import { issueDoorKey, disableDoor, findDoorToDisable } from "./mini-door.js";
 import { ChatStore, chatEventBlocker, chatEventProfileBlocker, chatProfileBlocker, chatReactBlocker, chatRenameBlocker, findChatForRename, chatPinBlocker, findChatForPin, chatBranchBlocker, findChatForBranch, chatArchiveBlocker, findChatForArchive, chatResendBlocker, chatResetBlocker, chatResumeBlocker, chatSendBlocker, chatShowBlocker, chatActionsProposeBlocker, findChatForActionsPropose, chatEngineProposeBlocker, findChatForEnginePropose, chatDelegateBlocker, findChatForDelegate, chatCorrectionsCheckBlocker, findChatForCorrectionsCheck, chatBackgroundHandoffBlocker, findChatForBackgroundHandoff, chatCodingQueueBlocker, findChatForCodingQueue, chatEngineQueueBlocker, findChatForEngineQueue, chatParallelQueueBlocker, findChatForParallelQueue, chatSubagentSpawnBlocker, findChatForSubagentSpawn, chatTeamRunBlocker, findChatForTeamRun, findChatForEvent, findChatForReact, findChatForRelay, findChatForResend, findChatForReset, findChatForResume, findChatForSend, findChatForShow, findMessageForReact, reactMessageBlocker, teamEventKindBlocker } from "./chats.js";
-import { addTeamMember, findTeamMember, listTeamMembers, listTeamRuns, removeTeamMember, runResearchTeam, runStandingTeam, teamLeadProfileBlocker, teamMemberHistoryScorecardText, teamMessagesFailedHistoryScorecardText, teamRunHistoryScorecardText, teamStatus } from "./team-runtime.js";
+import { addTeamMember, findTeamMember, findTeamRunForReviewShow, listTeamMembers, listTeamRuns, removeTeamMember, reviewShowBlocker, runResearchTeam, runStandingTeam, teamLeadProfileBlocker, teamMemberHistoryScorecardText, teamMessagesFailedHistoryScorecardText, teamRunHistoryScorecardText, teamStatus } from "./team-runtime.js";
 import { STANDING_FILES, listStandingFiles, readStandingFile, standingFileFailedHistoryScorecardText, writeStandingFile, clearStandingFile } from "./standing-files.js";
 import { proposeModelEdit } from "./model-edit.js";
 import { discoverSkills, findSkill, findSkillAllowlistForRead, searchSkills, readSkill, setSkillAllowlist, skillAllowlistHistoryScorecardText, skillAllowlistProfileBlocker, skillAllowlistReadBlocker } from "./skills.js";
@@ -841,11 +841,11 @@ teams.command("messages-failed-history").description("Team messages failed histo
 teams.command("status").description("Standing members, recent runs, and agent-to-agent messages").action(()=>output(teamStatus(program.opts().workspace)));
 const reviewCmd=program.command("review").description("Reviewer verdicts from standing team runs");
 reviewCmd.command("list").description("Recent runs with their verdict").action(()=>output(listTeamRuns(program.opts().workspace).map(run=>({id:run.id,status:run.status,worker:run.worker,reviewer:run.reviewer,rounds:run.rounds,verdict:run.verdict,workerModel:run.workerModel,reviewerModel:run.reviewerModel}))));
-reviewCmd.command("show").argument("[id]").description("One run's review trail, or the latest").action((id?:string)=>{
-  const runs=listTeamRuns(program.opts().workspace);
-  const run=id?runs.find(item=>item.id===id):runs.at(-1);
-  if(!run)throw new Error(id?"Unknown team run":"No team runs yet");
-  const messages=teamStatus(program.opts().workspace).messages.filter(message=>message.runId===run.id);
+reviewCmd.command("show").argument("[id]").description("One run's review trail, or the latest; a given id must name a team run exactly (an unknown or folded id - upper-case or without its hyphens - refuses before anything is read back, naming the team runs by id, status, worker, and reviewer only, with a fold correction when exactly one matches, instead of dying on the bare Unknown team run byte-identical for a phantom and a folded real id; an exact id in any status still reads its run and messages back, and no id still reads the latest run)").action((id?:string)=>{
+  const root=program.opts().workspace as string;
+  const run=id?findTeamRunForReviewShow(root,id):listTeamRuns(root).at(-1);
+  if(!run)throw new Error("No team runs yet");
+  const messages=teamStatus(root).messages.filter(message=>message.runId===run.id);
   output({run,messages});
 });
 const schedules=program.command("schedule").description("Store local interval schedules; automatic execution not yet enabled");
