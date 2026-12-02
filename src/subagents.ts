@@ -1143,6 +1143,65 @@ export function findSubagentForStatus(root: string, id: string): Subagent {
   return found;
 }
 
+/** The sub-agent gate for the subagent spawn door's
+ *  --parent option (refusal-class sweep, 2026-12-02):
+ *  the status and cancel doors ride their fold-corrected
+ *  ONE sources over this registry, but CLI `subagent
+ *  spawn --parent <id>` passed the parent id raw into
+ *  spawnSubagent / openSubagent - and into the --tools
+ *  parent lookup, which silently SKIPPED the tool gate
+ *  when the parent resolved to nothing - so an unknown
+ *  id, or a real parent id typed folded (upper-case, or
+ *  without its hyphens, the two ways a UUID gets copied
+ *  out of `subagent list`), died on the bare "Unknown
+ *  parent sub-agent", echoing no value, naming no
+ *  registry, and offering no fold correction, at the
+ *  door the owner uses to hire a helper under an
+ *  existing helper by hand. subagentSpawnParentBlocker
+ *  is now the ONE source over the sub-agent registry
+ *  alone for this door: an exact id in ANY state reads
+ *  no blocker (a finished parent can still be named -
+ *  openSubagent's standing refusals, profile mismatch,
+ *  depth cap, and concurrency cap, keep answering for
+ *  a resolved parent); anything else refuses with the
+ *  value echoed and the sub-agents named as the
+ *  registry, each described ONLY by id, profile, and
+ *  status via describeSubagent - a helper's prompt,
+ *  result, and tool list are the helper's data and
+ *  never enter a refusal, this module's own failure
+ *  discipline - plus a fold correction when exactly
+ *  one sub-agent id matches folded for case and
+ *  separators via normalizeSubagentId.
+ *  findSubagentForSpawnParent resolves an exact id or
+ *  throws it, and the CLI spawn door resolves through
+ *  it FIRST, riding only the resolved canonical id
+ *  into both the --tools parent lookup and
+ *  spawnSubagent, so a refused spawn creates no child
+ *  and no loop. The blocker reads through read()
+ *  directly, never listSubagents, so a refusal check
+ *  never triggers the orphan sweep. openSubagent keeps
+ *  its bare-error contract for internal callers (the
+ *  sam_spawn_subagent chat tool names its parent by
+ *  construction via currentParentId) - the seam stays
+ *  as it is by design. */
+export function subagentSpawnParentBlocker(root: string, id: string): string | null {
+  const items = read(root);
+  const exact = items.find(s => s.id === id);
+  if (exact) return null;
+  const registry = items.length ? items.map(describeSubagent).join(", ") : "none";
+  const target = normalizeSubagentId(id ?? "");
+  const matches = target ? items.filter(s => normalizeSubagentId(s.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown parent sub-agent \"" + id + "\". Sub-agents: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function findSubagentForSpawnParent(root: string, id: string): Subagent {
+  const blocker = subagentSpawnParentBlocker(root, id);
+  if (blocker) throw new Error(blocker);
+  const found = read(root).find(s => s.id === id);
+  if (!found) throw new Error(subagentSpawnParentBlocker(root, id) ?? "Unknown parent sub-agent \"" + id + "\"");
+  return found;
+}
+
 export function cancelSubagent(root: string, id: string): Subagent {
   const item = readOne(root, id);
   if (!item) throw new Error("Unknown sub-agent: " + id);
