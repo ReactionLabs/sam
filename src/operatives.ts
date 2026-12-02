@@ -121,3 +121,50 @@ export class OperativeRegistry {
   }
   close():void {this.db.close();}
 }
+export function foldOperativeId(value: string): string {
+  return (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+function describeOperative(operative: Operative): string {
+  return operative.id + " (\"" + operative.name + "\", state \"" + operative.state + "\")";
+}
+/** The ONE source for why the CLI `operative heartbeat`
+ *  door cannot name this operative: the door rode
+ *  OperativeRegistry.heartbeat with a raw id, and that
+ *  seam answers an unknown id with false by contract (the
+ *  UPDATE matches no row), so a phantom id, every folded
+ *  form of a real operative id (upper-case, or without
+ *  its hyphens), and a real operative that is not in the
+ *  available state all printed {renewed: false} and
+ *  exited 0, byte-identical (scratch proof 2026-12-01),
+ *  at the door the owner uses to renew one operative's
+ *  liveness by hand - a typo, a missing operative, and a
+ *  paused operative read identically. An exact id in any
+ *  state reads no blocker. Anything else is refused with
+ *  the value echoed and the registry named by id, name,
+ *  and state only (an operative's capabilities never
+ *  enter a refusal), plus, when exactly one operative id
+ *  matches the bad value folded for case and separators
+ *  via foldOperativeId, that correction.
+ *  findOperativeForHeartbeat resolves through the same
+ *  source and rides only the canonical id into
+ *  heartbeat, so an exact id for an operative that is
+ *  not available still reads {renewed: false} past the
+ *  gate, now a true statement about a real operative.
+ *  heartbeat keeps its boolean contract for internal
+ *  callers (coding-operatives and team-runtime ride it
+ *  for an operative named by construction). Null means
+ *  the operative can be named. */
+export function operativeHeartbeatBlocker(reg: OperativeRegistry, value: unknown): string | null {
+  const items = reg.list();
+  if (typeof value === "string" && items.some(o => o.id === value)) return null;
+  const registry = items.length ? items.map(describeOperative).join(", ") : "none";
+  const target = typeof value === "string" ? foldOperativeId(value) : "";
+  const matches = target ? items.filter(o => foldOperativeId(o.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown operative \"" + String(value) + "\". Operatives: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function findOperativeForHeartbeat(reg: OperativeRegistry, id: string): Operative {
+  const found = reg.list().find(o => o.id === id);
+  if (found) return found;
+  throw new Error(operativeHeartbeatBlocker(reg, id) ?? "Unknown operative \"" + id + "\"");
+}
