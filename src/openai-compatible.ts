@@ -550,6 +550,42 @@ export class OpenAICompatibleProvider implements ModelProvider {
     }catch(e){if(e instanceof Error&&e.name==="AbortError")throw Error("Model connector request timed out");if(e instanceof TypeError)throw networkError("Model connector network error", e);throw e;}finally{clearTimeout(timer);unlinkAbort();}
   }
   async complete(request: ConversationRequest): Promise<ConversationResponse> {
+    // Transient provider failures ride the connector path's
+    // schedule too (2026-12-02, hourly run 17:04 EST): this
+    // plain path - the auth probe, the config verify, chat
+    // titles, the answer judge, the relay, the goldfish
+    // checks, the edit review - used to throw on the first
+    // 429 / 5xx while both turn paths retried in place, so a
+    // seconds-long overload window (the 2026-11-15 MiniMax
+    // 529 class, whose provider-retry module names "Model
+    // request failed" as one of its three shapes) failed a
+    // probe instantly, where it reads as "provider broken",
+    // and killed calls a 500ms wait would have saved. Every
+    // caller is a read-only completion: nothing has executed
+    // for a failed request, so every retry is safe; the
+    // backoff rides the abort signal exactly as the turn
+    // paths' does, and each scheduled retry is reported
+    // through onProviderRetry. A non-transient status
+    // surfaces immediately, and the invalid-content contract
+    // below is unchanged - bad content carries no status and
+    // never enters this class.
+    let transientRetries = 0;
+    for (;;) {
+      try { return await this.completeOnce(request); }
+      catch (e) {
+        const status = providerHttpStatus(e);
+        if (status !== null && isTransientHttpStatus(status) && transientRetries < TRANSIENT_RETRY_LIMIT) {
+          transientRetries++;
+          const delayMs = TRANSIENT_RETRY_DELAYS_MS[Math.min(transientRetries - 1, TRANSIENT_RETRY_DELAYS_MS.length - 1)];
+          this.reportProviderRetry(status, transientRetries, delayMs);
+          if (!await this.waitForRetry(delayMs)) throw e;
+          continue;
+        }
+        throw e;
+      }
+    }
+  }
+  private async completeOnce(request: ConversationRequest): Promise<ConversationResponse> {
     validateConversation(request);
     if (!this.apiKey.trim() && !new URL(this.endpoint).hostname.match(/^(localhost|127\.0\.0\.1|\[::1\])$/))
       throw new Error("Remote model requires an API key");
