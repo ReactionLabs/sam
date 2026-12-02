@@ -791,6 +791,76 @@ export function readTaskBattery(root: string, version: string = TASK_BATTERY_VER
   return runs.length ? runs[runs.length - 1] : null;
 }
 
+/** Every version that has a stored scorecard, oldest first -
+ *  the enumeration the `battery versions` door prints. */
+export function storedBatteryVersions(root: string): string[] {
+  const seen: string[] = [];
+  for (const run of listTaskBatteryRuns(root)) if (!seen.includes(run.version)) seen.push(run.version);
+  return seen;
+}
+
+export function foldBatteryVersion(value: string): string {
+  return (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+function batteryVersionCandidates(root: string): string[] {
+  const versions = storedBatteryVersions(root);
+  if (!versions.includes(TASK_BATTERY_VERSION)) versions.push(TASK_BATTERY_VERSION);
+  return versions;
+}
+
+function describeBatteryVersions(root: string): string {
+  return batteryVersionCandidates(root)
+    .map(v => (v === TASK_BATTERY_VERSION ? v + " (current)" : v))
+    .join(", ");
+}
+
+/** The ONE source for why the CLI `battery show`
+ *  door cannot name this version: the door's old
+ *  --version option was eaten by commander's program
+ *  version flag, so every value printed the program
+ *  version and read nothing (live proof 2026-12-02:
+ *  exact, folded, and phantom values all printed
+ *  0.1.0 exit 0 while the stored run sat unread), and
+ *  the readTaskBattery seam behind it answers an
+ *  unknown version with null by contract, so a phantom
+ *  version, every folded form of a stored version, and
+ *  a version that simply never ran would all read null
+ *  exit 0, byte-identical, at the door the owner uses
+ *  to read back one battery version's stored
+ *  scorecard. An exact stored version, and the exact
+ *  current version in any state, read no blocker.
+ *  Anything else is refused with the value echoed and
+ *  the versions named (stored versions oldest first,
+ *  the current version marked - a version label is the
+ *  whole record this door names, so no scorecard
+ *  content ever enters a refusal), plus, when exactly
+ *  one candidate matches the bad value folded for case
+ *  and separators via foldBatteryVersion, that
+ *  correction. findBatteryVersionForShow resolves
+ *  through the same source and rides only the
+ *  canonical version into readTaskBattery, so an exact
+ *  current version with no stored runs still reads
+ *  null past the gate, now a true statement about the
+ *  real current version. No --at-version is not this
+ *  gate's concern: the CLI keeps reading the current
+ *  version. readTaskBattery keeps its null contract
+ *  for internal callers. Null means the version can
+ *  be named. */
+export function taskBatteryShowBlocker(root: string, value: unknown): string | null {
+  const candidates = batteryVersionCandidates(root);
+  if (typeof value === "string" && candidates.includes(value)) return null;
+  const target = typeof value === "string" ? foldBatteryVersion(value) : "";
+  const matches = target ? candidates.filter(v => foldBatteryVersion(v) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown battery version \"" + String(value) + "\". Battery versions: " + describeBatteryVersions(root) + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+export function findBatteryVersionForShow(root: string, version: string): string {
+  if (batteryVersionCandidates(root).includes(version)) return version;
+  throw new Error(taskBatteryShowBlocker(root, version) ?? "Unknown battery version \"" + version + "\"");
+}
+
 /** Lane shape the build scorer reads. Exported so a test can show
  *  the scorer's pass path without pretending the harness saw it. */
 export type BuildLaneFields = Pick<Lane, "verdict" | "status" | "blocker" | "attempts">;
