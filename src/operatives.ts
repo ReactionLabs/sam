@@ -205,3 +205,43 @@ export function findOperativeForState(reg: OperativeRegistry, id: string): Opera
   if (found) return found;
   throw new Error(operativeStateIdBlocker(reg, id) ?? "Unknown operative \"" + id + "\"");
 }
+/** The ONE source for why the CLI `assignment active`
+ *  door cannot name this operative: the door rode
+ *  AssignmentLeases.active with a raw id, and that seam
+ *  answers an unknown id with [] by contract (the SELECT
+ *  matches no row), so a phantom id and every folded
+ *  form of a real operative id (upper-case, or without
+ *  its hyphens) printed [] and exited 0, byte-identical
+ *  to a real operative that simply holds no active
+ *  leases (scratch proof 2026-12-01: phantom and folded
+ *  both read [] exit 0 while the exact id read its lease
+ *  back; live proof the same run: the live registry is
+ *  genuinely empty and a phantom still read [] exit 0),
+ *  at the door the owner uses to read back one
+ *  operative's live leases - a typo and a missing
+ *  operative read identically to a true empty. An exact
+ *  id in any state reads no blocker. Anything else is
+ *  refused with the value echoed and the registry named
+ *  by id, name, and state only (an operative's
+ *  capabilities never enter a refusal), plus, when
+ *  exactly one operative id matches the bad value folded
+ *  for case and separators via foldOperativeId, that
+ *  correction. findOperativeForAssignmentActive
+ *  resolves through the same source and rides only the
+ *  canonical id into active, so an exact id with no
+ *  active leases still reads [] past the gate, now a
+ *  true statement about a real operative. The gate runs
+ *  before the leases store is opened, so a refused read
+ *  creates no lease store. active keeps its [] contract
+ *  for internal callers (it has none today; a future
+ *  internal caller names its operative by
+ *  construction). Null means the operative can be
+ *  named. */
+export function operativeAssignmentActiveBlocker(reg: OperativeRegistry, value: unknown): string | null {
+  return operativeIdBlocker(reg, value);
+}
+export function findOperativeForAssignmentActive(reg: OperativeRegistry, id: string): Operative {
+  const found = reg.list().find(o => o.id === id);
+  if (found) return found;
+  throw new Error(operativeAssignmentActiveBlocker(reg, id) ?? "Unknown operative \"" + id + "\"");
+}

@@ -81,7 +81,7 @@ import { recallFailedHistoryScorecardText } from "./recall.js";
 import { runMemoryToolTurn } from "./memory-tool.js";
 import { AgentLoopJournal, findLoopForInspect } from "./agent-loop-journal.js";
 import { ApprovalStore, findApprovalForInspect, riskClassBlocker, type RiskClass } from "./approvals.js";
-import { OperativeRegistry, findOperativeForHeartbeat, findOperativeForState, operativeHeartbeatBlocker, operativeStateBlocker, operativeStateIdBlocker, type OperativeState } from "./operatives.js";
+import { OperativeRegistry, findOperativeForAssignmentActive, findOperativeForHeartbeat, findOperativeForState, operativeAssignmentActiveBlocker, operativeHeartbeatBlocker, operativeStateBlocker, operativeStateIdBlocker, type OperativeState } from "./operatives.js";
 import { cancelSubagent, findSubagentForStatus, findSubagentToCancel, findSubagentsForList, getSubagent, smallSpawnPool, spawnSubagent, subagentListBlocker, subagentProfileBlocker, subagentScorecardText, subagentToolBlocker, withSpawnPool } from "./subagents.js";
 import { errorReason } from "./error-reason.js";
 import { findOrchestrationJob, listJobs, listLanes, orchestrate, orchestrationFailedHistoryScorecardText, orchestrationProfileBlocker, orchestrationScorecardText, planJob, remainingPool } from "./orchestration.js";
@@ -1177,8 +1177,9 @@ assignment.command("claim").argument("<operative-id>").argument("<task-id>").opt
   try{ const lease=leases.claim(operativeId,taskId,Date.now(),options.ttl?Number(options.ttl):undefined); if(!lease) throw new Error("No lease granted: operative unavailable, at capacity, or task already claimed"); output(lease); }
   finally{leases.close();}
 });
-assignment.command("active").argument("<operative-id>").action((operativeId:string)=>{
-  const leases=new AssignmentLeases(dbPath()); try{output(leases.active(operativeId));}finally{leases.close();}
+assignment.command("active").argument("<operative-id>").description("List one operative's active leases; the operative id must name an operative exactly (an unknown or folded id - upper-case or without its hyphens - refuses before anything is read, naming the operatives by id, name, and state only, with a fold correction when exactly one matches, instead of reading as an empty list byte-identical to a real operative that holds no active leases; an exact id with no active leases still reads [], now provably about a real operative)").action((operativeId:string)=>{
+  const reg=new OperativeRegistry(dbPath()); let resolved:string; try{const blocker=operativeAssignmentActiveBlocker(reg,operativeId);if(blocker)throw new Error(blocker);resolved=findOperativeForAssignmentActive(reg,operativeId).id;}finally{reg.close();}
+  const leases=new AssignmentLeases(dbPath()); try{output(leases.active(resolved));}finally{leases.close();}
 });
 assignment.command("finish").argument("<lease-id>").argument("<operative-id>").argument("<generation>").action((leaseId:string,operativeId:string,generation:string)=>{
   const leases=new AssignmentLeases(dbPath()); try{output({finished:leases.finish(leaseId,operativeId,Number(generation))});}finally{leases.close();}
