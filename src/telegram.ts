@@ -254,15 +254,28 @@ export class TelegramApi {
  private async call(method:string,params:Record<string,unknown>):Promise<unknown>{
   const response=await this.fetchFn("https://api.telegram.org/bot"+this.token+"/"+method,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(params)});
   if(!response.ok)throw Error("Telegram request failed (HTTP "+response.status+")");
-  const data:unknown=await response.json();
-  if(!data||typeof data!=="object"||!(data as {ok?:unknown}).ok)throw Error("Telegram API error");
+  // Grade what the parse hands back (hourly run 2026-12-03 11:04 EST):
+  // response.json() threw a raw SyntaxError echoing the body bytes on a
+  // non-JSON body, and an ok:true body with no result resolved as a
+  // successful call - an undelivered sendMessage read as sent. A genuine
+  // ok:false payload keeps the standing "Telegram API error".
+  let data:unknown;
+  try{data=await response.json();}catch{throw Error("Telegram returned a response that was not valid JSON");}
+  if(!data||typeof data!=="object"||Array.isArray(data))throw Error("Telegram returned an invalid response");
+  if(!(data as {ok?:unknown}).ok)throw Error("Telegram API error");
+  if(!("result" in data))throw Error("Telegram returned an invalid response");
   return (data as {result:unknown}).result;
  }
  async getUpdates(offset:number,timeoutSec:number):Promise<TelegramUpdate[]>{
   const result=await this.call("getUpdates",{offset,timeout:timeoutSec,allowed_updates:["message"]});
-  return Array.isArray(result)?result as TelegramUpdate[]:[];
+  // A non-array result is a failed poll, never an honest empty one.
+  if(!Array.isArray(result)||result.some(u=>!u||typeof u!=="object"||Array.isArray(u)))throw Error("Telegram returned an invalid response");
+  return result as TelegramUpdate[];
  }
- async sendMessage(chatId:number,text:string):Promise<void>{await this.call("sendMessage",{chat_id:chatId,text});}
+ async sendMessage(chatId:number,text:string):Promise<void>{
+  const result=await this.call("sendMessage",{chat_id:chatId,text});
+  if(!result||typeof result!=="object"||Array.isArray(result))throw Error("Telegram returned an invalid response");
+ }
 }
 // SAM dashboard client for the bridge. The dashboard token rotates on every
 // dashboard restart, so the bridge discovers it through a provider: an explicit
@@ -271,10 +284,18 @@ export class TelegramApi {
 // owner-only; a stable service credential is the future replacement for this seam.
 export class DashboardSamClient implements SamClient {
  constructor(private baseUrl:string,private token:()=>string,private fetchFn:typeof fetch=fetch,private source:MessageSource="api"){}
- private async api(path:string,init?:RequestInit):Promise<unknown>{
+ private async api(path:string,init?:RequestInit):Promise<Record<string,unknown>>{
   const response=await this.fetchFn(this.baseUrl+"/api/"+this.token()+path,{...init,headers:{"Content-Type":"application/json","X-SAM-Request":"dashboard",...(init?.headers??{})}});
   if(!response.ok)throw Error("SAM dashboard request failed (HTTP "+response.status+")");
-  return response.json();
+  // Grade what the parse hands back (hourly run 2026-12-03 11:04 EST):
+  // a non-JSON body threw a raw SyntaxError echoing the body, a JSON
+  // null body threw a raw TypeError in the callers, and a JSON array
+  // body resolved in postMessage as "No response." - a misshapen
+  // payload read as a SAM that said nothing.
+  let data:unknown;
+  try{data=await response.json();}catch{throw Error("SAM dashboard returned a response that was not valid JSON");}
+  if(!data||typeof data!=="object"||Array.isArray(data))throw Error("SAM dashboard returned an invalid response");
+  return data as Record<string,unknown>;
  }
  async ensureChat(title:string,profile:string):Promise<string>{
   // Reuse an existing chat with this title + profile when one exists (e.g. after
@@ -282,12 +303,16 @@ export class DashboardSamClient implements SamClient {
   try{
    const response=await this.fetchFn(this.baseUrl+"/api/status/"+this.token());
    if(response.ok){
-    const status=await response.json() as {chats?:Array<{id:string;title:string;agent_name?:string|null}>};
-    const found=(status.chats??[]).find(c=>c.title===title&&(c.agent_name??null)===(profile==="sam"?null:profile));
+    const status=await response.json() as {chats?:Array<{id:string;title:string;agent_name?:string|null}>}|null;
+    const list=status&&Array.isArray(status.chats)?status.chats:[];
+    const found=list.find(c=>c&&c.title===title&&(c.agent_name??null)===(profile==="sam"?null:profile));
     if(found)return found.id;
    }
   }catch{/* fall through to create */}
-  const created=await this.api("/chats",{method:"POST",body:JSON.stringify({title,agent:profile==="sam"?undefined:profile})}) as {id:string};
+  const created=await this.api("/chats",{method:"POST",body:JSON.stringify({title,agent:profile==="sam"?undefined:profile})}) as {id?:unknown};
+  // A create with no usable id is a failed create, never a phantom
+  // chat id the bridge then posts into.
+  if(typeof created.id!=="string"||!created.id)throw Error("SAM dashboard returned an invalid response");
   return created.id;
  }
  private lastReplyByChat=new Map<string,string>();
@@ -301,6 +326,11 @@ export class DashboardSamClient implements SamClient {
   // folded into a turn whose reply an earlier waiter already claimed
   // returns silence - the answer already went out once.
   const result=await this.api("/chats/"+chatId+"/messages",{method:"POST",body:JSON.stringify({content,source:this.source,wait:true})}) as {reply?:{content?:string;id?:string|null;citation?:{available?:boolean;sourceTitle?:string;sourceChatId?:string;sourceMessageId?:string}|null}};
+  // A present reply of the wrong shape (a bare string, an array) is a
+  // misshapen payload, not a SAM that said nothing: grading it here
+  // keeps it from resolving as the "No response." fallback below. A
+  // missing reply keeps that standing fallback.
+  if(result.reply!==undefined&&result.reply!==null&&(typeof result.reply!=="object"||Array.isArray(result.reply)))throw Error("SAM dashboard returned an invalid response");
   const replyId=result.reply?.id??null;
   if(replyId){
    if(this.lastReplyByChat.get(chatId)===replyId)return "";
