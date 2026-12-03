@@ -161,6 +161,21 @@ export interface AssembledSse {
   // Null and absent fields are not defects: they are how
   // legitimate deltas omit a fragment.
   shapeError: string | null;
+  // The first COMPLETE (blank-line terminated) stream
+  // event that could not be read as a JSON object at
+  // all - "a stream event that was not valid JSON", or
+  // a content-free phrase naming what it parsed to ("a
+  // stream event that was a number") - never any of the
+  // event's bytes (a parse error's own message echoes
+  // body fragments and never enters a surface). The
+  // fold's parse step used to skip such events silently,
+  // so whatever they carried (the rest of an answer, a
+  // tool call) vanished and the remainder folded as if
+  // whole. Null when every complete event parsed to an
+  // object. The unterminated trailing segment is never
+  // a defect: it may be a killed stream's incomplete
+  // tail, which the salvage contract depends on.
+  parseError: string | null;
 }
 
 // A present-but-wrong-typed delta field is named by kind
@@ -226,12 +241,38 @@ export function assembleSse(raw: string): AssembledSse {
   let streamError: string | null = null;
   let indexError: string | null = null;
   let shapeError: string | null = null;
+  let parseError: string | null = null;
   const noteShape = (phrase: string): void => { if (shapeError === null) shapeError = phrase; };
-  for (const event of raw.split(/\n\n/)) {
+  const segments = raw.split(/\n\n/);
+  for (let seg = 0; seg < segments.length; seg++) {
+    const event = segments[seg];
+    // Only a blank-line terminated segment is a complete
+    // event the provider finished sending. The final
+    // segment is unterminated: it may be a killed
+    // stream's incomplete tail, and the standing rule
+    // (incomplete trailing events are ignored, so
+    // salvage can yield what already arrived) covers it.
+    const terminated = seg < segments.length - 1;
     const dataLine = event.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trim()).join("");
     if (!dataLine || dataLine === "[DONE]") continue;
     let json: unknown;
-    try { json = JSON.parse(dataLine); } catch { continue; }
+    // A complete event that does not parse, or parses
+    // to a non-object, is a payload defect, recorded by
+    // kind (2026-12-03, hourly run 03:04 EST): the bare
+    // catch used to skip such events silently, so a
+    // garbled-only stream folded to a false empty, a
+    // garbled event after content let truncated text
+    // resolve as the complete answer, and a garbled
+    // event before a tool call let that call execute
+    // from a stream the fold could not fully read. The
+    // record is the change: the fold's output for such
+    // a stream is never used (the SSE branch throws on
+    // parseError, and salvage refuses remains carrying
+    // one). The parse error's own message never enters
+    // the record - it echoes body fragments, against
+    // this module's never-echo-bodies discipline.
+    try { json = JSON.parse(dataLine); } catch { if (terminated && parseError === null) parseError = "a stream event that was not valid JSON"; continue; }
+    if (json === null || typeof json !== "object" || Array.isArray(json)) { if (terminated && parseError === null) parseError = "a stream event that was " + (json === null ? "null" : shapeKind(json)); continue; }
     if (streamError === null) streamError = streamErrorToken(json);
     const parsed = parseTokenUsage(json);
     if (parsed) usage = parsed;
@@ -305,6 +346,7 @@ export function assembleSse(raw: string): AssembledSse {
     streamError,
     indexError,
     shapeError,
+    parseError,
   };
 }
 
@@ -618,6 +660,13 @@ export class OpenAICompatibleProvider implements ModelProvider {
       // pieces - a partial built from them could present
       // a truncated answer as the turn's text.
       if(assembled.shapeError)return;
+      // Remains carrying a parse defect are likewise
+      // unusable: the fold could not read one complete
+      // event at all, so the content and calls it
+      // produced are missing whatever that event
+      // carried - a partial built from them could
+      // present a truncated answer as the turn's text.
+      if(assembled.parseError)return;
       const visible=stripModelMarkup(assembled.content);
       if(!visible)return;
       if(assembled.toolCalls.length){try{this.onNarration?.(visible);}catch{/* the narration sink never breaks a turn */}}
@@ -805,6 +854,23 @@ export class OpenAICompatibleProvider implements ModelProvider {
         // discipline as the two defects above, and its
         // detail names only what the field WAS.
         if(assembled.shapeError)throw new MalformedToolCallError("Invalid model stream response","the stream carried "+assembled.shapeError);
+        // A complete stream event that was not valid
+        // JSON, or not an object at all, is a failed
+        // completion too (2026-12-03, hourly run
+        // 03:04 EST): the fold's parse step used to
+        // skip such events silently, so a garbled-only
+        // stream rode the empty class and surfaced as
+        // a false "Empty model response", a garbled
+        // event after content let truncated text
+        // resolve as the turn's complete answer, and a
+        // garbled event before a tool call let that
+        // call execute from a stream the fold could
+        // not fully read. The rejection is the
+        // malformed class, on the same counter
+        // discipline as the defects above, and its
+        // detail names only what the event WAS - never
+        // any of its bytes.
+        if(assembled.parseError)throw new MalformedToolCallError("Invalid model stream response","the stream carried "+assembled.parseError);
         parsed=payloadFromSse(assembled);
       }
       else{try{parsed=JSON.parse(rawText);}catch{throw new MalformedToolCallError("Invalid model JSON response","the response body was not valid JSON ("+Buffer.byteLength(rawText)+" bytes)");}}
