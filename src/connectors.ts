@@ -525,6 +525,39 @@ export async function mcpCall(c:Connector,method:string,params:Record<string,unk
  try{
   const session=await openSession(root,c);
   const out=method==="initialize"?{protocolVersion:session.version}:await exchange(root,c,session,method,method==="tools/call"?{name:tool,arguments:params}:params);
+  // The tools/call RESULT inside the envelope is graded too
+  // (2026-12-03, hourly run 15:04 EST): the reader used to
+  // return the result exactly as carried, so a tool's own
+  // failure flag (isError:true, the spec's tool-level error
+  // channel) resolved as a successful result - connector
+  // chat handed a failed tool's error text to the model as
+  // data it gathered - and a null, array, or bare-string
+  // result, a null content entry, and a text block whose
+  // text is not a string all resolved untouched for every
+  // consumer but stack-watch (which grades its own two
+  // tools). The result is the endpoint payload, not an
+  // optional field: a plain object, a present isError a
+  // boolean, a present content an array of plain objects
+  // whose text blocks carry string text, else the one
+  // named shape error below; isError:true is a tool
+  // failure, reported under its own name. No tool text
+  // enters either message. A good content envelope, a
+  // structured result object, and an isError:false result
+  // all return exactly as before.
+  if(method==="tools/call"){
+   if(!out||typeof out!=="object"||Array.isArray(out))throw Error("MCP server returned an invalid tools/call response");
+   const result=out as {isError?:unknown;content?:unknown};
+   if(result.isError!==undefined&&typeof result.isError!=="boolean")throw Error("MCP server returned an invalid tools/call response");
+   if(result.content!==undefined){
+    if(!Array.isArray(result.content))throw Error("MCP server returned an invalid tools/call response");
+    for(const entry of result.content){
+     if(!entry||typeof entry!=="object"||Array.isArray(entry))throw Error("MCP server returned an invalid tools/call response");
+     const block=entry as {type?:unknown;text?:unknown};
+     if(block.type==="text"&&typeof block.text!=="string")throw Error("MCP server returned an invalid tools/call response");
+    }
+   }
+   if(result.isError===true)throw Error("MCP tool returned an error result");
+  }
   if(root)ledgerConnectorVaultUse(root,c,method==="tools/call"?"tool call "+String(tool):method,"ok");
   return out;
  }catch(e){
