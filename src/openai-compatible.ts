@@ -35,6 +35,26 @@ export class MalformedToolCallError extends Error {
     this.detail = detail;
   }
 }
+/** A plain (non-tool) completion arrived but its payload
+ * failed validation (2026-12-02, hourly run 19:04 EST):
+ * the same discipline as MalformedToolCallError, for
+ * completeOnce's two payload-shape rejections - the body
+ * that is not JSON, and the content field that is not a
+ * string. The message stays the historical plain text;
+ * `detail` names WHICH check failed and the sizes
+ * involved - never any content - so the rejection is
+ * ledgerable through onMalformedCompletion instead of
+ * dying as a bare line in a probe or a title call. The
+ * empty shapes stay plain Errors on purpose: they are
+ * the empty class, not this one. */
+export class MalformedCompletionError extends Error {
+  readonly detail: string;
+  constructor(message: string, detail: string) {
+    super(message);
+    this.name = "MalformedCompletionError";
+    this.detail = detail;
+  }
+}
 
 /** The sanitized cause a converted transport error may carry
  * (gap found 2026-11-16, hourly run 09:04 EST). The provider's
@@ -219,7 +239,9 @@ export class OpenAICompatibleProvider implements ModelProvider {
   // 2026-12-02 validator class) schedules a fresh attempt, the
   // rejection is reported here - which check failed and the
   // sizes, never the content - so the turn layer can ledger the
-  // class. Best-effort, like every sink on this class.
+  // class. Best-effort, like every sink on this class. The plain
+  // complete() path reports its payload-shape rejections here
+  // too since the 2026-12-02 19:04 run (MalformedCompletionError).
   onMalformedCompletion?: (info: { detail: string; attempt: number; limit: number }) => void;
   // Turn control (turn-control.ts): a turn that must be stoppable
   // from outside - the interactive deadline, or the owner's Reset -
@@ -594,13 +616,54 @@ export class OpenAICompatibleProvider implements ModelProvider {
     // backoff rides the abort signal exactly as the turn
     // paths' does, and each scheduled retry is reported
     // through onProviderRetry. A non-transient status
-    // surfaces immediately, and the invalid-content contract
-    // below is unchanged - bad content carries no status and
-    // never enters this class.
+    // surfaces immediately, and bad content carries no
+    // status and never enters this class.
+    // Empty and malformed completions ride their classes
+    // too (2026-12-02, hourly run 19:04 EST): the 17:04
+    // transient half left completeOnce's content failures
+    // plain, so an empty or reasoning-only reply, a body
+    // that is not JSON, or a content field of the wrong
+    // type killed a probe, a title, a judgment, or a
+    // check on the first attempt while both turn paths
+    // redrew (scratch proof: five shapes, each threw
+    // after exactly 1 request, zero malformed reports).
+    // The malformed half is the connector path's exactly:
+    // MalformedCompletionError rejections are reported
+    // through onMalformedCompletion and retried on the
+    // MALFORMED_COMPLETION_ATTEMPTS budget on their own
+    // counter. The empty half is the tool path's: one
+    // fresh attempt, keyed on the plain messages both
+    // siblings already treat as empty-class shapes -
+    // "Empty model response" (the connector path keys
+    // its empty class on it), "Model returned no safe
+    // visible content" (the tool path keys its empty
+    // class on it), "Model returned unterminated
+    // reasoning content" (the connector path's analogue
+    // shape, "Unsafe model output", sits in its empty
+    // class), and "Invalid model response content" in
+    // its remaining plain form, a string that trims
+    // empty - the typed form is checked first, so the
+    // two never collide. Nothing has executed for any
+    // of these completions, so every retry is safe.
+    let lastError: unknown;
+    let emptyRetried = false;
     let transientRetries = 0;
+    let malformedAttempts = 0;
     for (;;) {
       try { return await this.completeOnce(request); }
       catch (e) {
+        if (e instanceof MalformedCompletionError) {
+          lastError = e;
+          malformedAttempts++;
+          this.reportMalformedCompletion(e.detail, malformedAttempts);
+          if (malformedAttempts < MALFORMED_COMPLETION_ATTEMPTS) continue;
+          throw lastError;
+        }
+        if (e instanceof Error && (e.message === "Empty model response" || e.message === "Invalid model response content" || e.message === "Model returned unterminated reasoning content" || e.message === "Model returned no safe visible content")) {
+          lastError = e;
+          if (!emptyRetried) { emptyRetried = true; continue; }
+          throw lastError;
+        }
         const status = providerHttpStatus(e);
         if (status !== null && isTransientHttpStatus(status) && transientRetries < TRANSIENT_RETRY_LIMIT) {
           transientRetries++;
@@ -647,11 +710,22 @@ export class OpenAICompatibleProvider implements ModelProvider {
       for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
       let payload: unknown;
       try { payload = JSON.parse(new TextDecoder().decode(bytes)); }
-      catch { throw new Error("Invalid model JSON response"); }
+      catch { throw new MalformedCompletionError("Invalid model JSON response", "the response body was not valid JSON (" + size + " bytes)"); }
       const obj = payload as { choices?: Array<{ message?: { role?: string; content?: unknown } }> };
       this.reportUsage(payload, request.model);
       const content = obj?.choices?.[0]?.message?.content;
-      if (typeof content !== "string" || !content.trim()) throw new Error("Invalid model response content");
+      // The two causes of the historical line split here
+      // (2026-12-02, hourly run 19:04 EST): a content field
+      // that is not a string is a payload-shape failure -
+      // the malformed class, typed, with the actual type
+      // named on the detail - while a string that trims
+      // empty is an empty completion and stays the plain
+      // Error the empty class in complete() keys on. The
+      // message is byte-identical either way, so every
+      // caller that reads it (the dashboard's known-message
+      // list included) is unchanged.
+      if (typeof content !== "string") throw new MalformedCompletionError("Invalid model response content", "the response content was " + (content === null ? "null" : Array.isArray(content) ? "an array" : typeof content) + ", not a string");
+      if (!content.trim()) throw new Error("Invalid model response content");
       // Some compatible providers embed private reasoning in text instead of a separate field.
       // Never display it or retain it in the next conversation turn.
       if (/<think>/i.test(content) && !/<\/think>/i.test(content))

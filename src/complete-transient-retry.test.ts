@@ -16,9 +16,10 @@ import { OpenAICompatibleProvider } from "./openai-compatible.js";
 // parity: a transient status retries with the same limit,
 // delays, and onProviderRetry reporting; a non-transient
 // status surfaces on the first attempt; the abort signal
-// cancels a pending retry; and the standing
-// invalid-content contract (bad content throws, no retry
-// class of its own) is unchanged.
+// cancels a pending retry; and bad content never enters
+// this class (it carries no status) - its own classes
+// landed at the 2026-12-02 19:04 run in
+// complete-content-retry.test.ts.
 
 type Step = { status: number; content?: string };
 
@@ -110,12 +111,20 @@ test("an abort during the backoff cancels the pending retry and surfaces the ori
   } finally { stub.server.close(); }
 });
 
-test("the invalid-content contract is unchanged: bad content throws on the first attempt, no retry reports", async () => {
-  const stub = await stubServer([{ status: 200, content: "<think>reasoning only</think>" }, { status: 200 }]);
+test("bad content never enters the transient class: reasoning-only content takes the empty class's fresh attempt, no retry reports", async () => {
+  // Revised at the 2026-12-02 19:04 run: this pin used to read
+  // "bad content throws on the first attempt" - the half that
+  // still holds is the transient half (bad content carries no
+  // HTTP status, earns no provider-retry report, and surfaces
+  // with its historical message). Reasoning-only content is
+  // an empty completion, and the empty class's one fresh
+  // attempt (complete-content-retry.test.ts) now runs before
+  // it surfaces, so a persistent stub reads two requests.
+  const stub = await stubServer([{ status: 200, content: "<think>reasoning only</think>" }]);
   try {
     const { provider, reports } = providerFor(stub.endpoint);
     await assert.rejects(provider.complete(REQUEST), /Model returned no safe visible content/);
-    assert.equal(stub.requests(), 1, "bad content carries no HTTP status and never enters the transient class");
+    assert.equal(stub.requests(), 2, "the first attempt plus the empty class's one fresh attempt - never a transient retry");
     assert.deepEqual(reports, []);
   } finally { stub.server.close(); }
 });
