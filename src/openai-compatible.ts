@@ -350,6 +350,23 @@ export class OpenAICompatibleProvider implements ModelProvider {
     // budget (one fresh attempt), not the malformed class:
     // the payload shape was valid, only the reasoning
     // never closed.
+    // The unparseable-body rejection joins the malformed
+    // class too (2026-12-02, hourly run 21:04 EST):
+    // toolTurnOnce threw "Invalid model tool JSON response"
+    // plain on a body that is not JSON, so this path
+    // classified it nowhere and it died on the first
+    // attempt - a payload-shape failure of exactly the
+    // class the plain path typed as MalformedCompletionError
+    // at 19:04 and the validator's rejections joined here
+    // at 18:04. It is now MalformedToolTurnError with a
+    // detail carrying the body size only (never any body
+    // content), so it rides the malformed budget and the
+    // report above with the historical message unchanged.
+    // Nothing has executed for such a completion, so
+    // every fresh attempt is safe. With this landing the
+    // provider-resilience enumeration closes by throw
+    // sites on this path: every rejection toolTurnOnce
+    // and validateToolTurn can throw is in a class.
     let lastError: unknown;
     let emptyRetried = false;
     let transientRetries = 0;
@@ -417,7 +434,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
       let payload: unknown;
       try { payload = JSON.parse(new TextDecoder().decode(bytes)); }
-      catch { throw new Error("Invalid model tool JSON response"); }
+      catch { throw new MalformedToolTurnError("Invalid model tool JSON response", "the response body was not valid JSON (" + size + " bytes)"); }
       const obj = payload as { choices?: Array<{ message?: unknown }> };
       this.reportUsage(payload, model);
       const turn = validateToolTurn(obj?.choices?.[0]?.message, workspaceEnabled);

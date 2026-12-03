@@ -53,7 +53,13 @@ export function memoryToolFailureError(error: unknown): string {
  * 18:04 EST) every rejection below was a plain Error, so
  * completeToolTurn's malformed retry class could not see
  * them and one misshapen completion killed a team run or
- * a memory-tool turn on the first attempt. */
+ * a memory-tool turn on the first attempt. Since the
+ * 2026-12-02 21:04 run, toolTurnOnce's unparseable-body
+ * rejection in openai-compatible.ts throws this class
+ * too (the parse sits one step before this validator,
+ * in the module that already imports this one), so every
+ * payload-shape rejection on the tool path speaks the
+ * one typed vocabulary. */
 export class MalformedToolTurnError extends Error {
   readonly detail: string;
   constructor(message: string, detail: string) {
