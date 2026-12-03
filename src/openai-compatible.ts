@@ -494,6 +494,13 @@ export class OpenAICompatibleProvider implements ModelProvider {
     // turns died on "Invalid tool call" with no retry and no word
     // to the owner) ride the fresh-attempt class too, on their
     // own counter: nothing executed, the model redraws.
+    // The payload shapes above those checks join the same class
+    // (2026-12-02, hourly run 22:04 EST): an unparseable body
+    // (which threw a raw, body-echoing SyntaxError) and a body
+    // carrying no message (plain, and for a JSON null body
+    // misnamed a network error) are now MalformedToolCallError
+    // rejections in connectorTurnOnce, reported and redrawn on
+    // the same budget - see the seam there.
     // Transient provider failures (provider-retry.ts, Dip live
     // defect 2026-11-15: a MiniMax 529 ate the owner's turn on the
     // spot) ride a SEPARATE bounded budget: an HTTP 429 or 5xx is
@@ -577,10 +584,34 @@ export class OpenAICompatibleProvider implements ModelProvider {
         if(step.done)break;length+=step.value.byteLength;if(length>1000000)throw Error("Model response too large");chunks.push(step.value);
       }}finally{reader.releaseLock();}
       const rawText=Buffer.concat(chunks).toString("utf8");
-      const data=(stream&&!rawText.trimStart().startsWith("{")?payloadFromSse(assembleSse(rawText)):JSON.parse(rawText)) as {choices?:Array<{message?:{content?:unknown;tool_calls?:unknown}}>};
+      // The two payload shapes above the tool-call checks join
+      // this path's malformed class too (2026-12-02, hourly run
+      // 22:04 EST): the bare JSON.parse threw a raw SyntaxError
+      // whose message echoes a fragment of the response body
+      // (against this module's never-echo-bodies discipline),
+      // a body with no message threw plain "Invalid model
+      // response", and a JSON null body died as a TypeError
+      // the catch below misnamed a network error - all after
+      // exactly 1 request, none reported, while both sibling
+      // paths typed the same class (plain at 19:04, tool at
+      // 21:04) and this function's own tool-call rejections
+      // a few lines below already ride MalformedToolCallError.
+      // Both are now that typed class: the parse rejection's
+      // detail carries the body size only (never any content),
+      // the no-message rejection's detail names what was
+      // missing, and the payload read rides optional chaining
+      // off the payload itself so a null body reaches the
+      // rejection instead of the TypeError conversion. The
+      // messages stay: "Invalid model JSON response" is the
+      // plain path's (already on the dashboard's known list),
+      // "Invalid model response" is byte-identical.
+      let parsed:unknown;
+      if(stream&&!rawText.trimStart().startsWith("{"))parsed=payloadFromSse(assembleSse(rawText));
+      else{try{parsed=JSON.parse(rawText);}catch{throw new MalformedToolCallError("Invalid model JSON response","the response body was not valid JSON ("+Buffer.byteLength(rawText)+" bytes)");}}
+      const data=parsed as {choices?:Array<{message?:{content?:unknown;tool_calls?:unknown}}>} | null;
       this.reportUsage(data, model);
-      const msg=data.choices?.[0]?.message;
-      if(!msg)throw Error("Invalid model response");
+      const msg=data?.choices?.[0]?.message;
+      if(!msg)throw new MalformedToolCallError("Invalid model response","the response body carried no choices[0].message");
       const rawContent=typeof msg.content==="string"?msg.content:null;
       // An unterminated think span means the completion is all
       // reasoning with its closing tag missing: stripModelMarkup
