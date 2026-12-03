@@ -84,7 +84,20 @@ export async function listReachChannels(env: NodeJS.ProcessEnv = process.env): P
   if (run.timedOut) throw new Error("agent-reach channels timed out");
   let parsed: unknown;
   try { parsed = JSON.parse(run.stdout); } catch { throw new Error("agent-reach channels returned unparseable output"); }
-  const list = Array.isArray(parsed) ? parsed : (parsed as { channels?: unknown[] }).channels ?? [];
+  // The parsed shape is graded before it is read: a body that parses
+  // but is not the declaration (a JSON null, a bare string, a channels
+  // field that is not an array, a null entry) must die on the named
+  // invalid-response error, never on a raw TypeError from reading a
+  // field the body does not carry, and never as an honest empty
+  // registry - a scalar body resolving [] would refuse every reach
+  // call as BAD_INPUT against a registry that never loaded.
+  if (!Array.isArray(parsed) && (!parsed || typeof parsed !== "object")) throw new Error("agent-reach channels returned an invalid response");
+  const declared = Array.isArray(parsed) ? parsed : (parsed as { channels?: unknown }).channels;
+  if (declared !== undefined && !Array.isArray(declared)) throw new Error("agent-reach channels returned an invalid response");
+  const list = declared ?? [];
+  for (const entry of list) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error("agent-reach channels returned an invalid response");
+  }
   const channels: ReachChannel[] = [];
   for (const entry of list as Array<Record<string, unknown>>) {
     const id = typeof entry.id === "string" ? entry.id : typeof entry.name === "string" ? entry.name : "";
@@ -205,7 +218,21 @@ export async function runReach(
   try {
     parsed = JSON.parse(run.stdout) as typeof parsed;
   } catch {
-    return { ok: false, error: { code: "BAD_OUTPUT", message: "agent-reach returned unparseable output: " + run.stdout.slice(0, 300) } };
+    // No slice of the CLI's stdout rides this message: the output is
+    // external data, and echoing it into the result (and from there
+    // into a chat tool result) is the leak the named-error fixes on
+    // the MCP and web-search readers removed.
+    return { ok: false, error: { code: "BAD_OUTPUT", message: "agent-reach returned unparseable output" } };
+  }
+  // Reach errors are data by design, so a body that parses but is not
+  // the call envelope (a JSON null, an array, an items field that is
+  // not an array of objects, an error field that is not an object)
+  // answers BAD_OUTPUT here instead of throwing a raw TypeError out
+  // of runReach or misreading as the channel's own FAILED verdict.
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
+    || (parsed.items !== undefined && (!Array.isArray(parsed.items) || parsed.items.some((item) => !item || typeof item !== "object" || Array.isArray(item))))
+    || (parsed.error !== undefined && (!parsed.error || typeof parsed.error !== "object" || Array.isArray(parsed.error)))) {
+    return { ok: false, error: { code: "BAD_OUTPUT", message: "agent-reach returned an invalid response" } };
   }
   if (parsed.ok === true) {
     const items = (parsed.items ?? []).slice(0, 12).map(trimItem);
