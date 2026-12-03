@@ -176,6 +176,23 @@ export interface AssembledSse {
   // a defect: it may be a killed stream's incomplete
   // tail, which the salvage contract depends on.
   parseError: string | null;
+  // The first stream event whose CONTAINER was present
+  // but wrong-typed - the choices field, the choice
+  // entry, or the delta/message the choice carries -
+  // as a content-free phrase naming what the container
+  // WAS ("a choices field that was not an array", "a
+  // delta field that was a string"), never any value.
+  // The fold read the container behind optional
+  // chaining and skipped such events with the same
+  // continue a choiceless usage event legitimately
+  // takes, so whatever they carried (the rest of an
+  // answer, a tool call) vanished and the remainder
+  // folded as if whole. Null when every present
+  // container was its expected shape. Absent containers
+  // are not defects: a usage-only event carries no
+  // choices (or an empty choices array), and a null
+  // delta beside a real message is a legitimate shape.
+  choiceError: string | null;
 }
 
 // A present-but-wrong-typed delta field is named by kind
@@ -242,7 +259,9 @@ export function assembleSse(raw: string): AssembledSse {
   let indexError: string | null = null;
   let shapeError: string | null = null;
   let parseError: string | null = null;
+  let choiceError: string | null = null;
   const noteShape = (phrase: string): void => { if (shapeError === null) shapeError = phrase; };
+  const noteChoice = (phrase: string): void => { if (choiceError === null) choiceError = phrase; };
   const segments = raw.split(/\n\n/);
   for (let seg = 0; seg < segments.length; seg++) {
     const event = segments[seg];
@@ -276,8 +295,38 @@ export function assembleSse(raw: string): AssembledSse {
     if (streamError === null) streamError = streamErrorToken(json);
     const parsed = parseTokenUsage(json);
     if (parsed) usage = parsed;
-    const choice = (json as { choices?: Array<{ delta?: Record<string, unknown>; message?: Record<string, unknown> }> })?.choices?.[0];
-    const delta = choice?.delta ?? choice?.message;
+    // A PRESENT container of the wrong type is a
+    // payload-shape defect, recorded by kind (2026-12-03,
+    // hourly run 04:04 EST): the fold graded the delta's
+    // FIELDS (01:04 / 02:04) and its own parse step
+    // (03:04) but read the CONTAINER - choices, the
+    // choice entry, the delta/message it carries -
+    // behind optional chaining, so a misshapen container
+    // was skipped with the same continue a choiceless
+    // usage event legitimately takes: a delta sent as a
+    // string folded to a false empty, a misshapen delta
+    // after content let truncated text resolve as the
+    // complete answer, and one before a tool call let
+    // that call execute from a stream the fold could not
+    // fully read. The record is the change: the fold's
+    // output for such a stream is never used (the SSE
+    // branch throws on choiceError, and salvage refuses
+    // remains carrying one). The legitimate containers
+    // stay legitimate: no choices key, an empty choices
+    // array (the usage-only final event), a null delta
+    // beside a real message, and a choice carrying
+    // neither delta nor message all fold exactly as
+    // before - absence is how events omit a container,
+    // exactly as null fields omit a fragment.
+    const choicesRaw = (json as { choices?: unknown }).choices;
+    if (choicesRaw !== undefined && choicesRaw !== null && !Array.isArray(choicesRaw)) noteChoice("a choices field that was " + shapeKind(choicesRaw));
+    const choiceRaw = Array.isArray(choicesRaw) ? choicesRaw[0] : undefined;
+    if (choiceRaw !== undefined && (choiceRaw === null || typeof choiceRaw !== "object" || Array.isArray(choiceRaw))) noteChoice("a choice entry that was " + (choiceRaw === null ? "null" : shapeKind(choiceRaw)));
+    const choice = choiceRaw && typeof choiceRaw === "object" && !Array.isArray(choiceRaw) ? choiceRaw as { delta?: unknown; message?: unknown } : undefined;
+    const deltaField = choice && choice.delta !== undefined && choice.delta !== null ? "delta" : "message";
+    const deltaRaw = choice?.delta ?? choice?.message;
+    if (deltaRaw !== undefined && deltaRaw !== null && (typeof deltaRaw !== "object" || Array.isArray(deltaRaw))) noteChoice("a " + deltaField + " field that was " + shapeKind(deltaRaw));
+    const delta = deltaRaw && typeof deltaRaw === "object" && !Array.isArray(deltaRaw) ? deltaRaw as Record<string, unknown> : undefined;
     if (!delta) continue;
     // A PRESENT field of the wrong type is a payload-shape
     // defect, recorded by kind (2026-12-03, hourly run
@@ -347,6 +396,7 @@ export function assembleSse(raw: string): AssembledSse {
     indexError,
     shapeError,
     parseError,
+    choiceError,
   };
 }
 
@@ -667,6 +717,12 @@ export class OpenAICompatibleProvider implements ModelProvider {
       // carried - a partial built from them could
       // present a truncated answer as the turn's text.
       if(assembled.parseError)return;
+      // Remains carrying a container defect are likewise
+      // unusable: the fold skipped a misshapen choices /
+      // choice / delta container, so the content and
+      // calls it produced are missing whatever that
+      // event carried.
+      if(assembled.choiceError)return;
       const visible=stripModelMarkup(assembled.content);
       if(!visible)return;
       if(assembled.toolCalls.length){try{this.onNarration?.(visible);}catch{/* the narration sink never breaks a turn */}}
@@ -706,6 +762,13 @@ export class OpenAICompatibleProvider implements ModelProvider {
     // guards used to skip such fields silently, up to a call
     // returning for execution on "{}" arguments the model
     // never sent - see the seam at the fold.
+    // A streamed event whose container is the wrong type
+    // joins it too (2026-12-03, hourly run 04:04 EST): the
+    // fold read choices / the choice / its delta behind
+    // optional chaining and skipped a misshapen container
+    // silently, so truncated text resolved as the answer
+    // and a call after one executed - see the seam at the
+    // fold.
     // Transient provider failures (provider-retry.ts, Dip live
     // defect 2026-11-15: a MiniMax 529 ate the owner's turn on the
     // spot) ride a SEPARATE bounded budget: an HTTP 429 or 5xx is
@@ -871,6 +934,23 @@ export class OpenAICompatibleProvider implements ModelProvider {
         // detail names only what the event WAS - never
         // any of its bytes.
         if(assembled.parseError)throw new MalformedToolCallError("Invalid model stream response","the stream carried "+assembled.parseError);
+        // A stream event whose container was present but
+        // wrong-typed is a failed completion too
+        // (2026-12-03, hourly run 04:04 EST): the fold
+        // read choices, the choice entry, and its delta
+        // behind optional chaining, so a misshapen
+        // container was skipped exactly like a choiceless
+        // usage event - a delta sent as a string rode the
+        // empty class and surfaced as a false "Empty
+        // model response", a misshapen delta after
+        // content let truncated text resolve as the
+        // turn's complete answer, and one before a tool
+        // call let that call execute from a stream the
+        // fold could not fully read. The rejection is the
+        // malformed class, on the same counter discipline
+        // as the defects above, and its detail names only
+        // what the container WAS.
+        if(assembled.choiceError)throw new MalformedToolCallError("Invalid model stream response","the stream carried "+assembled.choiceError);
         parsed=payloadFromSse(assembled);
       }
       else{try{parsed=JSON.parse(rawText);}catch{throw new MalformedToolCallError("Invalid model JSON response","the response body was not valid JSON ("+Buffer.byteLength(rawText)+" bytes)");}}
