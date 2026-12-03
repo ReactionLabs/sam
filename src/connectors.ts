@@ -537,8 +537,36 @@ export async function testConnector(c:Connector,root?:string){
  try{
   const session=await openSession(root,c);
   const listing=await exchange(root,c,session,"tools/list",{});
-  const obj=listing as {tools?:Array<{name?:string}>};
-  const tools=Array.isArray(obj?.tools)?obj.tools.map(x=>x.name).filter((x):x is string=>typeof x==="string"):[];
+  // The tools/list RESULT inside the envelope is graded too
+  // (2026-12-03, hourly run 14:04 EST): the reader used to ride
+  // optional chaining plus an Array.isArray guard, so a null,
+  // array, or string result, a non-array tools field, and a
+  // result with no tools field all resolved as a healthy
+  // server offering no tools - downstream, connector chat's
+  // "No approved MCP read tools discovered" and the dashboard
+  // read door's "Required read tools unavailable" blamed the
+  // server's tool set for a payload SAM never graded - a null
+  // entry died on a raw TypeError reading 'name', and an entry
+  // with a numeric name silently vanished into the empty
+  // list. The 07:04 grading covered the envelope
+  // (parseResponse); this grades what the envelope carried.
+  // The listing is the endpoint payload, not an optional
+  // field: the result must be a plain object, its tools field
+  // an array of plain objects, and every entry's name a
+  // non-empty string, else the one named error below (the
+  // dashboard's MCP-prefixed error mapping passes it
+  // through). An empty tools array still reads as a server
+  // with no tools, now provably about a well-formed listing.
+  if(!listing||typeof listing!=="object"||Array.isArray(listing))throw Error("MCP server returned an invalid tools/list response");
+  const rawTools=(listing as {tools?:unknown}).tools;
+  if(!Array.isArray(rawTools))throw Error("MCP server returned an invalid tools/list response");
+  const tools:string[]=[];
+  for(const entry of rawTools){
+   if(!entry||typeof entry!=="object"||Array.isArray(entry))throw Error("MCP server returned an invalid tools/list response");
+   const name=(entry as {name?:unknown}).name;
+   if(typeof name!=="string"||!name)throw Error("MCP server returned an invalid tools/list response");
+   tools.push(name);
+  }
   if(root)ledgerConnectorVaultUse(root,c,"connector test","ok");
   return {initialized:true,protocolVersion:session.version,tools,approved:tools.filter(x=>readOnlyTools.has(x)&&c.allowedTools.includes(x))};
  }catch(e){
