@@ -517,6 +517,30 @@ async function openSession(root:string|undefined,c:Connector):Promise<Session>{
 // the environment. Env-backed connectors behave exactly as before
 // with or without it. Every vault-backed public call ledgers ONE
 // vault-use line (name + connector + outcome) per operation.
+// The tools/list grading is ONE source (2026-12-03, hourly
+// run 16:04 EST): testConnector graded its listing at the
+// 14:04 run, but mcpCall's own tools/list branch returned
+// its result ungraded - the same seven misshapen shapes
+// (null / array / string result, no tools field, non-array
+// tools, null entry, non-string name) resolved untouched
+// through the generic door. Both doors now ride this
+// helper so they cannot drift: the result must be a plain
+// object, its tools field an array of plain objects, and
+// every entry's name a non-empty string, else the one
+// named error. Returns the entry names in order.
+function gradeToolsListResult(listing:unknown):string[]{
+ if(!listing||typeof listing!=="object"||Array.isArray(listing))throw Error("MCP server returned an invalid tools/list response");
+ const rawTools=(listing as {tools?:unknown}).tools;
+ if(!Array.isArray(rawTools))throw Error("MCP server returned an invalid tools/list response");
+ const tools:string[]=[];
+ for(const entry of rawTools){
+  if(!entry||typeof entry!=="object"||Array.isArray(entry))throw Error("MCP server returned an invalid tools/list response");
+  const name=(entry as {name?:unknown}).name;
+  if(typeof name!=="string"||!name)throw Error("MCP server returned an invalid tools/list response");
+  tools.push(name);
+ }
+ return tools;
+}
 export async function mcpCall(c:Connector,method:string,params:Record<string,unknown>={},tool?:string,root?:string):Promise<unknown>{
  allowedUrl(c.url,root);
  if(!c.enabled)throw Error("Connector disabled");
@@ -558,6 +582,18 @@ export async function mcpCall(c:Connector,method:string,params:Record<string,unk
    }
    if(result.isError===true)throw Error("MCP tool returned an error result");
   }
+  // The tools/list RESULT inside the envelope is graded on
+  // this door too (2026-12-03, hourly run 16:04 EST): the
+  // 14:04 grading lived only in testConnector's own
+  // exchange, so a caller riding mcpCall - the generic
+  // door - received a misshapen listing untouched (a null
+  // result, a non-array tools field, a null entry, a
+  // numeric name all resolved). The branch rides the ONE
+  // grading source (gradeToolsListResult) and returns a
+  // well-formed listing exactly as carried.
+  if(method==="tools/list"){
+   gradeToolsListResult(out);
+  }
   if(root)ledgerConnectorVaultUse(root,c,method==="tools/call"?"tool call "+String(tool):method,"ok");
   return out;
  }catch(e){
@@ -590,16 +626,7 @@ export async function testConnector(c:Connector,root?:string){
   // dashboard's MCP-prefixed error mapping passes it
   // through). An empty tools array still reads as a server
   // with no tools, now provably about a well-formed listing.
-  if(!listing||typeof listing!=="object"||Array.isArray(listing))throw Error("MCP server returned an invalid tools/list response");
-  const rawTools=(listing as {tools?:unknown}).tools;
-  if(!Array.isArray(rawTools))throw Error("MCP server returned an invalid tools/list response");
-  const tools:string[]=[];
-  for(const entry of rawTools){
-   if(!entry||typeof entry!=="object"||Array.isArray(entry))throw Error("MCP server returned an invalid tools/list response");
-   const name=(entry as {name?:unknown}).name;
-   if(typeof name!=="string"||!name)throw Error("MCP server returned an invalid tools/list response");
-   tools.push(name);
-  }
+  const tools=gradeToolsListResult(listing);
   if(root)ledgerConnectorVaultUse(root,c,"connector test","ok");
   return {initialized:true,protocolVersion:session.version,tools,approved:tools.filter(x=>readOnlyTools.has(x)&&c.allowedTools.includes(x))};
  }catch(e){
