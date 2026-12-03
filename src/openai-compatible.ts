@@ -262,7 +262,24 @@ export function assembleSse(raw: string): AssembledSse {
   let choiceError: string | null = null;
   const noteShape = (phrase: string): void => { if (shapeError === null) shapeError = phrase; };
   const noteChoice = (phrase: string): void => { if (choiceError === null) choiceError = phrase; };
-  const segments = raw.split(/\n\n/);
+  // Events and lines split CRLF-aware (2026-12-03,
+  // hourly run 05:04 EST): some providers and gateways
+  // terminate SSE lines with CRLF, and the codebase's
+  // other SSE reader (connectors.ts) already splits on
+  // /\r?\n\r?\n/. The LF-only split used to collapse a
+  // multi-event CRLF body into ONE unterminated
+  // segment whose data lines concatenated into a single
+  // unparseable blob - and the parse failure was not
+  // even recorded, because the segment counted as the
+  // incomplete tail - so a CRLF content stream folded
+  // to a false empty, a CRLF tool-call stream lost
+  // every call, and a killed CRLF stream salvaged
+  // nothing, all with every defect field null. CRLF is
+  // legitimate framing, not a defect: a well-formed
+  // CRLF stream now folds exactly like its LF twin,
+  // and a defect inside CRLF framing records and
+  // throws like its LF twin too.
+  const segments = raw.split(/\r?\n\r?\n/);
   for (let seg = 0; seg < segments.length; seg++) {
     const event = segments[seg];
     // Only a blank-line terminated segment is a complete
@@ -272,7 +289,7 @@ export function assembleSse(raw: string): AssembledSse {
     // (incomplete trailing events are ignored, so
     // salvage can yield what already arrived) covers it.
     const terminated = seg < segments.length - 1;
-    const dataLine = event.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trim()).join("");
+    const dataLine = event.split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5).trim()).join("");
     if (!dataLine || dataLine === "[DONE]") continue;
     let json: unknown;
     // A complete event that does not parse, or parses
