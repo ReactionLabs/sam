@@ -104,9 +104,27 @@ async function postForm(url: string, fields: Record<string, string>, fetchImpl: 
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams(fields).toString(),
   });
-  const body = await response.json() as TokenResponse;
+  // Grade what the parse hands back (hourly run 2026-12-03 12:04 EST):
+  // response.json() threw a raw SyntaxError echoing the token endpoint's
+  // body bytes on a non-JSON body - at the one endpoint whose error
+  // pages must never ride an error message - a JSON null body threw a
+  // raw TypeError in storeFromResponse, and a non-JSON body on an HTTP
+  // error masked the status the standing HTTP line exists to report.
+  // An HTTP failure keeps that line whatever its body looks like (the
+  // status is the fact); on an ok response the misshapen class dies on
+  // the named errors below, carrying no body bytes.
+  let body: unknown;
+  try { body = await response.json(); }
+  catch {
+    if (!response.ok) throw new Error("Codex token request failed (HTTP " + response.status + ")");
+    throw new Error("Codex token endpoint returned a response that was not valid JSON");
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    if (!response.ok) throw new Error("Codex token request failed (HTTP " + response.status + ")");
+    throw new Error("Codex token endpoint returned an invalid response");
+  }
   if (!response.ok) throw new Error("Codex token request failed (HTTP " + response.status + ")");
-  return body;
+  return body as TokenResponse;
 }
 
 // Used when the owner pastes a code, and by tests with a fake token endpoint.
@@ -174,7 +192,21 @@ export async function startCodexDevice(fetchImpl: typeof fetch): Promise<{ verif
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ client_id: CODEX_CLIENT_ID, scope: CODEX_SCOPE, code_challenge: challenge, code_challenge_method: "S256" }).toString(),
   });
-  const body = await response.json() as { verification_uri?: string; user_code?: string; device_code?: string };
-  if (!response.ok || !body.verification_uri || !body.user_code) throw new Error("Codex device authorization did not return a URL");
-  return { verificationUri: body.verification_uri, userCode: body.user_code };
+  // Grade what the parse hands back (hourly run 2026-12-03 12:04 EST):
+  // the same unguarded response.json() as postForm - a non-JSON body
+  // threw a raw SyntaxError echoing the endpoint's bytes and a JSON
+  // null body threw a raw TypeError reading verification_uri. The
+  // misshapen class dies on the named errors below, carrying no body
+  // bytes; a well-formed body missing its fields keeps the standing
+  // did-not-return-a-URL line.
+  let body: unknown;
+  try { body = await response.json(); }
+  catch { throw new Error("Codex device authorization returned a response that was not valid JSON"); }
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Codex device authorization returned an invalid response");
+  const fields = body as { verification_uri?: unknown; user_code?: unknown; device_code?: unknown };
+  if ((fields.verification_uri !== undefined && typeof fields.verification_uri !== "string")
+    || (fields.user_code !== undefined && typeof fields.user_code !== "string"))
+    throw new Error("Codex device authorization returned an invalid response");
+  if (!response.ok || !fields.verification_uri || !fields.user_code) throw new Error("Codex device authorization did not return a URL");
+  return { verificationUri: fields.verification_uri as string, userCode: fields.user_code as string };
 }
