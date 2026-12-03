@@ -308,6 +308,20 @@ async function fetchSkillCandidates(ref: string): Promise<FetchedSkills> {
   const treeData = await getJson(ghApi() + "/repos/" + owner + "/" + repo + "/git/trees/HEAD?recursive=1");
   if (treeData.truncated) throw new Error("Repository tree too large to install safely");
   if (!Array.isArray(treeData.tree) || treeData.tree.some(e => !isPlainRecord(e))) throw new Error("Registry returned an invalid response");
+  // The entry FIELDS this reader keys on are graded too
+  // (2026-12-03, hourly run 18:04 EST): the 10:04 grading
+  // stopped at plain-object entries, so an entry whose
+  // path was a number, null, or absent died on a raw
+  // TypeError inside the SKILL.md filter's endsWith read,
+  // and an entry whose type was not a string was silently
+  // filtered out, reading a misshapen entry as an absent
+  // skill ("No SKILL.md found" for a repo carrying one).
+  // Every entry's path and type must be non-empty strings
+  // under the standing named error (no payload bytes);
+  // installSkill's later reads of these same entries
+  // (path prefixes, mode by equality, size already
+  // typeof-guarded) then ride only graded entries.
+  if (treeData.tree.some(e => typeof (e as TreeEntry).path !== "string" || !(e as TreeEntry).path || typeof (e as TreeEntry).type !== "string" || !(e as TreeEntry).type)) throw new Error("Registry returned an invalid response");
   const entries = treeData.tree as TreeEntry[];
   const skillMdPaths = entries.filter(e => e.type === "blob" && (e.path === "SKILL.md" || e.path.endsWith("/SKILL.md"))).map(e => e.path);
   if (!skillMdPaths.length) throw new Error("No SKILL.md found in " + source);
