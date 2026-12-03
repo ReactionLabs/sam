@@ -193,6 +193,22 @@ export interface AssembledSse {
   // choices (or an empty choices array), and a null
   // delta beside a real message is a legitimate shape.
   choiceError: string | null;
+  // The first accumulated tool call the fold's closing
+  // filter discarded for carrying argument fragments but
+  // neither an id nor a name - the call existed (its
+  // arguments arrived) but no identity ever did, so it
+  // could not execute, and the filter dropped it with no
+  // record: an arguments-only stream folded to a false
+  // empty, and one beside a valid call vanished while its
+  // sibling executed. The record is a content-free phrase
+  // naming the shape only, never any fragment. Null when
+  // every accumulated call carried an id or a name, or
+  // carried nothing at all: a slot with no id, no name,
+  // and no arguments is an empty delta's phantom and its
+  // silent drop loses nothing. An id-only call is NOT
+  // this defect - it passes the filter and the downstream
+  // validator grades its missing name, as it always has.
+  droppedCallError: string | null;
 }
 
 // A present-but-wrong-typed delta field is named by kind
@@ -260,6 +276,7 @@ export function assembleSse(raw: string): AssembledSse {
   let shapeError: string | null = null;
   let parseError: string | null = null;
   let choiceError: string | null = null;
+  let droppedCallError: string | null = null;
   const noteShape = (phrase: string): void => { if (shapeError === null) shapeError = phrase; };
   const noteChoice = (phrase: string): void => { if (choiceError === null) choiceError = phrase; };
   // Events and lines split CRLF-aware (2026-12-03,
@@ -401,6 +418,23 @@ export function assembleSse(raw: string): AssembledSse {
       }
     }
   }
+  // The closing filter's discards are graded before it
+  // runs (2026-12-03, hourly run 06:04 EST): a slot that
+  // accumulated argument fragments but neither an id nor
+  // a name is a call the model sent and the fold cannot
+  // return - it has no identity to execute under - and
+  // the filter used to drop it silently, so an
+  // arguments-only stream folded to a false empty and an
+  // arguments-only call beside a valid one vanished while
+  // its sibling executed. The record is the change: the
+  // fold's output for such a stream is never used (the
+  // SSE branch throws on droppedCallError, and salvage
+  // refuses remains carrying one). A slot carrying
+  // nothing at all drops silently, as before - an empty
+  // delta's phantom slot loses nothing by vanishing.
+  for (const call of calls) {
+    if (call && !call.id && !call.name && call.arguments) { droppedCallError = "a tool call that carried arguments but no name or id"; break; }
+  }
   return {
     content,
     toolCalls: calls.filter(call => call && (call.id || call.name)).map(call => ({
@@ -414,6 +448,7 @@ export function assembleSse(raw: string): AssembledSse {
     shapeError,
     parseError,
     choiceError,
+    droppedCallError,
   };
 }
 
@@ -740,6 +775,13 @@ export class OpenAICompatibleProvider implements ModelProvider {
       // calls it produced are missing whatever that
       // event carried.
       if(assembled.choiceError)return;
+      // Remains carrying a dropped call are likewise
+      // unusable: the fold lost a call that carried
+      // arguments, so the toolCalls.length salvage routes
+      // on is unreliable - text that was narration in
+      // front of the lost call could be misrouted as an
+      // answer.
+      if(assembled.droppedCallError)return;
       const visible=stripModelMarkup(assembled.content);
       if(!visible)return;
       if(assembled.toolCalls.length){try{this.onNarration?.(visible);}catch{/* the narration sink never breaks a turn */}}
@@ -786,6 +828,13 @@ export class OpenAICompatibleProvider implements ModelProvider {
     // silently, so truncated text resolved as the answer
     // and a call after one executed - see the seam at the
     // fold.
+    // A streamed call carrying arguments but no name or
+    // id joins it too (2026-12-03, hourly run 06:04 EST):
+    // the fold's closing filter used to discard such a
+    // call silently, so an arguments-only stream surfaced
+    // as a false empty and one beside a valid call
+    // vanished while its sibling executed - see the seam
+    // at the fold.
     // Transient provider failures (provider-retry.ts, Dip live
     // defect 2026-11-15: a MiniMax 529 ate the owner's turn on the
     // spot) ride a SEPARATE bounded budget: an HTTP 429 or 5xx is
@@ -968,6 +1017,21 @@ export class OpenAICompatibleProvider implements ModelProvider {
         // as the defects above, and its detail names only
         // what the container WAS.
         if(assembled.choiceError)throw new MalformedToolCallError("Invalid model stream response","the stream carried "+assembled.choiceError);
+        // A stream carrying a call with arguments but no
+        // name or id is a failed completion too
+        // (2026-12-03, hourly run 06:04 EST): the fold's
+        // closing filter used to discard such a call
+        // silently, so an arguments-only stream rode the
+        // empty class and surfaced as a false "Empty model
+        // response", and an arguments-only call beside a
+        // valid one vanished while its sibling executed -
+        // while an id-only call, which passes the filter,
+        // was graded malformed by the validator below all
+        // along. The rejection is the malformed class, on
+        // the same counter discipline as the defects
+        // above, and its detail names only the shape -
+        // never any argument fragment.
+        if(assembled.droppedCallError)throw new MalformedToolCallError("Invalid model stream response","the stream carried "+assembled.droppedCallError);
         parsed=payloadFromSse(assembled);
       }
       else{try{parsed=JSON.parse(rawText);}catch{throw new MalformedToolCallError("Invalid model JSON response","the response body was not valid JSON ("+Buffer.byteLength(rawText)+" bytes)");}}
