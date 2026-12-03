@@ -612,6 +612,28 @@ export class OpenAICompatibleProvider implements ModelProvider {
       this.reportUsage(data, model);
       const msg=data?.choices?.[0]?.message;
       if(!msg)throw new MalformedToolCallError("Invalid model response","the response body carried no choices[0].message");
+      // The shapes beside the no-message check join the same
+      // class (2026-12-02, hourly run 23:04 EST): a message
+      // that is present but not an object (a JSON string or
+      // array where the message belongs) and a content field
+      // that is present, not null, and not a string (a
+      // number, an array of content parts, an object) both
+      // used to coerce through the typeof read below to a
+      // null content, so they rode the EMPTY class with no
+      // malformed report and a persistent shape surfaced as
+      // "Empty model response" - a false statement (the
+      // response was not empty, it was misshapen). Both
+      // sibling paths type this class (the plain path's
+      // non-string content is MalformedCompletionError; the
+      // tool validator's non-object message and non-string
+      // content are MalformedToolTurnError). The details
+      // name what the field WAS, never any content. The
+      // legitimate shapes do not move: content null or
+      // absent is the normal tool-call completion and
+      // stays readable (with no calls it still lands in
+      // the empty class below, as the tool path treats it).
+      if(typeof msg!=="object"||Array.isArray(msg))throw new MalformedToolCallError("Invalid model response","the choices[0].message was "+(Array.isArray(msg)?"an array":typeof msg)+", not an object");
+      if(msg.content!==null&&msg.content!==undefined&&typeof msg.content!=="string")throw new MalformedToolCallError("Invalid model response content","the response content was "+(Array.isArray(msg.content)?"an array":typeof msg.content)+", not a string");
       const rawContent=typeof msg.content==="string"?msg.content:null;
       // An unterminated think span means the completion is all
       // reasoning with its closing tag missing: stripModelMarkup
@@ -637,6 +659,16 @@ export class OpenAICompatibleProvider implements ModelProvider {
         // Every rejection names its check and the sizes involved
         // (never the content) on the error's detail, so the class
         // is ledgerable instead of a bare "Invalid tool call".
+        // The entry guard comes first (2026-12-02, hourly run
+        // 23:04 EST): an entry that is not an object (a null
+        // in the array is the shape a provider actually
+        // sends) made the id read below throw a TypeError,
+        // which this function's catch converts to "Model
+        // connector network error" - a payload-shape failure
+        // misnamed a transport failure, after exactly 1
+        // request with no report. The tool validator guards
+        // its entries the same way.
+        if(!call||typeof call!=="object"||Array.isArray(call))throw new MalformedToolCallError("Invalid tool call","a tool call was not an object");
         if(typeof call.id!=="string")throw new MalformedToolCallError("Invalid tool call","a tool call id was not a string");
         if(call.id.length>128)throw new MalformedToolCallError("Invalid tool call","a tool call id ran "+call.id.length+" chars, over the cap of 128");
         if(call.type!=="function")throw new MalformedToolCallError("Invalid tool call","a tool call type was not \"function\"");
