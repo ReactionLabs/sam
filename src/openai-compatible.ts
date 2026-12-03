@@ -335,6 +335,21 @@ export class OpenAICompatibleProvider implements ModelProvider {
     // its empty class on that exact message), and it used
     // to bypass the empty retry for the same plain-Error
     // reason.
+    // The unterminated-reasoning rejection joins the empty
+    // class too (2026-12-02, hourly run 20:04 EST):
+    // toolTurnOnce throws "Model returned unterminated
+    // reasoning content" plain when a completion is all
+    // reasoning with its closing tag missing, and this
+    // path classified it nowhere, so it died on the first
+    // attempt while the plain complete() path keys its
+    // empty class on that exact message and the connector
+    // path maps the same condition to "Unsafe model
+    // output" inside its empty class. It IS a
+    // reasoning-only completion - nothing visible, nothing
+    // executed - so it takes this path's standing empty
+    // budget (one fresh attempt), not the malformed class:
+    // the payload shape was valid, only the reasoning
+    // never closed.
     let lastError: unknown;
     let emptyRetried = false;
     let transientRetries = 0;
@@ -349,7 +364,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
           if (malformedAttempts < MALFORMED_COMPLETION_ATTEMPTS) continue;
           throw lastError;
         }
-        if (e instanceof Error && (e.message === "Empty model tool response" || e.message === "Model returned no safe visible content" || e.message === "Empty model response")) {
+        if (e instanceof Error && (e.message === "Empty model tool response" || e.message === "Model returned no safe visible content" || e.message === "Empty model response" || e.message === "Model returned unterminated reasoning content")) {
           lastError = e;
           if (!emptyRetried) { emptyRetried = true; continue; }
           throw lastError;
