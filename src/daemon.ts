@@ -46,8 +46,37 @@ export function requestDaemon(workspace: string, command: DaemonCommand, timeout
       if (buffer.length > 4096) { finish(new Error("Daemon reply too large")); return; }
       const line = buffer.indexOf("\n");
       if (line !== -1) {
-        try { finish(undefined, JSON.parse(buffer.slice(0, line)) as DaemonReply); }
-        catch { finish(new Error("Invalid daemon response")); }
+        // The reply is graded, not just parsed (2026-12-03,
+        // hourly run 17:04 EST): the cast used to resolve
+        // whatever JSON arrived - a number, a bare string,
+        // an array, and an empty object all resolved as
+        // replies whose ok reads undefined, a null reply
+        // resolved null so a caller's reply.ok died on a
+        // raw TypeError, {"ok":"yes"} read as a healthy
+        // daemon on the truthiness checks the CLI status
+        // door and doctor's version check key on, and a
+        // string pid passed untouched - while serveDaemon's
+        // stale-socket probe treats ANY resolution as a
+        // live daemon. The parsed value must be a plain
+        // object, its ok a boolean, and a present pid /
+        // uptime a number and a present instance / version
+        // / error a string, else the request rejects under
+        // the standing name the non-JSON case already
+        // throws. No reply bytes enter the message. The
+        // ping, stop, and ok:false refusal replies all
+        // resolve exactly as before.
+        let parsed: unknown;
+        try { parsed = JSON.parse(buffer.slice(0, line)); }
+        catch { finish(new Error("Invalid daemon response")); return; }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) { finish(new Error("Invalid daemon response")); return; }
+        const reply = parsed as DaemonReply;
+        if (typeof reply.ok !== "boolean"
+          || (reply.pid !== undefined && typeof reply.pid !== "number")
+          || (reply.uptime !== undefined && typeof reply.uptime !== "number")
+          || (reply.instance !== undefined && typeof reply.instance !== "string")
+          || (reply.version !== undefined && typeof reply.version !== "string")
+          || (reply.error !== undefined && typeof reply.error !== "string")) { finish(new Error("Invalid daemon response")); return; }
+        finish(undefined, reply);
       }
     });
     socket.on("end", () => { if (!settled) finish(new Error("Daemon closed without response")); });
