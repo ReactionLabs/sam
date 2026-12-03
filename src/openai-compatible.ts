@@ -148,6 +148,32 @@ export interface AssembledSse {
   // was usable. An absent index is not a defect: it keeps the
   // fold's append fallback.
   indexError: string | null;
+  // The first delta field that was PRESENT but wrong-typed
+  // (a content field that was a number, a tool call entry
+  // that was not an object, an arguments field that was not
+  // a string), as a content-free phrase naming what the
+  // field WAS - never its value. The fold's typeof guards
+  // used to skip such fields silently, so the completion
+  // the fold produced was missing text or fragments, or -
+  // worst - carried a call whose object arguments had been
+  // dropped and replaced by the "{}" default at the close.
+  // Null when every present field was its expected type.
+  // Null and absent fields are not defects: they are how
+  // legitimate deltas omit a fragment.
+  shapeError: string | null;
+}
+
+// A present-but-wrong-typed delta field is named by kind
+// only: the phrase says what the field WAS, never its value.
+function shapeKind(value: unknown): string {
+  if (Array.isArray(value)) return "an array";
+  switch (typeof value) {
+    case "number": return "a number";
+    case "boolean": return "a boolean";
+    case "object": return "an object";
+    case "string": return "a string";
+    default: return "a " + typeof value;
+  }
 }
 
 // The fold bound for a tool-call delta's index: the connector
@@ -199,6 +225,8 @@ export function assembleSse(raw: string): AssembledSse {
   let usage: TokenUsage | null = null;
   let streamError: string | null = null;
   let indexError: string | null = null;
+  let shapeError: string | null = null;
+  const noteShape = (phrase: string): void => { if (shapeError === null) shapeError = phrase; };
   for (const event of raw.split(/\n\n/)) {
     const dataLine = event.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trim()).join("");
     if (!dataLine || dataLine === "[DONE]") continue;
@@ -210,12 +238,29 @@ export function assembleSse(raw: string): AssembledSse {
     const choice = (json as { choices?: Array<{ delta?: Record<string, unknown>; message?: Record<string, unknown> }> })?.choices?.[0];
     const delta = choice?.delta ?? choice?.message;
     if (!delta) continue;
+    // A PRESENT field of the wrong type is a payload-shape
+    // defect, recorded by kind (2026-12-03, hourly run
+    // 02:04 EST): the typeof guards below used to skip such
+    // fields silently, so a non-string content folded to a
+    // false empty, a non-array tool_calls vanished, a null
+    // entry was skipped unreported, and an arguments field
+    // sent as an object lost every fragment and the call
+    // closed on the "{}" default - returning for execution
+    // with arguments the model never sent. The record is
+    // the change: the fold's output for such a stream is
+    // never used (the SSE branch throws on shapeError, and
+    // salvage refuses remains carrying one). Null and
+    // absent fields stay legitimate: they are how deltas
+    // omit a fragment, exactly as the non-streamed guards
+    // treat a null content.
+    if (delta.content !== undefined && delta.content !== null && typeof delta.content !== "string") noteShape("a content field that was " + shapeKind(delta.content));
     if (typeof delta.content === "string") content += delta.content;
     const toolCalls = delta.tool_calls;
+    if (toolCalls !== undefined && toolCalls !== null && !Array.isArray(toolCalls)) noteShape("a tool_calls field that was not an array");
     if (!Array.isArray(toolCalls)) continue;
     for (const call of toolCalls) {
-      if (!call || typeof call !== "object") continue;
-      const row = call as { index?: unknown; id?: unknown; function?: { name?: unknown; arguments?: unknown } };
+      if (!call || typeof call !== "object" || Array.isArray(call)) { noteShape("a tool call entry that was not an object"); continue; }
+      const row = call as { index?: unknown; id?: unknown; function?: unknown };
       // A present index is the join key, and it is validated
       // before it touches the array (2026-12-03, hourly run
       // 01:04 EST): unvalidated, a negative or fractional
@@ -236,9 +281,17 @@ export function assembleSse(raw: string): AssembledSse {
       }
       const index = typeof row.index === "number" ? row.index : calls.length;
       if (!calls[index]) calls[index] = { id: "", name: "", arguments: "" };
+      if (row.id !== undefined && row.id !== null && typeof row.id !== "string") noteShape("a tool call id that was not a string");
       if (typeof row.id === "string") calls[index].id = row.id;
-      if (typeof row.function?.name === "string") calls[index].name += row.function.name;
-      if (typeof row.function?.arguments === "string") calls[index].arguments += row.function.arguments;
+      const fn = row.function;
+      if (fn !== undefined && fn !== null && (typeof fn !== "object" || Array.isArray(fn))) noteShape("a tool call function that was not an object");
+      const fnRow = fn && typeof fn === "object" && !Array.isArray(fn) ? fn as { name?: unknown; arguments?: unknown } : undefined;
+      if (fnRow) {
+        if (fnRow.name !== undefined && fnRow.name !== null && typeof fnRow.name !== "string") noteShape("a tool call name that was not a string");
+        if (typeof fnRow.name === "string") calls[index].name += fnRow.name;
+        if (fnRow.arguments !== undefined && fnRow.arguments !== null && typeof fnRow.arguments !== "string") noteShape("a tool call arguments field that was not a string");
+        if (typeof fnRow.arguments === "string") calls[index].arguments += fnRow.arguments;
+      }
     }
   }
   return {
@@ -251,6 +304,7 @@ export function assembleSse(raw: string): AssembledSse {
     usage,
     streamError,
     indexError,
+    shapeError,
   };
 }
 
@@ -558,6 +612,12 @@ export class OpenAICompatibleProvider implements ModelProvider {
       // a misjoined fold makes that count unreliable, so
       // narration could be misrouted as an answer.
       if(assembled.indexError)return;
+      // Remains carrying a shape defect are likewise
+      // unusable: the fold swallowed a present field, so
+      // the content and calls it produced are missing
+      // pieces - a partial built from them could present
+      // a truncated answer as the turn's text.
+      if(assembled.shapeError)return;
       const visible=stripModelMarkup(assembled.content);
       if(!visible)return;
       if(assembled.toolCalls.length){try{this.onNarration?.(visible);}catch{/* the narration sink never breaks a turn */}}
@@ -592,6 +652,11 @@ export class OpenAICompatibleProvider implements ModelProvider {
     // to skip the event, so a failed stream's text or tool
     // calls were used as if the completion had succeeded -
     // see the seam at the fold.
+    // A streamed delta field of the wrong type joins it too
+    // (2026-12-03, hourly run 02:04 EST): the fold's typeof
+    // guards used to skip such fields silently, up to a call
+    // returning for execution on "{}" arguments the model
+    // never sent - see the seam at the fold.
     // Transient provider failures (provider-retry.ts, Dip live
     // defect 2026-11-15: a MiniMax 529 ate the owner's turn on the
     // spot) ride a SEPARATE bounded budget: an HTTP 429 or 5xx is
@@ -727,6 +792,19 @@ export class OpenAICompatibleProvider implements ModelProvider {
         // WAS - so no fragment of a misjoined call ever
         // executes and the redraw is safe.
         if(assembled.indexError)throw new MalformedToolCallError("Invalid model stream response","the stream carried a tool call delta with "+assembled.indexError);
+        // A delta field that was present but wrong-typed
+        // is a failed completion too (2026-12-03, hourly
+        // run 02:04 EST): the fold used to skip such
+        // fields silently, so a non-string content read
+        // as a false empty, a null call entry vanished
+        // unreported, and an object arguments field lost
+        // every fragment and the call closed on "{}" -
+        // returning for execution with arguments the
+        // model never sent. The rejection is the
+        // malformed class, on the same counter
+        // discipline as the two defects above, and its
+        // detail names only what the field WAS.
+        if(assembled.shapeError)throw new MalformedToolCallError("Invalid model stream response","the stream carried "+assembled.shapeError);
         parsed=payloadFromSse(assembled);
       }
       else{try{parsed=JSON.parse(rawText);}catch{throw new MalformedToolCallError("Invalid model JSON response","the response body was not valid JSON ("+Buffer.byteLength(rawText)+" bytes)");}}
