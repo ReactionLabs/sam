@@ -300,15 +300,37 @@ export class DashboardSamClient implements SamClient {
  async ensureChat(title:string,profile:string):Promise<string>{
   // Reuse an existing chat with this title + profile when one exists (e.g. after
   // bridge state loss), instead of piling up duplicate SAM chats.
+  // Grade the status payload (hourly run 2026-12-03 13:04 EST): the
+  // reuse read rode an Array.isArray guard behind a catch-all, so a
+  // non-JSON, null, or array status body, a non-array chats field,
+  // and a status with no chats field all folded to an empty list and
+  // resolved by creating a duplicate - a misshapen status read as
+  // "no existing chat", the pile-up this method exists to prevent -
+  // and a matching entry with a missing, numeric, or empty id
+  // resolved that phantom value as the chat id. An OK status now
+  // grades under this client's standing named errors and no create
+  // is attempted for a misshapen shape; the fallthrough to create
+  // remains for availability only (the fetch throws, or the status
+  // answers not-OK), never for payload shape.
+  let status:unknown;let haveStatus=false;let invalidJson=false;
   try{
    const response=await this.fetchFn(this.baseUrl+"/api/status/"+this.token());
    if(response.ok){
-    const status=await response.json() as {chats?:Array<{id:string;title:string;agent_name?:string|null}>}|null;
-    const list=status&&Array.isArray(status.chats)?status.chats:[];
-    const found=list.find(c=>c&&c.title===title&&(c.agent_name??null)===(profile==="sam"?null:profile));
-    if(found)return found.id;
+    try{status=await response.json();haveStatus=true;}catch{invalidJson=true;}
    }
   }catch{/* fall through to create */}
+  if(invalidJson)throw Error("SAM dashboard returned a response that was not valid JSON");
+  if(haveStatus){
+   if(!status||typeof status!=="object"||Array.isArray(status))throw Error("SAM dashboard returned an invalid response");
+   const chats=(status as {chats?:unknown}).chats;
+   if(!Array.isArray(chats)||chats.some(c=>!c||typeof c!=="object"||Array.isArray(c)))throw Error("SAM dashboard returned an invalid response");
+   const list=chats as Array<{id?:unknown;title?:unknown;agent_name?:unknown}>;
+   const found=list.find(c=>c.title===title&&(c.agent_name??null)===(profile==="sam"?null:profile));
+   if(found){
+    if(typeof found.id!=="string"||!found.id)throw Error("SAM dashboard returned an invalid response");
+    return found.id;
+   }
+  }
   const created=await this.api("/chats",{method:"POST",body:JSON.stringify({title,agent:profile==="sam"?undefined:profile})}) as {id?:unknown};
   // A create with no usable id is a failed create, never a phantom
   // chat id the bridge then posts into.
