@@ -27,9 +27,15 @@ async function getText(url: string): Promise<string> {
   if (!res.ok) throw new Error("Fetch failed (HTTP " + res.status + ") for " + url.split("?")[0]);
   return await res.text();
 }
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
 async function getJson(url: string): Promise<Record<string, unknown>> {
   const text = await getText(url);
-  try { return JSON.parse(text) as Record<string, unknown>; } catch { throw new Error("Registry returned invalid JSON"); }
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { throw new Error("Registry returned invalid JSON"); }
+  if (!isPlainRecord(parsed)) throw new Error("Registry returned an invalid response");
+  return parsed;
 }
 
 export async function searchSkillRegistry(query: string, limit = 10): Promise<RegistrySkill[]> {
@@ -37,7 +43,11 @@ export async function searchSkillRegistry(query: string, limit = 10): Promise<Re
   if (q.length < 2 || q.length > 100) throw new Error("Search query must be 2 to 100 characters");
   const n = Math.min(25, Math.max(1, Math.floor(limit) || 10));
   const data = await getJson(apiBase() + "/api/search?q=" + encodeURIComponent(q) + "&limit=" + n);
-  const rows = Array.isArray(data.skills) ? data.skills as Array<Record<string, unknown>> : [];
+  if (data.error !== undefined && data.error !== null) throw new Error("Registry returned an invalid response");
+  if (data.skills !== undefined && !Array.isArray(data.skills)) throw new Error("Registry returned an invalid response");
+  const rawRows = Array.isArray(data.skills) ? data.skills : [];
+  if (rawRows.some(r => !isPlainRecord(r))) throw new Error("Registry returned an invalid response");
+  const rows = rawRows as Array<Record<string, unknown>>;
   return rows.map(r => {
     const source = String(r.source ?? ""); const skillId = String(r.skillId ?? "");
     // The install route is GitHub-only, so a result gets a ready-made
@@ -297,7 +307,8 @@ async function fetchSkillCandidates(ref: string): Promise<FetchedSkills> {
   const source = owner + "/" + repo;
   const treeData = await getJson(ghApi() + "/repos/" + owner + "/" + repo + "/git/trees/HEAD?recursive=1");
   if (treeData.truncated) throw new Error("Repository tree too large to install safely");
-  const entries = (Array.isArray(treeData.tree) ? treeData.tree : []) as TreeEntry[];
+  if (!Array.isArray(treeData.tree) || treeData.tree.some(e => !isPlainRecord(e))) throw new Error("Registry returned an invalid response");
+  const entries = treeData.tree as TreeEntry[];
   const skillMdPaths = entries.filter(e => e.type === "blob" && (e.path === "SKILL.md" || e.path.endsWith("/SKILL.md"))).map(e => e.path);
   if (!skillMdPaths.length) throw new Error("No SKILL.md found in " + source);
   const candidates: Candidate[] = [];
