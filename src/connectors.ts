@@ -417,11 +417,55 @@ type Session={id?:string;version:string};
 function parseResponse(raw:string,contentType:string):RpcEnvelope{
  let parsed:unknown;
  if(contentType.includes("text/event-stream")){
-  const events=raw.split(/\r?\n\r?\n/);
-  const data=events.flatMap(e=>e.split(/\r?\n/).filter(l=>l.startsWith("data:")).map(l=>l.slice(5).trim())).find(v=>v.startsWith("{"));
-  if(!data)throw Error("MCP server returned no JSON-RPC event");
-  parsed=JSON.parse(data);
- }else parsed=JSON.parse(raw);
+  // Read event by event, and answer with the response
+  // event, not the first event (2026-12-03, hourly run
+  // 07:04 EST): the reader used to flatten every event's
+  // data lines and JSON.parse the FIRST line starting
+  // with "{" raw - so a garbled payload (or an HTML
+  // gateway page on the plain branch below) died on a
+  // raw SyntaxError whose message echoes body bytes into
+  // the vault-use ledger line and the chat tool result,
+  // a response split across one event's multiple data:
+  // lines (legal SSE framing; the spec joins them with
+  // newlines) died the same way, and a notification
+  // event sent before the response (a progress ping) was
+  // taken AS the response and died on a misleading ID
+  // mismatch while the real response sat unread in the
+  // stream. Now each event's data lines join with "\n",
+  // each "{" payload is tried in order, and the first
+  // that parses to a RESPONSE-shaped envelope (carrying
+  // a result, error, or id field) is the response; the
+  // first payload that parses to any object is the
+  // fallback, so exchange's standing jsonrpc / id checks
+  // still judge a stream that carried no response (a
+  // notification-only stream still dies on the ID
+  // mismatch, as before). A payload that does not parse
+  // is passed over only while a later one parses; when
+  // "{" payloads existed but none parsed, the named
+  // not-valid-JSON error below throws - never the
+  // parser's own message, never any body bytes.
+  const payloads:string[]=[];
+  for(const event of raw.split(/\r?\n\r?\n/)){
+   const data=event.split(/\r?\n/).filter(l=>l.startsWith("data:")).map(l=>l.slice(5).trim()).join("\n");
+   if(data)payloads.push(data);
+  }
+  const candidates=payloads.filter(v=>v.startsWith("{"));
+  if(!candidates.length)throw Error("MCP server returned no JSON-RPC event");
+  let firstParsed:unknown;
+  let chosen:unknown;
+  for(const candidate of candidates){
+   let value:unknown;
+   try{value=JSON.parse(candidate);}catch{continue;}
+   if(!value||typeof value!=="object"||Array.isArray(value))continue;
+   if(firstParsed===undefined)firstParsed=value;
+   const env=value as RpcEnvelope&{result?:unknown};
+   if("result" in env||"error" in env||"id" in env){chosen=value;break;}
+  }
+  parsed=chosen??firstParsed;
+  if(parsed===undefined)throw Error("MCP server returned a response that was not valid JSON");
+ }else{
+  try{parsed=JSON.parse(raw);}catch{throw Error("MCP server returned a response that was not valid JSON");}
+ }
  if(!parsed||typeof parsed!=="object"||Array.isArray(parsed))throw Error("Invalid MCP response");
  return parsed as RpcEnvelope;
 }
