@@ -135,6 +135,33 @@ export interface AssembledSse {
   content: string;
   toolCalls: Array<{ id: string; type: "function"; function: { name: string; arguments: string } }>;
   usage: TokenUsage | null;
+  // The first provider error event the stream carried, as a
+  // validated type/code token only ("untyped" when the event
+  // names nothing readable) - never the error's message text,
+  // which is body content and never echoes (this module's
+  // discipline). Null when the stream carried no error event.
+  streamError: string | null;
+}
+
+// An SSE error event is the provider's own failure verdict on
+// the stream (data: {"error": {...}}), sent when a streamed
+// completion fails mid-flight after the HTTP 200 is already
+// out. Only its type/code identifier may leave this function,
+// and only when it is a short plain token; anything else (a
+// sentence in a string error, a nested shape) records as
+// "untyped" - the event's presence is the fact, its text is not.
+function streamErrorToken(json: unknown): string | null {
+  if (!json || typeof json !== "object") return null;
+  const err = (json as { error?: unknown }).error;
+  if (!err) return null;
+  let raw: unknown;
+  if (typeof err === "string") raw = err;
+  else if (typeof err === "object") {
+    const fields = err as { type?: unknown; code?: unknown };
+    raw = typeof fields.type === "string" ? fields.type : fields.code;
+  }
+  if (typeof raw === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(raw)) return raw;
+  return "untyped";
 }
 
 // Fold an OpenAI-compatible SSE body into one completion. Incomplete
@@ -144,11 +171,13 @@ export function assembleSse(raw: string): AssembledSse {
   let content = "";
   const calls: Array<{ id: string; name: string; arguments: string }> = [];
   let usage: TokenUsage | null = null;
+  let streamError: string | null = null;
   for (const event of raw.split(/\n\n/)) {
     const dataLine = event.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trim()).join("");
     if (!dataLine || dataLine === "[DONE]") continue;
     let json: unknown;
     try { json = JSON.parse(dataLine); } catch { continue; }
+    if (streamError === null) streamError = streamErrorToken(json);
     const parsed = parseTokenUsage(json);
     if (parsed) usage = parsed;
     const choice = (json as { choices?: Array<{ delta?: Record<string, unknown>; message?: Record<string, unknown> }> })?.choices?.[0];
@@ -175,6 +204,7 @@ export function assembleSse(raw: string): AssembledSse {
       function: { name: call.name, arguments: call.arguments || "{}" },
     })),
     usage,
+    streamError,
   };
 }
 
@@ -472,6 +502,11 @@ export class OpenAICompatibleProvider implements ModelProvider {
       const raw=Buffer.concat(chunks).toString("utf8");
       if(!raw.trim()||raw.trimStart().startsWith("{"))return;
       const assembled=assembleSse(raw);
+      // Salvage answers a stream that died with no verdict
+      // from the provider. Remains carrying an error event
+      // carry the provider's failure verdict, so their text
+      // is not a turn partial and salvages nothing.
+      if(assembled.streamError)return;
       const visible=stripModelMarkup(assembled.content);
       if(!visible)return;
       if(assembled.toolCalls.length){try{this.onNarration?.(visible);}catch{/* the narration sink never breaks a turn */}}
@@ -501,6 +536,11 @@ export class OpenAICompatibleProvider implements ModelProvider {
     // misnamed a network error) are now MalformedToolCallError
     // rejections in connectorTurnOnce, reported and redrawn on
     // the same budget - see the seam there.
+    // A streamed body carrying a provider error event joins it
+    // too (2026-12-03, hourly run 00:04 EST): the SSE fold used
+    // to skip the event, so a failed stream's text or tool
+    // calls were used as if the completion had succeeded -
+    // see the seam at the fold.
     // Transient provider failures (provider-retry.ts, Dip live
     // defect 2026-11-15: a MiniMax 529 ate the owner's turn on the
     // spot) ride a SEPARATE bounded budget: an HTTP 429 or 5xx is
@@ -606,7 +646,26 @@ export class OpenAICompatibleProvider implements ModelProvider {
       // plain path's (already on the dashboard's known list),
       // "Invalid model response" is byte-identical.
       let parsed:unknown;
-      if(stream&&!rawText.trimStart().startsWith("{"))parsed=payloadFromSse(assembleSse(rawText));
+      if(stream&&!rawText.trimStart().startsWith("{")){
+        const assembled=assembleSse(rawText);
+        // A stream carrying a provider error event is a
+        // failed completion, whatever arrived before the
+        // event (2026-12-03, hourly run 00:04 EST): the
+        // fold used to skip the event as choiceless, so an
+        // error-only stream rode the empty class and
+        // surfaced as a false "Empty model response",
+        // content before the event resolved as the turn's
+        // complete answer, and tool calls before the event
+        // returned for execution - calls from a stream the
+        // provider itself declared failed. The rejection is
+        // the malformed class (nothing has executed, the
+        // redraw is safe, the class is reported and
+        // countable), and its detail names only the
+        // event's validated type/code token, never its
+        // message text.
+        if(assembled.streamError)throw new MalformedToolCallError("Invalid model stream response","the stream carried a provider error event (type "+assembled.streamError+")");
+        parsed=payloadFromSse(assembled);
+      }
       else{try{parsed=JSON.parse(rawText);}catch{throw new MalformedToolCallError("Invalid model JSON response","the response body was not valid JSON ("+Buffer.byteLength(rawText)+" bytes)");}}
       const data=parsed as {choices?:Array<{message?:{content?:unknown;tool_calls?:unknown}}>} | null;
       this.reportUsage(data, model);
