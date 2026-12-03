@@ -141,6 +141,32 @@ export interface AssembledSse {
   // which is body content and never echoes (this module's
   // discipline). Null when the stream carried no error event.
   streamError: string | null;
+  // The first tool-call delta whose PRESENT index was not a
+  // usable join key, as a content-free phrase naming what the
+  // index WAS (a string, negative, fractional, over the fold
+  // bound) - never its value. Null when every present index
+  // was usable. An absent index is not a defect: it keeps the
+  // fold's append fallback.
+  indexError: string | null;
+}
+
+// The fold bound for a tool-call delta's index: the connector
+// path caps a completion at 12 calls, so no legitimate stream
+// ever folds an index anywhere near this. The bound exists so
+// one small event carrying a huge index cannot make the calls
+// array (and the closing filter's walk over it) that long.
+export const SSE_TOOL_CALL_INDEX_MAX = 64;
+
+// A present index is a usable join key only as a non-negative
+// safe integer within the fold bound. Anything else (a string,
+// a negative, a fraction, an unsafe or oversized number) is a
+// payload-shape defect, named here by kind only.
+function toolCallIndexDefect(index: unknown): string | null {
+  if (typeof index !== "number") return "an index that was " + (Array.isArray(index) ? "an array" : typeof index === "string" ? "a string" : typeof index === "boolean" ? "a boolean" : typeof index);
+  if (!Number.isSafeInteger(index)) return "an index that was not an integer";
+  if (index < 0) return "a negative index";
+  if (index > SSE_TOOL_CALL_INDEX_MAX) return "an index over the fold bound of " + SSE_TOOL_CALL_INDEX_MAX;
+  return null;
 }
 
 // An SSE error event is the provider's own failure verdict on
@@ -172,6 +198,7 @@ export function assembleSse(raw: string): AssembledSse {
   const calls: Array<{ id: string; name: string; arguments: string }> = [];
   let usage: TokenUsage | null = null;
   let streamError: string | null = null;
+  let indexError: string | null = null;
   for (const event of raw.split(/\n\n/)) {
     const dataLine = event.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trim()).join("");
     if (!dataLine || dataLine === "[DONE]") continue;
@@ -189,6 +216,24 @@ export function assembleSse(raw: string): AssembledSse {
     for (const call of toolCalls) {
       if (!call || typeof call !== "object") continue;
       const row = call as { index?: unknown; id?: unknown; function?: { name?: unknown; arguments?: unknown } };
+      // A present index is the join key, and it is validated
+      // before it touches the array (2026-12-03, hourly run
+      // 01:04 EST): unvalidated, a negative or fractional
+      // index became an array property the closing filter
+      // never sees (the call silently dropped), a string
+      // index fell through to the append fallback on EVERY
+      // delta (one call's fragments split into separate
+      // calls), and a huge index made the array that long
+      // (the filter walked a sparse 200M array for 7.5s in
+      // the pre-build proof, from a body of a few hundred
+      // bytes). The first defect is recorded by kind and
+      // the entry skipped; an absent index keeps the
+      // append fallback, which single-call streams that
+      // omit the index legitimately ride.
+      if (row.index !== undefined) {
+        const defect = toolCallIndexDefect(row.index);
+        if (defect) { if (indexError === null) indexError = defect; continue; }
+      }
       const index = typeof row.index === "number" ? row.index : calls.length;
       if (!calls[index]) calls[index] = { id: "", name: "", arguments: "" };
       if (typeof row.id === "string") calls[index].id = row.id;
@@ -205,6 +250,7 @@ export function assembleSse(raw: string): AssembledSse {
     })),
     usage,
     streamError,
+    indexError,
   };
 }
 
@@ -507,6 +553,11 @@ export class OpenAICompatibleProvider implements ModelProvider {
       // carry the provider's failure verdict, so their text
       // is not a turn partial and salvages nothing.
       if(assembled.streamError)return;
+      // Remains carrying an index defect are likewise
+      // unusable: salvage routes on toolCalls.length, and
+      // a misjoined fold makes that count unreliable, so
+      // narration could be misrouted as an answer.
+      if(assembled.indexError)return;
       const visible=stripModelMarkup(assembled.content);
       if(!visible)return;
       if(assembled.toolCalls.length){try{this.onNarration?.(visible);}catch{/* the narration sink never breaks a turn */}}
@@ -664,6 +715,18 @@ export class OpenAICompatibleProvider implements ModelProvider {
         // event's validated type/code token, never its
         // message text.
         if(assembled.streamError)throw new MalformedToolCallError("Invalid model stream response","the stream carried a provider error event (type "+assembled.streamError+")");
+        // A tool-call delta whose present index was not a
+        // usable join key is a failed completion too
+        // (2026-12-03, hourly run 01:04 EST): unvalidated,
+        // the fold silently dropped the call (negative or
+        // fractional index), split it into fragments
+        // (string index), or stalled on it (huge index).
+        // The rejection is the malformed class, on the
+        // same counter discipline as the error event
+        // above, and its detail names only what the index
+        // WAS - so no fragment of a misjoined call ever
+        // executes and the redraw is safe.
+        if(assembled.indexError)throw new MalformedToolCallError("Invalid model stream response","the stream carried a tool call delta with "+assembled.indexError);
         parsed=payloadFromSse(assembled);
       }
       else{try{parsed=JSON.parse(rawText);}catch{throw new MalformedToolCallError("Invalid model JSON response","the response body was not valid JSON ("+Buffer.byteLength(rawText)+" bytes)");}}
