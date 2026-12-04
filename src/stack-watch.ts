@@ -94,8 +94,8 @@ export function unwrapToolResult(raw: unknown): Record<string, unknown> {
 }
 
 function asCount(value: unknown, field: string): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error("stack_health is missing a usable " + field);
-  return Math.floor(value);
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new Error("stack_health is missing a usable " + field);
+  return value;
 }
 
 export interface StackHealthFacts {
@@ -120,11 +120,14 @@ export function parseStackHealth(raw: unknown): StackHealthFacts {
   const rawVerdicts = result.candidate_verdicts;
   if (!Array.isArray(rawVerdicts) || !rawVerdicts.length) throw new Error("stack_health returned no candidate verdicts");
   const verdicts = rawVerdicts.map(v => {
+    if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("stack_health returned a verdict row that is not an object");
     const row = v as Record<string, unknown>;
     if (typeof row.verdict !== "string" || !row.verdict) throw new Error("stack_health returned a verdict without a name");
     return { verdict: row.verdict, n: asCount(row.n, "verdict count") };
   });
-  const paperSetupsTotal = typeof t.paper_setups_count === "number" && Number.isFinite(t.paper_setups_count) ? Math.floor(t.paper_setups_count) : null;
+  const paperSetupsTotal = t.paper_setups_count === undefined || t.paper_setups_count === null
+    ? null
+    : asCount(t.paper_setups_count, "paper_setups_count");
   return { candidatesTotal, candidatesNewest, verdicts, paperSetupsTotal };
 }
 
@@ -135,8 +138,11 @@ export interface EnteredCount { count: number; exact: boolean }
  *  a short page is exact; a full page is a floor at the cap. */
 export function countEnteredSetups(raw: unknown): EnteredCount {
   const result = unwrapToolResult(raw);
-  if (typeof result.total === "number" && Number.isFinite(result.total) && result.total >= 0) {
-    return { count: Math.floor(result.total), exact: true };
+  if (result.total !== undefined && result.total !== null) {
+    if (typeof result.total !== "number" || !Number.isSafeInteger(result.total) || result.total < 0) {
+      throw new Error("paper_setups returned an unusable total");
+    }
+    return { count: result.total, exact: true };
   }
   const rows = result.paper_setups;
   if (!Array.isArray(rows)) throw new Error("paper_setups returned no setups array");
