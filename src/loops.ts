@@ -196,18 +196,49 @@ function rowToLoop(data: string): OpenLoop | null {
 function storeExists(root: string): boolean {
   return existsSync(loopsDbFile(root)) || existsSync(loopsFile(root));
 }
+// The readers grade the fields they compare (gap found
+// 2026-12-04, hourly run 15:04 EST): rowToLoop casts the
+// stored JSON straight to OpenLoop, so a stored row whose
+// profile is not a string, whose status is not "open" or
+// "closed", or whose dueAt is not a string used to fold
+// silently at the comparison - a profile-filtered list read
+// it as that profile holding no loops, a status-filtered
+// read counted it as not-open, and dueLoops read it as
+// never due, so a loop whose answer was past due never came
+// up for its second answer and no surface said why. A
+// present, non-null field of the wrong shape now dies on a
+// named plain Error (the shape only, never the question,
+// answer, or watchFor); an absent field keeps its standing
+// read (a missing profile or status simply misses the
+// filter, a missing dueAt is never due). The grade runs
+// outside the store-touch try on purpose: a shape failure
+// is not a store failure and ledgers no loop-store-failed
+// line - the caller that acts on the read ledgers it
+// (recall's fail-loops guard, the heartbeat tick's stage
+// guard), and a read that only reports (the dashboard
+// status) degrades to zero instead of taking its payload
+// down. rowToLoop itself stays forgiving: a row that does
+// not parse as JSON still reads as no loop, the standing
+// torn-row shape.
+function gradeLoopFilterField(l: OpenLoop, filter: { profile?: string; status?: "open" | "closed" }): void {
+  if (filter.profile !== undefined && l.profile !== undefined && l.profile !== null && typeof l.profile !== "string") throw new Error("Open loop profile is not a string");
+  if (filter.status !== undefined && l.status !== undefined && l.status !== null && l.status !== "open" && l.status !== "closed") throw new Error("Open loop status is not \"open\" or \"closed\"");
+}
 export function listLoops(root: string, filter?: { profile?: string; status?: "open" | "closed" }): OpenLoop[] {
   if (!storeExists(root)) return [];
   const db = openLoopsGuarded(root, "read");
+  let rows: Array<{ data: string }>;
   try {
-    const rows = db.prepare("SELECT data FROM open_loops ORDER BY rowid").all() as Array<{ data: string }>;
-    const items: OpenLoop[] = [];
-    for (const row of rows) { const loop = rowToLoop(row.data); if (loop) items.push(loop); }
-    return items.filter(l =>
-      (filter?.profile === undefined || l.profile === filter.profile) &&
-      (filter?.status === undefined || l.status === filter.status));
+    rows = db.prepare("SELECT data FROM open_loops ORDER BY rowid").all() as Array<{ data: string }>;
   } catch (error) { failLoopStore(root, "read", error); }
   finally { db.close(); }
+  const items: OpenLoop[] = [];
+  for (const row of rows) { const loop = rowToLoop(row.data); if (loop) items.push(loop); }
+  return items.filter(l => {
+    gradeLoopFilterField(l, filter ?? {});
+    return (filter?.profile === undefined || l.profile === filter.profile) &&
+      (filter?.status === undefined || l.status === filter.status);
+  });
 }
 export function getOpenLoop(root: string, id: string): OpenLoop | null {
   if (!storeExists(root)) return null;
@@ -461,7 +492,19 @@ export function adoptLoopChat(root: string, id: string, chatId: string): OpenLoo
 }
 
 export function dueLoops(root: string, now: Date = new Date()): OpenLoop[] {
-  return listLoops(root, { status: "open" }).filter(l => l.dueAt <= now.toISOString());
+  // The dueAt grade rides the same gap (2026-12-04, hourly
+  // run 15:04 EST): dueAt is the field this comparison keys
+  // on, and a present, non-null dueAt that is not a string
+  // used to fold as never due (a number against an ISO string
+  // compares false), so the loop never came up for revisit
+  // and no surface said why. It dies on the same named
+  // message recall's loopLine uses for this field, so one
+  // field has one vocabulary everywhere it is graded; an
+  // absent or null dueAt keeps its standing never-due read.
+  return listLoops(root, { status: "open" }).filter(l => {
+    if (l.dueAt !== undefined && l.dueAt !== null && typeof l.dueAt !== "string") throw new Error("Open loop dueAt is not a string");
+    return l.dueAt <= now.toISOString();
+  });
 }
 
 export function openLoopCount(root: string): number {

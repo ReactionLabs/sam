@@ -128,6 +128,17 @@ export function buildStatusPayload(root: string, opts: StatusBuildOptions = {}) 
   const jobs = heartbeatJobs(root);
   const people = minis(root);
   const activityLimit = opts.activityLimit ?? 30;
+  // The open-loop counts ride the status payload for the
+  // dashboard loops panel. A misshapen stored loop dies
+  // named at the reader (loops.ts, 2026-12-04 hourly run
+  // 15:04 EST), so a corrupt row degrades the counts to zero
+  // here instead of taking the whole status payload down
+  // with it - the artifacts precedent above; the shape
+  // failure is ledgered where the read is acted on (the
+  // heartbeat tick's stage guard, recall's section guard),
+  // not by this reporting read.
+  let loops = { open: 0, due: 0 };
+  try { loops = { open: openLoopCount(root), due: dueLoops(root).length }; } catch { /* graded at the reader, ledgered by the tick / recall guards */ }
   const payload = {
     ok: true,
     buildId: dashboardBuildId,
@@ -241,7 +252,7 @@ export function buildStatusPayload(root: string, opts: StatusBuildOptions = {}) 
     goldfish: (() => { const g = goldfishStatus(root); return { state: g.state, verdict: g.latest?.verdict ?? null, uncoveredChanges: g.uncoveredChanges }; })(),
     sessionCaps: (() => { const caps = sessionCaps(); return { maxTurns: caps.maxTurns, maxTokens: caps.maxTokens, cappedToday: sessionUsageToday(root).filter(s => s.capped).map(s => s.chatId) }; })(),
     rateLimit: rateLimitStatus(root),
-    loops: { open: openLoopCount(root), due: dueLoops(root).length },
+    loops,
     deliveries: (() => { const recent = readDeliveryLedger(root, 500); return { delivered: recent.filter(e => e.deliver).length, suppressed: recent.filter(e => !e.deliver).length }; })(),
   };
   // The Claudia Mission Status wall (Dip ruling 2026-11-19):
