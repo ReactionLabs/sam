@@ -115,6 +115,25 @@ function storeFromResponse(body: TokenResponse, previousRefresh: string | null, 
   const rawExpires: unknown = body.expires_in;
   if (rawExpires !== undefined && rawExpires !== null && (typeof rawExpires !== "number" || !Number.isFinite(rawExpires)))
     throw new Error("Codex token endpoint returned an invalid response");
+  // The expires_in VALUE is graded too (hourly run
+  // 2026-12-04 09:04 EST): the 03:04 grading stopped at a
+  // finite number, while the stored credential keys on the
+  // value itself - the stored expiresAt is now + expires_in
+  // seconds, the expiry the refresh clock reads. An
+  // expires_in carried as 40.9 or 0.5 was stored as that
+  // fractional lifetime, and one carried as
+  // 9007199254740993 or 1e13 died on a raw RangeError
+  // ("Invalid time value") out of Date.toISOString instead
+  // of the named error. A present, non-null expires_in
+  // that is positive must now be a safe integer whose
+  // computed expiry is a representable date, under the
+  // same named error, thrown before any token file is
+  // written. Non-positive values keep their standing read
+  // (the 3600 default below), and absent or null keep it
+  // too.
+  if (typeof rawExpires === "number" && rawExpires > 0
+    && (!Number.isSafeInteger(rawExpires) || Math.abs(now + rawExpires * 1000) > 8_640_000_000_000_000))
+    throw new Error("Codex token endpoint returned an invalid response");
   if (!body.access_token || typeof body.access_token !== "string") throw new Error("Codex token response had no access token");
   const refresh = body.refresh_token || previousRefresh;
   if (!refresh) throw new Error("Codex token response had no refresh token");
