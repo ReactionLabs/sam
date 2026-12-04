@@ -333,28 +333,86 @@ export function addScheduledJob(root:string,input:{name:string;profile:string;sc
  if(!prompt.trim()||prompt.length>2000)throw Error("Invalid heartbeat prompt");
  return createJob(root,{name:input.name,minutes:compiled.minutes??0,profile:input.profile,prompt:prompt.trim(),channelId:input.channelId??null,cron:compiled.cron,schedule:input.schedule.trim(),timezone,onceAt:compiled.onceAt});
 }
+// Due-computation shape grading (gap found 2026-12-04, hourly
+// run 18:04 EST, proven in this run's research): heartbeatJobs
+// casts each stored row's JSON straight to HeartbeatJob and the
+// tick keys its due decision on those fields with no grade, so a
+// hand edit, migration, or corrupt row folded silently - enabled
+// carried as the string "false" is truthy so a disabled job ran,
+// minutes "abc" read an Invalid Date so the job never ran,
+// minutes null read a 0 interval so the job ran every tick,
+// lastRun 42 parsed as the year 2042, cron 42 threw raw out of
+// parseCron, onceAt 42 read as 1970 so a one-shot fired at once,
+// and the CLI next door died raw on the Invalid Date. Each field
+// the due computation keys on now dies on a named plain Error,
+// the shape only, never the prompt: the job itself must be an
+// object; enabled, when present and non-null, a boolean
+// (absent/null keeps the standing not-due read); a date field,
+// when present and non-null, a string parsing to a valid date;
+// cron/timezone, when present and non-null, strings; minutes,
+// on the interval path only, a finite non-negative number
+// (absent/null dies there - minutes is required on that path;
+// cron/one-shot jobs never key on it). A date field carried as
+// "" is not a valid date and dies; onceAt/cron/timezone carried
+// as "" keep their standing falsy read (not a one-shot, not a
+// cron job, the default timezone). The tick guards the per-job
+// due check, so one misshapen row fails only its own job
+// (heartbeat-failed) instead of wedging the jobs stage.
+function heartbeatJobDateField(value:unknown,field:string):void{
+ if(value===undefined||value===null)return;
+ if(typeof value!=="string"||Number.isNaN(Date.parse(value)))throw Error("Heartbeat job "+field+" is not a valid date");
+}
+function assertHeartbeatJobRecord(job:unknown):asserts job is HeartbeatJob{
+ if(!job||typeof job!=="object")throw Error("Heartbeat job is not an object");
+}
+/** The shape-only name a due-check failure line carries when
+ *  the stored job's own name is not a string (the 17:04
+ *  loopQuestionText precedent: the reporting surface degrades
+ *  instead of taking the failure line down with it). */
+export function heartbeatJobFailureName(job:unknown):string{
+ if(job&&typeof job==="object"&&typeof (job as {name?:unknown}).name==="string")return (job as {name:string}).name;
+ return "(job name is not a string)";
+}
+/** The actor a due-check failure line carries: the stored
+ *  job's profile when it is a usable string, else sam (the
+ *  turn-failure seam's best-effort actor resolution). */
+export function heartbeatJobFailureActor(job:unknown):string{
+ if(job&&typeof job==="object"&&typeof (job as {profile?:unknown}).profile==="string"&&(job as {profile:string}).profile)return (job as {profile:string}).profile;
+ return "sam";
+}
 // When a job next fires: interval jobs keep the legacy arithmetic
 // (last run + interval, due now if never run); cron jobs fire at
 // the next wall-clock match after their last run (or creation)
 // in their own timezone.
 export function jobNextRun(job:HeartbeatJob,from:Date=new Date()):Date|null{
+ assertHeartbeatJobRecord(job);
+ heartbeatJobDateField(job.lastRun,"lastRun");
  // A one-shot fires at its stored instant, once: before it, that
  // instant; after it has run, never again (the running tick also
  // removes the job - this guard is the belt to that brace).
  if(job.onceAt){
+  heartbeatJobDateField(job.onceAt,"onceAt");
   if(job.lastRun)return null;
   return new Date(job.onceAt);
  }
  if(job.cron){
-  const anchor=job.lastRun?Date.parse(job.lastRun):(job.createdAt?Date.parse(job.createdAt):from.getTime());
+  if(typeof job.cron!=="string")throw Error("Heartbeat job cron is not a string");
+  if(job.timezone!==undefined&&job.timezone!==null&&typeof job.timezone!=="string")throw Error("Heartbeat job timezone is not a string");
+  let anchor:number;
+  if(job.lastRun)anchor=Date.parse(job.lastRun);
+  else if(job.createdAt){heartbeatJobDateField(job.createdAt,"createdAt");anchor=Date.parse(job.createdAt);}
+  else anchor=from.getTime();
   const next=nextCronRun(job.cron,job.timezone??"UTC",new Date(anchor));
   if(!next)return null;
   return next.getTime()<=from.getTime()?from:next;
  }
  if(!job.lastRun)return from;
+ if(typeof job.minutes!=="number"||!Number.isFinite(job.minutes)||job.minutes<0)throw Error("Heartbeat job minutes is not a non-negative number");
  return new Date(Date.parse(job.lastRun)+job.minutes*60000);
 }
 export function jobDue(job:HeartbeatJob,now:Date=new Date()):boolean{
+ assertHeartbeatJobRecord(job);
+ if(job.enabled!==undefined&&job.enabled!==null&&typeof job.enabled!=="boolean")throw Error("Heartbeat job enabled is not a boolean");
  if(!job.enabled)return false;
  const next=jobNextRun(job,now);
  return next!==null&&next.getTime()<=now.getTime();
@@ -1482,7 +1540,29 @@ export async function runHeartbeat(root:string,deps:HeartbeatDeps):Promise<{cons
   recordActivity(root,job.profile,"heartbeat-retired",heartbeatRetiredLedgerSummary(job.name));
  };
  for(const job of jobs){
-  if(!jobDue(job,now))continue;
+  // Due-check shape grading (gap found 2026-12-04, hourly run
+  // 18:04 EST): the due check used to ride bare at the top of
+  // this loop, so one misshapen stored job (a non-string cron,
+  // a non-boolean enabled) threw out of jobDue and the
+  // guardTickStage "jobs" catch killed the whole stage - every
+  // due job behind it skipped for the tick, the ledger holding
+  // only tick-failed. A grade failure now ledgers ONE
+  // heartbeat-failed line for that job alone (the turn-failure
+  // path's records, job-failed in heartbeats.jsonl beside it)
+  // and moves on: the job did not run, so its lastRun does not
+  // advance and a one-shot that never fired is not retired -
+  // the next tick complains again until the row is fixed.
+  let due:boolean;
+  try{due=jobDue(job,now);}
+  catch(e){
+   const actor=heartbeatJobFailureActor(job);
+   const name=heartbeatJobFailureName(job);
+   failed.push(name);
+   appendLog(root,{type:"job-failed",name,profile:actor,reason:heartbeatFailureReason(e)});
+   recordActivity(root,actor,"heartbeat-failed",heartbeatFailedSummary(name,e));
+   continue;
+  }
+  if(!due)continue;
   const isScript=job.mode==="script";
   let reply:string;
   if(isScript){
