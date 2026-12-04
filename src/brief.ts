@@ -50,31 +50,54 @@ const MAX_SECTION_ITEMS = 5;
 export interface BriefSection { name: string; state: "ok" | "empty" | "unavailable"; lines: string[] }
 export interface BriefResult { at: string; text: string; sections: BriefSection[] }
 
+/** The named error for a sense reply SAM cannot read: the
+ *  payload is data, so no byte of it ever enters the message. */
+const SENSE_INVALID_RESPONSE = "Sense returned an invalid response";
+
 /** One reader-output item -> one plain line. The reader's JSON
  *  shape is its own; the brief picks the fields a person scans
  *  (a title-ish field, a time-ish field, a sender) and never
- *  carries the raw payload. Non-object items pass as text. */
+ *  carries the raw payload. A string item is a plain line. An
+ *  object item's picked fields are graded (hourly run
+ *  2026-12-04 12:04 EST): a present, non-null title / sender
+ *  that is not a string, a present, non-null time that is
+ *  neither a string nor a time object carrying a string
+ *  dateTime / date / time, and a present, non-null nested
+ *  dateTime / date / time that is not a string all die on
+ *  the named error instead of silently dropping the field -
+ *  a page of only misshapen items used to read as an empty
+ *  morning. The nested-object descent applies to the time
+ *  pick only: a title or sender carried as an object is a
+ *  misshapen field, not a time object wearing the wrong
+ *  key. Absent or null fields keep their standing reads (a
+ *  sparse item still yields no line for that field, and an
+ *  item with no picked field still yields no line at all). */
 function itemLine(item: unknown): string | null {
   if (typeof item === "string") return item.trim() ? item.trim().slice(0, 120) : null;
-  if (!item || typeof item !== "object") return null;
+  if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(SENSE_INVALID_RESPONSE);
   const rec = item as Record<string, unknown>;
-  const pick = (...keys: string[]): string | null => {
+  const pick = (keys: string[], nestedTime: boolean): string | null => {
     for (const k of keys) {
       const v = rec[k];
-      if (typeof v === "string" && v.trim()) return v.trim();
-      if (v && typeof v === "object") {
+      if (v === undefined || v === null) continue;
+      if (typeof v === "string") { if (v.trim()) return v.trim(); continue; }
+      if (nestedTime && v && typeof v === "object" && !Array.isArray(v)) {
         const nested = v as Record<string, unknown>;
         for (const nk of ["dateTime", "date", "time"]) {
           const nv = nested[nk];
-          if (typeof nv === "string" && nv.trim()) return nv.trim();
+          if (nv === undefined || nv === null) continue;
+          if (typeof nv !== "string") throw new Error(SENSE_INVALID_RESPONSE);
+          if (nv.trim()) return nv.trim();
         }
+        continue;
       }
+      throw new Error(SENSE_INVALID_RESPONSE);
     }
     return null;
   };
-  const title = pick("summary", "title", "subject", "name");
-  const when = pick("start", "dateTime", "when", "time");
-  const from = pick("from", "sender", "organizer");
+  const title = pick(["summary", "title", "subject", "name"], false);
+  const when = pick(["start", "dateTime", "when", "time"], true);
+  const from = pick(["from", "sender", "organizer"], false);
   const parts = [when, from, title].filter((p): p is string => !!p);
   if (!parts.length) return null;
   return parts.join(" - ").slice(0, 120);
@@ -82,22 +105,33 @@ function itemLine(item: unknown): string | null {
 
 /** Reader output -> at most MAX_SECTION_ITEMS lines plus a
  *  "and N more" tail. JSON arrays are itemized; anything else is
- *  carried as plain text lines (the output is data, capped). */
+ *  carried as plain text lines (the output is data, capped). The
+ *  items envelope is graded too (hourly run 2026-12-04 12:04
+ *  EST): a present, non-null `items` that is not an array used
+ *  to fall through to text lines and render as raw JSON - a
+ *  misshapen envelope read as content. Absent or null `items`
+ *  keeps the standing text-lines read, and a JSON value with
+ *  no `items` field still reads as text lines. The parse
+ *  itself stays forgiving: only a parsed body is graded, so
+ *  a non-JSON output still reads as plain text lines. */
 export function senseItemLines(output: string): { lines: string[]; total: number } {
   const raw = (output ?? "").trim();
   if (!raw) return { lines: [], total: 0 };
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    const arr = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === "object" && Array.isArray((parsed as Record<string, unknown>).items) ? (parsed as Record<string, unknown>).items as unknown[] : null);
-    if (arr) {
+  let parsed: unknown;
+  let isJson = false;
+  try { parsed = JSON.parse(raw); isJson = true; } catch { /* not JSON: fall through to text lines */ }
+  if (isJson) {
+    const items = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>).items : undefined);
+    if (items !== undefined && items !== null && !Array.isArray(items)) throw new Error(SENSE_INVALID_RESPONSE);
+    if (Array.isArray(items)) {
       const lines: string[] = [];
-      for (const item of arr) { const line = itemLine(item); if (line) lines.push(line); }
+      for (const item of items) { const line = itemLine(item); if (line) lines.push(line); }
       const total = lines.length;
       const shown = lines.slice(0, MAX_SECTION_ITEMS);
       if (total > shown.length) shown.push("and " + String(total - shown.length) + " more");
       return { lines: shown, total };
     }
-  } catch { /* not JSON: fall through to text lines */ }
+  }
   const lines = raw.split("\n").map(l => l.trim()).filter(Boolean).map(l => l.slice(0, 120));
   const total = lines.length;
   const shown = lines.slice(0, MAX_SECTION_ITEMS);
@@ -113,7 +147,22 @@ function senseSection(name: string, result: SenseResult, emptyLine: string): Bri
       : "Not readable this time: " + reason.split(". ")[0].slice(0, 160) + ".";
     return { name, state: "unavailable", lines: [line] };
   }
-  const { lines, total } = senseItemLines(result.output);
+  // A sense reply SAM cannot read is an unavailable section,
+  // never an empty one (hourly run 2026-12-04 12:04 EST): the
+  // brief still assembles, the section says so in one line,
+  // and the ledger records it unavailable - the misshapen
+  // payload is visible, never "Nothing on today's calendar."
+  // for a day the sense actually answered.
+  let read: { lines: string[]; total: number };
+  try {
+    read = senseItemLines(result.output);
+  } catch (error) {
+    if (error instanceof Error && error.message === SENSE_INVALID_RESPONSE) {
+      return { name, state: "unavailable", lines: ["Not readable this time: the sense returned an unreadable reply."] };
+    }
+    throw error;
+  }
+  const { lines, total } = read;
   if (!total) return { name, state: "empty", lines: [emptyLine] };
   return { name, state: "ok", lines };
 }
