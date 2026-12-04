@@ -117,6 +117,30 @@ export function parseTokenUsage(payload: unknown): TokenUsage | null {
   const usage = (payload as { usage?: unknown }).usage;
   if (!usage || typeof usage !== "object") return null;
   const u = usage as Record<string, unknown>;
+  // Every recognized count key this reader keys on is
+  // graded (2026-12-03, hourly run 23:04 EST): pick() used
+  // to skip any count that was not a non-negative safe
+  // integer and fall through to the next alias, and the
+  // total fell back to a computed sum, so a prompt_tokens
+  // carried as the string "5000" beside a real completion
+  // count recorded prompt 0 and an invented total, a
+  // misshapen prompt_tokens beside a valid input_tokens
+  // silently substituted the alias, and a string
+  // total_tokens was silently replaced by the sum - the
+  // accounting sink recorded figures the provider never
+  // stated. A present, non-null recognized count that is
+  // not a non-negative safe integer now makes the whole
+  // usage unreadable: the reader returns null (its
+  // standing "no usage" read), so a misshapen usage
+  // records NO accounting line instead of a false one.
+  // The disposition is absence, never a throw - usage is
+  // best-effort accounting on every path and never breaks
+  // a turn. Absent and null counts keep reading as absent,
+  // and unrecognized keys are not this reader's fields.
+  for (const key of ["prompt_tokens", "promptTokens", "input_tokens", "inputTokens", "completion_tokens", "completionTokens", "output_tokens", "outputTokens", "total_tokens", "totalTokens"]) {
+    const value = u[key];
+    if (value !== undefined && value !== null && !(typeof value === "number" && Number.isSafeInteger(value) && value >= 0)) return null;
+  }
   const pick = (...keys: string[]): number | null => {
     for (const key of keys) {
       const value = u[key];
