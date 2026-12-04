@@ -71,3 +71,70 @@ test("the legitimate shapes stay legitimate: results read back, empty results an
   assert.deepEqual(await searchWeb("query", "k", fake(JSON.stringify({ web: { results: [] } }))), []);
   assert.deepEqual(await searchWeb("query", "k", fake(JSON.stringify({ query: { original: "query" } }))), []);
 });
+
+// The item FIELDS this reader keys on (2026-12-04, hourly run
+// 11:04 EST): the envelope grading above never looked inside
+// an item, so a title, url, or description carried as a number,
+// object, or boolean silently dropped that item, and a page of
+// only misshapen items resolved [] exactly like a search that
+// found nothing - the research exchange puts the returned
+// evidence straight into the researcher's prompt, so a dropped
+// item is evidence the researcher never sees. A present,
+// non-null field of the wrong type now dies on the standing
+// named error. Absent or null fields keep their standing drop,
+// and a string url that fails the https filter keeps its
+// standing drop.
+test("a result item with a present non-string title, url, or description throws the invalid-response error", async () => {
+  const bad = (item: unknown) => fake(JSON.stringify({ web: { results: [item] } }));
+  await assert.rejects(
+    () => searchWeb("query", "k", bad({ title: 42, url: "https://example.com/a", description: "d" })),
+    /Web search returned an invalid response/,
+  );
+  await assert.rejects(
+    () => searchWeb("query", "k", bad({ title: "t", url: { href: "https://example.com/a" }, description: "d" })),
+    /Web search returned an invalid response/,
+  );
+  await assert.rejects(
+    () => searchWeb("query", "k", bad({ title: "t", url: "https://example.com/a", description: 7 })),
+    /Web search returned an invalid response/,
+  );
+  await assert.rejects(
+    () => searchWeb("query", "k", bad({ title: true, url: "https://example.com/a", description: "d" })),
+    /Web search returned an invalid response/,
+  );
+});
+
+test("a results array of only misshapen items throws instead of resolving as no results", async () => {
+  await assert.rejects(
+    () => searchWeb("query", "k", fake(JSON.stringify({ web: { results: [
+      { title: 42, url: "https://example.com/a", description: "d" },
+      { title: "t", url: 9, description: "d" },
+    ] } }))),
+    /Web search returned an invalid response/,
+  );
+});
+
+test("a non-object results entry throws the invalid-response error", async () => {
+  await assert.rejects(
+    () => searchWeb("query", "k", fake(JSON.stringify({ web: { results: ["nope"] } }))),
+    /Web search returned an invalid response/,
+  );
+  await assert.rejects(
+    () => searchWeb("query", "k", fake(JSON.stringify({ web: { results: [null] } }))),
+    /Web search returned an invalid response/,
+  );
+});
+
+test("sparse items keep their standing drop and a string url still rides the https filter", async () => {
+  const sparse = await searchWeb("query", "k", fake(JSON.stringify({ web: { results: [
+    { title: "No desc", url: "https://example.com/a" },
+    { title: "Null desc", url: "https://example.com/b", description: null },
+    { title: "Good", url: "https://example.com/c", description: "d" },
+  ] } })));
+  assert.deepEqual(sparse.map((x) => x.title), ["Good"]);
+  const http = await searchWeb("query", "k", fake(JSON.stringify({ web: { results: [
+    { title: "Unsafe", url: "http://example.com", description: "d" },
+  ] } })));
+  assert.deepEqual(http, []);
+});
+

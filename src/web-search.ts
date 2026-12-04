@@ -43,8 +43,33 @@ export async function searchWeb(query:string,apiKey:string,fetcher:typeof fetch=
   if(items!==undefined&&!Array.isArray(items))throw new Error("Web search returned an invalid response");
   if(!Array.isArray(items))return [];
   return items.slice(0,5).flatMap((item:unknown)=>{
-   if(!item||typeof item!=="object")return [];
+   // A non-object entry is misshapen too, not an empty
+   // result: a results array of bare strings resolved []
+   // exactly like a search that found nothing.
+   if(!item||typeof item!=="object"||Array.isArray(item))throw new Error("Web search returned an invalid response");
    const v=item as Record<string,unknown>;
+   // The item FIELDS this reader keys on are graded too
+   // (hourly run 2026-12-04 11:04 EST): the 08:04 grading
+   // stopped at the envelope, while the flatMap below
+   // silently dropped any item whose title, url, or
+   // description was not a string - a numeric title, an
+   // object url, and a numeric description each vanished
+   // with no signal, and a page of only misshapen items
+   // resolved [] exactly like a search that found
+   // nothing, the same false-empty class the envelope
+   // run fixed, one level down. The research exchange
+   // puts the returned evidence straight into the
+   // researcher's prompt, so a dropped item is evidence
+   // the researcher never sees. A present, non-null
+   // title / url / description that is not a string now
+   // dies on the standing named error (no payload
+   // bytes). Absent or null fields keep their standing
+   // drop, and a string url that fails the https / parse
+   // filter keeps its standing drop - that is the
+   // security filter on a well-typed value, not a fold.
+   for(const field of ["title","url","description"] as const){
+    if(v[field]!==undefined&&v[field]!==null&&typeof v[field]!=="string")throw new Error("Web search returned an invalid response");
+   }
    if(typeof v.title!=="string"||typeof v.url!=="string"||typeof v.description!=="string")return [];
    let target:URL;try{target=new URL(v.url);}catch{return [];}
    if(target.protocol!=="https:"||target.username||target.password)return [];
