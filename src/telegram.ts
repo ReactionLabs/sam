@@ -375,6 +375,31 @@ export class DashboardSamClient implements SamClient {
    if(!status||typeof status!=="object"||Array.isArray(status))throw Error("SAM dashboard returned an invalid response");
    const chats=(status as {chats?:unknown}).chats;
    if(!Array.isArray(chats)||chats.some(c=>!c||typeof c!=="object"||Array.isArray(c)))throw Error("SAM dashboard returned an invalid response");
+   // Grade the entry fields the reuse verdict keys on
+   // (hourly run 2026-12-04 05:04 EST): the 13:04 grading
+   // stopped at entry object-ness and the found entry's
+   // id, while the find below compares each entry's
+   // title and agent_name against the requested title
+   // and profile - a title carried as a number or an
+   // object, or an agent_name carried as a number, an
+   // object, or a boolean, beside an otherwise matching
+   // entry all silently failed the comparison and
+   // resolved by creating a duplicate chat, a misshapen
+   // status read as "no existing chat", the pile-up
+   // this method exists to prevent. Every entry's
+   // title, when present and non-null, must now be a
+   // string, and every entry's agent_name, when present
+   // and non-null, must be a string, else the standing
+   // named error with no create attempted. Absent or
+   // null fields keep their standing reads (an absent
+   // or null title simply cannot match; an absent
+   // agent_name reads as the core profile through the
+   // ?? null below, exactly as before).
+   const entries=chats as Array<{title?:unknown;agent_name?:unknown}>;
+   for(const entry of entries){
+    if(entry.title!==undefined&&entry.title!==null&&typeof entry.title!=="string")throw Error("SAM dashboard returned an invalid response");
+    if(entry.agent_name!==undefined&&entry.agent_name!==null&&typeof entry.agent_name!=="string")throw Error("SAM dashboard returned an invalid response");
+   }
    const list=chats as Array<{id?:unknown;title?:unknown;agent_name?:unknown}>;
    const found=list.find(c=>c.title===title&&(c.agent_name??null)===(profile==="sam"?null:profile));
    if(found){
