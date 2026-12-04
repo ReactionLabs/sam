@@ -54,12 +54,47 @@ export interface LoopRevisitResult {
 
 const MAX_PER_TICK = 3;
 
+// The revisit builders grade the stored fields they key on
+// (gap found 2026-12-04, hourly run 17:04 EST): the title
+// builder sliced a non-string question with a raw TypeError,
+// the prompt builder threw raw on a non-string answer and
+// silently folded a non-string question or watchFor into the
+// prompt text ("Question: 42"), and the reply parser threw
+// raw on a non-string prior answer on its P3 fallback path.
+// The messages reuse recall's loopLine vocabulary for the
+// same fields, so one field has one vocabulary everywhere
+// it is graded; any non-string including absent/null dies,
+// the loopLine strictness for these required fields.
+function gradeLoopRevisitField(value: unknown, message: string): asserts value is string {
+  if (typeof value !== "string") throw new Error(message);
+}
+
+// The ledger writers render a non-string question as a
+// shape-only marker instead of slicing it (same gap): all
+// five writers slice the question, so a misshapen question
+// threw raw inside the very line that was supposed to
+// record the failure - the catch path's loop-failed line
+// never landed, the fence path's loop-closed line never
+// landed, and the loops stage died with the remaining due
+// loops unchecked. The ledger line is the reporting
+// surface (the 15:04 status.ts precedent: degrade it
+// instead of taking it down); the marker carries no record
+// content, the reason slice still carries the named cause,
+// and every scorecard parser still matches.
+function loopQuestionText(question: unknown): string {
+  return typeof question === "string" ? question : "(question is not a string)";
+}
+
 export function loopCheckChatTitle(loop: OpenLoop): string {
+  gradeLoopRevisitField(loop.question, "Open loop question is not a string");
   const q = loop.question.replace(/\s+/g, " ").trim();
   return ("Loop · " + (q.length > 60 ? q.slice(0, 57) + "..." : q)).slice(0, 120);
 }
 
 export function revisitPrompt(loop: OpenLoop): string {
+  gradeLoopRevisitField(loop.question, "Open loop question is not a string");
+  gradeLoopRevisitField(loop.answer, "Open loop answer is not a string");
+  gradeLoopRevisitField(loop.watchFor, "Open loop watchFor is not a string");
   return [
     "Revisit an open loop you left in another conversation. Do not treat this as a new question from the owner; it is your own scheduled second look.",
     "Question: " + loop.question,
@@ -87,6 +122,11 @@ export function parseRevisitReply(reply: string, priorAnswer: string): RevisitVe
   const update = text.match(/^update\s*:\s*([\s\S]+)$/i);
   if (update && update[1].trim()) return { verdict: "changed", text: update[1].trim() };
   if (!text) return { verdict: "unchanged", text: "" };
+  // The P3 fallback is the one path that keys on the prior
+  // answer: a non-string answer dies named here, at the trim
+  // (a marker reply above never touches it, so it keeps
+  // reading unchanged exactly as today).
+  gradeLoopRevisitField(priorAnswer, "Open loop answer is not a string");
   if (priorAnswer.trim()) {
     const prior = { hash: heartbeatOutputHash(priorAnswer), sig: heartbeatFactSignatureString(priorAnswer) };
     if (heartbeatOutputsEquivalent(prior, heartbeatOutputHash(text), heartbeatFactSignatureString(text))) {
@@ -175,7 +215,7 @@ export function recordLoopDeliveryFailure(root: string, profile: string, error: 
 // the question slice and reason slice keep their existing
 // shapes, and rescheduling is untouched.
 export function loopFailedSummary(question: string, error: unknown): string {
-  return "Open loop re-check failed, will look again later: " + question.slice(0, 120) + " - " + errorReason(error).slice(0, 120);
+  return "Open loop re-check failed, will look again later: " + loopQuestionText(question).slice(0, 120) + " - " + errorReason(error).slice(0, 120);
 }
 
 // The loop lifecycle's ONE ledger writers (2026-11-21, the
@@ -195,18 +235,18 @@ export function loopFailedSummary(question: string, error: unknown): string {
 export type LoopClosedReason = "chat-gone" | "visitor";
 
 export function loopOpenLedgerSummary(question: string): string {
-  return "Opened loop: " + question.slice(0, 120);
+  return "Opened loop: " + loopQuestionText(question).slice(0, 120);
 }
 export function loopClosedLedgerSummary(reason: LoopClosedReason, question: string): string {
   return reason === "visitor"
-    ? "Open loop closed (visitor chat): " + question.slice(0, 140)
-    : "Open loop closed (its chat no longer exists): " + question.slice(0, 140);
+    ? "Open loop closed (visitor chat): " + loopQuestionText(question).slice(0, 140)
+    : "Open loop closed (its chat no longer exists): " + loopQuestionText(question).slice(0, 140);
 }
 export function loopResolvedLedgerSummary(question: string, text: string): string {
-  return "Open loop resolved: " + question.slice(0, 120) + " - " + text.replace(/\s+/g, " ").slice(0, 140);
+  return "Open loop resolved: " + loopQuestionText(question).slice(0, 120) + " - " + text.replace(/\s+/g, " ").slice(0, 140);
 }
 export function loopUpdatedLedgerSummary(posted: boolean, question: string, text: string): string {
-  return "Open loop updated" + (posted ? " in its chat" : "") + ": " + question.slice(0, 120) + " - " + text.replace(/\s+/g, " ").slice(0, 140);
+  return "Open loop updated" + (posted ? " in its chat" : "") + ": " + loopQuestionText(question).slice(0, 120) + " - " + text.replace(/\s+/g, " ").slice(0, 140);
 }
 
 const revisiting = new Set<string>();
