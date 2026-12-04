@@ -288,7 +288,21 @@ export class TelegramApi {
   let data:unknown;
   try{data=await response.json();}catch{throw Error("Telegram returned a response that was not valid JSON");}
   if(!data||typeof data!=="object"||Array.isArray(data))throw Error("Telegram returned an invalid response");
-  if(!(data as {ok?:unknown}).ok)throw Error("Telegram API error");
+  // The ok flag itself is graded too (hourly run 2026-12-04
+  // 06:04 EST): the 11:04 grading stopped at result presence
+  // and the verdict below read ok by truthiness alone, so an
+  // ok carried as the string "false" resolved getUpdates as
+  // an honest empty poll and sendMessage as a delivered send,
+  // and a numeric or object ok resolved both doors as
+  // success - a payload Telegram never boolean-marked read
+  // as its success verdict. A present, non-null ok must be
+  // a boolean under the standing named error (no payload
+  // bytes), checked before the API-error line so a boolean
+  // false keeps that line; absent or null ok keep their
+  // standing read (falsy, the API error below).
+  const okValue=(data as {ok?:unknown}).ok;
+  if(okValue!==undefined&&okValue!==null&&typeof okValue!=="boolean")throw Error("Telegram returned an invalid response");
+  if(!okValue)throw Error("Telegram API error");
   if(!("result" in data))throw Error("Telegram returned an invalid response");
   return (data as {result:unknown}).result;
  }
