@@ -249,6 +249,32 @@ export async function handleTelegramUpdate(deps:{channel:Channel;sam:SamClient;s
  if(!reply.trim())return;
  for(const part of chunkText(reply))await deps.send(msg.chat.id,part);
 }
+/** One getUpdates entry graded on the fields the bridge keys
+ *  on (see getUpdates): a plain object whose update_id is a
+ *  non-negative safe integer, and whose message, when present
+ *  and non-null, is a plain object with a plain-object chat
+ *  carrying a safe-integer id, a plain-object from (when
+ *  present and non-null) whose id / username / first_name are
+ *  graded when present and non-null, and a string text when
+ *  present and non-null. Fields the bridge never keys on are
+ *  ungraded by design. */
+function validTelegramUpdate(u:Record<string,unknown>):boolean{
+ const plain=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==="object"&&!Array.isArray(v);
+ if(!Number.isSafeInteger(u.update_id)||(u.update_id as number)<0)return false;
+ const msg=u.message;
+ if(msg===undefined||msg===null)return true;
+ if(!plain(msg))return false;
+ if(!plain(msg.chat)||!Number.isSafeInteger(msg.chat.id))return false;
+ const from=msg.from;
+ if(from!==undefined&&from!==null){
+  if(!plain(from))return false;
+  if(from.id!==undefined&&from.id!==null&&!Number.isSafeInteger(from.id))return false;
+  if(from.username!==undefined&&from.username!==null&&typeof from.username!=="string")return false;
+  if(from.first_name!==undefined&&from.first_name!==null&&typeof from.first_name!=="string")return false;
+ }
+ if(msg.text!==undefined&&msg.text!==null&&typeof msg.text!=="string")return false;
+ return true;
+}
 export class TelegramApi {
  constructor(private token:string,private fetchFn:typeof fetch=fetch){}
  private async call(method:string,params:Record<string,unknown>):Promise<unknown>{
@@ -270,6 +296,31 @@ export class TelegramApi {
   const result=await this.call("getUpdates",{offset,timeout:timeoutSec,allowed_updates:["message"]});
   // A non-array result is a failed poll, never an honest empty one.
   if(!Array.isArray(result)||result.some(u=>!u||typeof u!=="object"||Array.isArray(u)))throw Error("Telegram returned an invalid response");
+  // Grade the entry fields the bridge keys on (hourly run
+  // 2026-12-04 01:04 EST): the envelope grading above stopped
+  // at plain-object entries, while handleTelegramUpdate and
+  // the poll loop key verdicts on the fields inside - the
+  // offset advances by update_id + 1 (a string "7" advanced
+  // it to "71" by concatenation, a missing one poisoned it
+  // to NaN, a fractional one set 8.9), the owner check
+  // compares from.id against the numeric ownerIds (a string
+  // "111" read the owner as a stranger), and the chat map
+  // and every reply key on chat.id (a string id keyed both).
+  // Every field the bridge keys on is graded here under the
+  // standing named error, no payload bytes: update_id a
+  // non-negative safe integer; a present message a plain
+  // object whose chat is a plain object with a safe-integer
+  // id (negative allowed - group chats); a present from a
+  // plain object whose id, when present, is a safe integer
+  // and whose username / first_name, when present, are
+  // strings; a present text a string. Absent message / from
+  // / from.id / text keep their standing reads (a
+  // message-less update only advances the offset; an absent
+  // sender is the standing stranger / pairing shape). A
+  // misshapen poll dies named and the poll loop ledgers it
+  // as a bridge poll failure with backoff, instead of
+  // folding the bad fields into the bridge state.
+  if(result.some(u=>!validTelegramUpdate(u)))throw Error("Telegram returned an invalid response");
   return result as TelegramUpdate[];
  }
  async sendMessage(chatId:number,text:string):Promise<void>{
