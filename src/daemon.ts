@@ -70,9 +70,27 @@ export function requestDaemon(workspace: string, command: DaemonCommand, timeout
         catch { finish(new Error("Invalid daemon response")); return; }
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) { finish(new Error("Invalid daemon response")); return; }
         const reply = parsed as DaemonReply;
+        // The pid and uptime VALUES are graded too
+        // (2026-12-04, hourly run 10:04 EST): the 17:04
+        // grading stopped at typeof number, while the real
+        // daemon sends pid = process.pid (a positive
+        // integer) and uptime = Date.now() - started (a
+        // non-negative integer millisecond count), and the
+        // CLI status door prints the reply verbatim while
+        // serveDaemon's stale-socket probe treats any
+        // resolution as a live daemon - a pid carried as
+        // 123.5, -5, or 0 resolved as that pid, one carried
+        // as 9007199254740993 resolved silently rounded to
+        // 9007199254740992, and an uptime carried as 5.5,
+        // -5, or 9007199254740993 resolved likewise, process
+        // ids and durations that cannot exist presented as
+        // a live daemon's facts. A present pid must now be
+        // a positive safe integer and a present uptime a
+        // non-negative safe integer, under the standing
+        // named error (no reply bytes).
         if (typeof reply.ok !== "boolean"
-          || (reply.pid !== undefined && typeof reply.pid !== "number")
-          || (reply.uptime !== undefined && typeof reply.uptime !== "number")
+          || (reply.pid !== undefined && (typeof reply.pid !== "number" || !Number.isSafeInteger(reply.pid) || reply.pid <= 0))
+          || (reply.uptime !== undefined && (typeof reply.uptime !== "number" || !Number.isSafeInteger(reply.uptime) || reply.uptime < 0))
           || (reply.instance !== undefined && typeof reply.instance !== "string")
           || (reply.version !== undefined && typeof reply.version !== "string")
           || (reply.error !== undefined && typeof reply.error !== "string")) { finish(new Error("Invalid daemon response")); return; }
