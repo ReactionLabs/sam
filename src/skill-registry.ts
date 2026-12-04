@@ -67,6 +67,21 @@ export async function searchSkillRegistry(query: string, limit = 10): Promise<Re
       if (r[field] !== undefined && r[field] !== null && typeof r[field] !== "string") throw new Error("Registry returned an invalid response");
     }
     if (r.installs !== undefined && r.installs !== null && typeof r.installs !== "number") throw new Error("Registry returned an invalid response");
+    // The installs count itself is graded too (hourly run
+    // 2026-12-04 07:04 EST): the 19:04 grading stopped at
+    // typeof number, while the returned count is the evidence
+    // the model ranks by (the sam_search_skills description
+    // says to prefer the highest-installs result) - an
+    // installs carried as 42.9 or -5 resolved as that count,
+    // and one carried as 9007199254740993 resolved silently
+    // rounded to 9007199254740992, counts that cannot exist
+    // presented as the registry's stated popularity. A
+    // present, non-null installs must now be a non-negative
+    // safe integer under the standing named error (no
+    // payload bytes), the count discipline the stack watch
+    // readers took at 00:04; absent or null installs keep
+    // the standing read (0 below).
+    if (r.installs !== undefined && r.installs !== null && (!Number.isSafeInteger(r.installs) || (r.installs as number) < 0)) throw new Error("Registry returned an invalid response");
   }
   return rows.map(r => {
     const source = String(r.source ?? ""); const skillId = String(r.skillId ?? "");
