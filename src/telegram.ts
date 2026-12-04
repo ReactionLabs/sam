@@ -404,6 +404,41 @@ export class DashboardSamClient implements SamClient {
   // keeps it from resolving as the "No response." fallback below. A
   // missing reply keeps that standing fallback.
   if(result.reply!==undefined&&result.reply!==null&&(typeof result.reply!=="object"||Array.isArray(result.reply)))throw Error("SAM dashboard returned an invalid response");
+  // Grade the reply fields this door keys on (hourly run
+  // 2026-12-04 02:04 EST): the container grading above stopped
+  // at the reply's skin, while the bridge trims and chunks the
+  // returned text, keys its dedup map on reply.id, and keys the
+  // citation line on citation.available / sourceChatId /
+  // sourceMessageId / sourceTitle - a content carried as a
+  // number or object resolved as that value and would crash
+  // the caller's reply.trim() on a raw TypeError, a citation
+  // available carried as the string "false" appended the
+  // "Found in chat history" line for an unavailable citation,
+  // and a numeric sourceTitle was coerced into that line.
+  // Every field keyed on is graded here under the standing
+  // named error, no payload bytes: content, when present and
+  // non-null, a string; id, when present and non-null, a
+  // string; citation, when present and non-null, a plain
+  // object whose available, when present and non-null, is a
+  // boolean and whose sourceTitle / sourceChatId /
+  // sourceMessageId, when present and non-null, are strings.
+  // Absent or null fields keep their standing reads (absent
+  // content reads "No response.", an absent id skips dedup,
+  // an absent or unavailable citation appends no line).
+  const reply=result.reply as {content?:unknown;id?:unknown;citation?:unknown}|undefined|null;
+  if(reply){
+   if(reply.content!==undefined&&reply.content!==null&&typeof reply.content!=="string")throw Error("SAM dashboard returned an invalid response");
+   if(reply.id!==undefined&&reply.id!==null&&typeof reply.id!=="string")throw Error("SAM dashboard returned an invalid response");
+   const cit=reply.citation;
+   if(cit!==undefined&&cit!==null){
+    if(typeof cit!=="object"||Array.isArray(cit))throw Error("SAM dashboard returned an invalid response");
+    const c=cit as {available?:unknown;sourceTitle?:unknown;sourceChatId?:unknown;sourceMessageId?:unknown};
+    if(c.available!==undefined&&c.available!==null&&typeof c.available!=="boolean")throw Error("SAM dashboard returned an invalid response");
+    if(c.sourceTitle!==undefined&&c.sourceTitle!==null&&typeof c.sourceTitle!=="string")throw Error("SAM dashboard returned an invalid response");
+    if(c.sourceChatId!==undefined&&c.sourceChatId!==null&&typeof c.sourceChatId!=="string")throw Error("SAM dashboard returned an invalid response");
+    if(c.sourceMessageId!==undefined&&c.sourceMessageId!==null&&typeof c.sourceMessageId!=="string")throw Error("SAM dashboard returned an invalid response");
+   }
+  }
   const replyId=result.reply?.id??null;
   if(replyId){
    if(this.lastReplyByChat.get(chatId)===replyId)return "";
