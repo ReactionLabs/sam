@@ -291,6 +291,36 @@ export async function runReach(
     }
   }
   if (parsed.ok === true) {
+    // The item fields are graded too (2026-12-04, hourly
+    // run 04:04 EST): the envelope grading above and the
+    // 21:04 ok / error grading never looked inside an
+    // item, while trimItem keys on exactly those fields -
+    // a string value is trimmed to ITEM_TEXT_CAP, and any
+    // other value was carried through verbatim, so a
+    // title carried as a number, a url carried as an
+    // object, and a numeric published_at all resolved as
+    // the channel's evidence in shapes no legitimate
+    // channel sends, and a text carried as an object
+    // defeated both caps (trimItem never slices a
+    // non-string, and capResult's single-item slice only
+    // cuts a string text). Every item's present, non-null
+    // ITEM_KEYS field must now be a string, else the
+    // standing BAD_OUTPUT data (no payload bytes).
+    // Absent or null fields keep their standing reads
+    // (an absent field is simply not carried, a null
+    // field rides as before, an item with no carried
+    // fields keeps trimItem's JSON fallback), non-key
+    // fields keep being dropped by trimItem, and the
+    // ok:false error path never reads items and stays
+    // unmoved.
+    for (const item of parsed.items ?? []) {
+      for (const key of ITEM_KEYS) {
+        const value = item[key];
+        if (value !== undefined && value !== null && typeof value !== "string") {
+          return { ok: false, error: { code: "BAD_OUTPUT", message: "agent-reach returned an invalid response" } };
+        }
+      }
+    }
     const items = (parsed.items ?? []).slice(0, 12).map(trimItem);
     return capResult({ ok: true, channel: channel.id, action, items });
   }
