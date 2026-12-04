@@ -262,6 +262,34 @@ export async function runReach(
     || (parsed.error !== undefined && (!parsed.error || typeof parsed.error !== "object" || Array.isArray(parsed.error)))) {
     return { ok: false, error: { code: "BAD_OUTPUT", message: "agent-reach returned an invalid response" } };
   }
+  // The fields the reader keys on are graded too (2026-12-03,
+  // hourly run 21:04 EST): the envelope grading above never
+  // looked at ok or inside the error object, so an ok carried
+  // as the string "yes" or the number 1 beside valid items
+  // silently read as the channel's own FAILED verdict (a
+  // misshapen payload misread as the channel speaking), an
+  // error code carried as a number was silently rewritten to
+  // "FAILED" (the channel's own code, the field stop-codes
+  // ride, lost), and numeric message / hint fields were
+  // silently dropped. A present, non-null ok must now be a
+  // boolean and a present, non-null error code / message /
+  // hint must be a string, else the same BAD_OUTPUT data (no
+  // payload bytes). Absent or null fields keep the standing
+  // defaults: absent ok still falls to the error path, an
+  // absent error still reads FAILED, and absent message /
+  // hint still read undefined.
+  const rawOk: unknown = (parsed as { ok?: unknown }).ok;
+  if (rawOk !== undefined && rawOk !== null && typeof rawOk !== "boolean") {
+    return { ok: false, error: { code: "BAD_OUTPUT", message: "agent-reach returned an invalid response" } };
+  }
+  if (parsed.error) {
+    for (const field of ["code", "message", "hint"] as const) {
+      const value: unknown = parsed.error[field];
+      if (value !== undefined && value !== null && typeof value !== "string") {
+        return { ok: false, error: { code: "BAD_OUTPUT", message: "agent-reach returned an invalid response" } };
+      }
+    }
+  }
   if (parsed.ok === true) {
     const items = (parsed.items ?? []).slice(0, 12).map(trimItem);
     return capResult({ ok: true, channel: channel.id, action, items });
