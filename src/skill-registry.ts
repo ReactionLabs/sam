@@ -326,6 +326,14 @@ async function fetchSkillCandidates(ref: string): Promise<FetchedSkills> {
   const { owner, repo, skill } = parseSkillRef(ref);
   const source = owner + "/" + repo;
   const treeData = await getJson(ghApi() + "/repos/" + owner + "/" + repo + "/git/trees/HEAD?recursive=1");
+  // The truncated flag is this reader's branch condition, so
+  // it is graded before it is read (2026-12-03, hourly run
+  // 22:04 EST): carried as the string "false" it was truthy,
+  // and a complete tree falsely died as too large. A present,
+  // non-null truncated must be a boolean under the standing
+  // named error (no payload bytes); absent or null keeps the
+  // standing default (not truncated).
+  if (treeData.truncated !== undefined && treeData.truncated !== null && typeof treeData.truncated !== "boolean") throw new Error("Registry returned an invalid response");
   if (treeData.truncated) throw new Error("Repository tree too large to install safely");
   if (!Array.isArray(treeData.tree) || treeData.tree.some(e => !isPlainRecord(e))) throw new Error("Registry returned an invalid response");
   // The entry FIELDS this reader keys on are graded too
@@ -339,9 +347,28 @@ async function fetchSkillCandidates(ref: string): Promise<FetchedSkills> {
   // Every entry's path and type must be non-empty strings
   // under the standing named error (no payload bytes);
   // installSkill's later reads of these same entries
-  // (path prefixes, mode by equality, size already
-  // typeof-guarded) then ride only graded entries.
+  // (path prefixes, mode by equality, size by comparison)
+  // then ride only graded entries.
   if (treeData.tree.some(e => typeof (e as TreeEntry).path !== "string" || !(e as TreeEntry).path || typeof (e as TreeEntry).type !== "string" || !(e as TreeEntry).type)) throw new Error("Registry returned an invalid response");
+  // The entry mode and size fields are graded too
+  // (2026-12-03, hourly run 22:04 EST): the 18:04 grading
+  // called them safe because installSkill reads mode by
+  // equality and size behind a typeof guard, but those are
+  // silent grading decisions - a mode carried as the
+  // NUMBER 120000 failed the "120000" equality, so a
+  // symlink entry was fetched and written as a regular
+  // file instead of refused, and a size carried as a
+  // string silently bypassed the per-file cap the numeric
+  // size correctly meets. A present, non-null mode must
+  // be a string and a present, non-null size a number,
+  // under the same named error; absent or null fields
+  // keep the standing defaults (a regular file, no
+  // declared size).
+  if (treeData.tree.some(e => {
+    const entry = e as TreeEntry;
+    return (entry.mode !== undefined && entry.mode !== null && typeof entry.mode !== "string")
+      || (entry.size !== undefined && entry.size !== null && typeof entry.size !== "number");
+  })) throw new Error("Registry returned an invalid response");
   const entries = treeData.tree as TreeEntry[];
   const skillMdPaths = entries.filter(e => e.type === "blob" && (e.path === "SKILL.md" || e.path.endsWith("/SKILL.md"))).map(e => e.path);
   if (!skillMdPaths.length) throw new Error("No SKILL.md found in " + source);
