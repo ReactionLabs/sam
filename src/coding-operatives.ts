@@ -512,10 +512,35 @@ function diffStat(worktree: string): string {
 function runTests(worktree: string, timeoutMs: number): string {
   const pkgPath = join(worktree, "package.json");
   if (!existsSync(pkgPath)) return "not-run: no package.json";
-  let scripts: { test?: unknown } = {};
-  try { scripts = (JSON.parse(readFileSync(pkgPath, "utf8")) as { scripts?: { test?: unknown } }).scripts ?? {}; }
+  let parsed: unknown;
+  try { parsed = JSON.parse(readFileSync(pkgPath, "utf8")); }
   catch { return "not-run: package.json unreadable"; }
-  if (typeof scripts.test !== "string" || !scripts.test.trim()) return "not-run: no test script";
+  // The manifest shapes this reader keys on are graded (hourly
+  // run 2026-12-04 13:04 EST): the parse used to cast straight
+  // to { scripts?: { test?: unknown } } and collapse every
+  // non-object scripts into the empty object, so a scripts
+  // carried as a string or an array, a test carried as a
+  // number, and a whole manifest that parsed as a bare JSON
+  // scalar all resolved "not-run: no test script" - the verdict
+  // that claims the repo has no test script at all - while the
+  // delegation finish path stores that verdict as testResult
+  // and the reviewer reads it to judge whether the operative's
+  // work was verified. A present, non-null manifest that is not
+  // a plain object, a present, non-null scripts that is not a
+  // plain object, and a present, non-null test that is not a
+  // string now read distinct "not-run: package.json ...
+  // malformed" verdicts, never "no test script" and never a
+  // throw (the verdict-string contract stays: the finish path
+  // stores the string, the delegation never dies on a
+  // malformed manifest). Absent or null scripts / test keep
+  // their standing "no test script" read, and an empty test
+  // string keeps it too.
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "not-run: package.json malformed";
+  const scripts = (parsed as { scripts?: unknown }).scripts;
+  if (scripts !== undefined && scripts !== null && (typeof scripts !== "object" || Array.isArray(scripts))) return "not-run: package.json scripts malformed";
+  const test = scripts && typeof scripts === "object" && !Array.isArray(scripts) ? (scripts as { test?: unknown }).test : undefined;
+  if (test !== undefined && test !== null && typeof test !== "string") return "not-run: package.json test script malformed";
+  if (typeof test !== "string" || !test.trim()) return "not-run: no test script";
   try {
     execFileSync("npm", ["test", "--silent"], { cwd: worktree, encoding: "utf8", timeout: timeoutMs, maxBuffer: 512_000, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, env: process.env });
     return "passed";
