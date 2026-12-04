@@ -459,6 +459,26 @@ function mutateLoop(root: string, id: string, fn: (loop: OpenLoop) => void): Ope
   return loop;
 }
 
+// The checks grade (2026-12-04, hourly run 16:04 EST): the
+// revisit mutations increment checks, and `(loop.checks ?? 0) + 1`
+// over a stored string concatenates ("3" -> "31" -> "311") and
+// writes the corruption back on every revisit - the count is
+// the one field both mutations key on, and neither graded it.
+// A present, non-null checks that is not a non-negative safe
+// integer dies on a named plain Error (the shape only, never
+// the question, answer, or watchFor); absent or null keeps
+// the standing count-from-zero read. Callers grade FIRST, before
+// any field is mutated, so a corrupt row is never rewritten.
+function nextCheckCount(loop: OpenLoop): number {
+  if (loop.checks !== undefined && loop.checks !== null) {
+    if (typeof loop.checks !== "number" || !Number.isSafeInteger(loop.checks) || loop.checks < 0) {
+      throw new Error("Open loop checks is not a non-negative integer");
+    }
+    return loop.checks + 1;
+  }
+  return 1;
+}
+
 // One revisit happened: stamp the check, count it, and push the
 // next look out by the loop's own interval. Used for unchanged
 // verdicts and for failed re-checks alike - a loop that cannot be
@@ -466,8 +486,8 @@ function mutateLoop(root: string, id: string, fn: (loop: OpenLoop) => void): Ope
 // failure-isolation shape).
 export function rescheduleLoop(root: string, id: string, now: Date = new Date()): OpenLoop | null {
   return mutateLoop(root, id, (loop) => {
+    loop.checks = nextCheckCount(loop);
     loop.lastCheckedAt = now.toISOString();
-    loop.checks = (loop.checks ?? 0) + 1;
     loop.dueAt = new Date(now.getTime() + loopIntervalHours(loop) * 3_600_000).toISOString();
   });
 }
@@ -477,9 +497,9 @@ export function rescheduleLoop(root: string, id: string, now: Date = new Date())
 // the check is stamped, and the loop stays open on its interval.
 export function updateLoopAnswer(root: string, id: string, answer: string, now: Date = new Date()): OpenLoop | null {
   return mutateLoop(root, id, (loop) => {
+    loop.checks = nextCheckCount(loop);
     loop.answer = answer.trim().slice(0, 4000);
     loop.lastCheckedAt = now.toISOString();
-    loop.checks = (loop.checks ?? 0) + 1;
     loop.dueAt = new Date(now.getTime() + loopIntervalHours(loop) * 3_600_000).toISOString();
   });
 }

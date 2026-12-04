@@ -245,14 +245,21 @@ export async function revisitDueLoops(root: string, deps: LoopRevisitDeps): Prom
         if (!homeChat) { adoptLoopChat(root, loop.id, checkChatId); homeChat = checkChatId; }
         reply = await deps.runTurn(checkChatId, revisitPrompt(loop));
       } catch (e) {
-        rescheduleLoop(root, loop.id);
+        // The reschedule itself can die named on a corrupt
+        // stored row (2026-12-04 checks grade); that failure is
+        // this loop's own, ledgered as loop-failed, and the tick
+        // moves on - a corrupt row never wedges the tick.
+        try { rescheduleLoop(root, loop.id); } catch (re) { e = re; }
         result.failed.push(loop.id);
         recordActivity(root, loop.profile, "loop-failed", loopFailedSummary(loop.question, e));
         continue;
       }
       const { verdict, text } = parseRevisitReply(reply, loop.answer);
       if (verdict === "unchanged") {
-        rescheduleLoop(root, loop.id);
+        try { rescheduleLoop(root, loop.id); } catch (e) {
+          result.failed.push(loop.id);
+          recordActivity(root, loop.profile, "loop-failed", loopFailedSummary(loop.question, e));
+        }
         continue;
       }
       const label = verdict === "resolved" ? "Update on your open loop - this is now settled" : "Update on your open loop";
@@ -281,7 +288,16 @@ export async function revisitDueLoops(root: string, deps: LoopRevisitDeps): Prom
         result.resolved.push(loop.id);
         recordActivity(root, loop.profile, "loop-resolved", loopResolvedLedgerSummary(loop.question, text));
       } else {
-        updateLoopAnswer(root, loop.id, text);
+        // The update already posted into the home chat above;
+        // if the stored write dies named on a corrupt row, the
+        // recorded answer stays stale and the loop fails its own
+        // line - it comes due again next tick instead of ever
+        // reading as changed on a row that was never written.
+        try { updateLoopAnswer(root, loop.id, text); } catch (e) {
+          result.failed.push(loop.id);
+          recordActivity(root, loop.profile, "loop-failed", loopFailedSummary(loop.question, e));
+          continue;
+        }
         result.changed.push(loop.id);
         recordActivity(root, loop.profile, "loop-updated", loopUpdatedLedgerSummary(posted, loop.question, text));
       }
