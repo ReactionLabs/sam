@@ -98,6 +98,34 @@ export async function listReachChannels(env: NodeJS.ProcessEnv = process.env): P
   for (const entry of list) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error("agent-reach channels returned an invalid response");
   }
+  // The fields the reader keys on are graded too (2026-12-03,
+  // hourly run 20:04 EST): the entry grading above never looked
+  // inside an entry, so a numeric id beside a valid name silently
+  // fell back to the name, a numeric id with no name silently
+  // deleted the channel from the registry (every later call then
+  // refuses "Unknown channel" against a registry that lost it),
+  // an actions field carried as a bare string silently read as a
+  // channel declaring no actions, and a numeric action entry or
+  // an action object with a numeric name was silently dropped
+  // from the declaration. A present, non-null id / name must now
+  // be a string, a present, non-null actions must be an array,
+  // and every action entry must be a string or a plain object
+  // carrying a string name, else the standing named error (no
+  // payload bytes). Absent or null fields keep the standing
+  // defaults: the id falls back to the name, an entry with
+  // neither still skips, and absent actions still reads as no
+  // declared actions.
+  for (const entry of list as Array<Record<string, unknown>>) {
+    if (entry.id !== undefined && entry.id !== null && typeof entry.id !== "string") throw new Error("agent-reach channels returned an invalid response");
+    if (entry.name !== undefined && entry.name !== null && typeof entry.name !== "string") throw new Error("agent-reach channels returned an invalid response");
+    if (entry.actions !== undefined && entry.actions !== null) {
+      if (!Array.isArray(entry.actions)) throw new Error("agent-reach channels returned an invalid response");
+      for (const action of entry.actions as unknown[]) {
+        if (typeof action === "string") continue;
+        if (!action || typeof action !== "object" || Array.isArray(action) || typeof (action as { name?: unknown }).name !== "string") throw new Error("agent-reach channels returned an invalid response");
+      }
+    }
+  }
   const channels: ReachChannel[] = [];
   for (const entry of list as Array<Record<string, unknown>>) {
     const id = typeof entry.id === "string" ? entry.id : typeof entry.name === "string" ? entry.name : "";
