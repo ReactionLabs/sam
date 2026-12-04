@@ -48,6 +48,26 @@ export async function searchSkillRegistry(query: string, limit = 10): Promise<Re
   const rawRows = Array.isArray(data.skills) ? data.skills : [];
   if (rawRows.some(r => !isPlainRecord(r))) throw new Error("Registry returned an invalid response");
   const rows = rawRows as Array<Record<string, unknown>>;
+  // The row FIELDS this reader keys on are graded too
+  // (2026-12-03, hourly run 19:04 EST): the 10:04 grading
+  // stopped at plain-object rows, so the String(...) coercion
+  // below folded a numeric name into a skill named "42", an
+  // object name or source into "[object Object]" (the source
+  // passing the filter below), an array id into "a,b", and a
+  // numeric skillId into the composed installRef
+  // "acme/widgets@42" - the ref the model copies verbatim -
+  // while a string installs count silently read 0. A present,
+  // non-null id / source / skillId / name must be a string
+  // and a present, non-null installs a number, under the
+  // standing named error (no payload bytes); absent or null
+  // fields keep the standing defaults, so a sparse legitimate
+  // row still reads exactly as before.
+  for (const r of rows) {
+    for (const field of ["id", "source", "skillId", "name"] as const) {
+      if (r[field] !== undefined && r[field] !== null && typeof r[field] !== "string") throw new Error("Registry returned an invalid response");
+    }
+    if (r.installs !== undefined && r.installs !== null && typeof r.installs !== "number") throw new Error("Registry returned an invalid response");
+  }
   return rows.map(r => {
     const source = String(r.source ?? ""); const skillId = String(r.skillId ?? "");
     // The install route is GitHub-only, so a result gets a ready-made
