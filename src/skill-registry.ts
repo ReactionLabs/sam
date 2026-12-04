@@ -384,6 +384,22 @@ async function fetchSkillCandidates(ref: string): Promise<FetchedSkills> {
     return (entry.mode !== undefined && entry.mode !== null && typeof entry.mode !== "string")
       || (entry.size !== undefined && entry.size !== null && typeof entry.size !== "number");
   })) throw new Error("Registry returned an invalid response");
+  // The entry size VALUE is graded too (2026-12-04, hourly
+  // run 08:04 EST): the 22:04 grading stopped at typeof
+  // number, while installSkill keys its per-file cap on
+  // that count - a size carried as 40.9 or -5 resolved as
+  // that byte count, and one carried as 9007199254740993
+  // resolved silently rounded to 9007199254740992, so the
+  // cap comparison ran against a number the payload never
+  // stated. A present, non-null size must now be a
+  // non-negative safe integer under the same named error,
+  // the count discipline the search installs count took
+  // at 07:04; absent or null sizes keep the standing
+  // default (no declared size).
+  if (treeData.tree.some(e => {
+    const entry = e as TreeEntry;
+    return entry.size !== undefined && entry.size !== null && (!Number.isSafeInteger(entry.size) || entry.size < 0);
+  })) throw new Error("Registry returned an invalid response");
   const entries = treeData.tree as TreeEntry[];
   const skillMdPaths = entries.filter(e => e.type === "blob" && (e.path === "SKILL.md" || e.path.endsWith("/SKILL.md"))).map(e => e.path);
   if (!skillMdPaths.length) throw new Error("No SKILL.md found in " + source);
