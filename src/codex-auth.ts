@@ -91,6 +91,30 @@ export function codexAuthState(root: string): CodexAuthState {
 export interface TokenResponse { access_token?: string; refresh_token?: string; expires_in?: number; error?: string }
 
 function storeFromResponse(body: TokenResponse, previousRefresh: string | null, now: number): StoredTokens {
+  // Grade the fields this consumer keys on (hourly run
+  // 2026-12-04 03:04 EST): the 12:04 grading stopped at
+  // postForm's envelope, while the stored credential keys on
+  // refresh_token (persisted to the token file and replayed
+  // on every refresh) and expires_in (the stored expiry the
+  // refresh clock reads) - a refresh_token carried as a
+  // number or an object was stored verbatim into the 0600
+  // token file, and an expires_in carried as the string
+  // "7200" was silently read as the 3600 default, the
+  // endpoint's stated lifetime discarded. A present,
+  // non-null refresh_token must now be a string and a
+  // present, non-null expires_in a finite number, else the
+  // standing named error (no body bytes), thrown before any
+  // token file is written, on both the exchange and the
+  // refresh path (both ride this seam). Absent or null
+  // fields keep their standing reads: an absent refresh
+  // token keeps the previous one, an absent or non-positive
+  // expires_in keeps the 3600 default.
+  const rawRefresh: unknown = body.refresh_token;
+  if (rawRefresh !== undefined && rawRefresh !== null && typeof rawRefresh !== "string")
+    throw new Error("Codex token endpoint returned an invalid response");
+  const rawExpires: unknown = body.expires_in;
+  if (rawExpires !== undefined && rawExpires !== null && (typeof rawExpires !== "number" || !Number.isFinite(rawExpires)))
+    throw new Error("Codex token endpoint returned an invalid response");
   if (!body.access_token || typeof body.access_token !== "string") throw new Error("Codex token response had no access token");
   const refresh = body.refresh_token || previousRefresh;
   if (!refresh) throw new Error("Codex token response had no refresh token");
