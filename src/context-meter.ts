@@ -145,6 +145,52 @@ export function recordContextMeter(
   }
 }
 
+// Context tier count grading (gap found 2026-12-05,
+// hourly run 10:04 EST): the fold below cast each stored
+// line straight to ContextMeterEntry and filtered only on
+// validCount(totalChars) && validCount(totalWords) - the
+// six tier fields (systemChars, lawChars, recallChars,
+// standingChars, summaryChars, historyChars) were never
+// graded, while summarize sums all six raw into the
+// summary the CLI `usage context` surface quotes as the
+// measured size of what a profile's turns injected. A
+// stored count carried as anything else therefore
+// corrupted its bucket through arithmetic while the two
+// graded fields stayed true: a string concatenated
+// ("900" + "abc" beside real rows read systemChars as
+// the string "900abc900900"), a negative silently erased
+// real context from its bucket (lawChars -499700), and a
+// numeric string folded digit-wise (historyChars
+// "3005000"). recordContextMeter writes only validCount
+// values by construction, so a stored entry exists only
+// with whole non-negative counts - a string, a fraction,
+// a negative, NaN, null, a boolean, or an object is
+// misshapen here. The fold now grades every ADMITTED
+// entry (the totalChars / totalWords filter keeps its
+// standing contract: a row whose totals are misshapen is
+// not admitted, unchanged) through this seam: the first
+// misshapen tier count dies on a named plain Error (the
+// shape only, never the value). A non-negative safe
+// integer passes, however large: the grade is shape
+// only, never a value ruling. A grade failure rides the
+// read seam's standing fail-closed handling exactly (one
+// context-failed "read" line through
+// recordContextMeterFailure and a rethrow): per-record
+// isolation is impossible here by arithmetic - a summand
+// cannot be skipped without understating the measured
+// context record - so the summaries surface the error
+// instead of a false bucket. Torn lines keep their
+// ignore contract (a line that does not parse was never
+// a record).
+export function assertContextMeterTierCounts(entry: ContextMeterEntry): void {
+  if (!validCount(entry.systemChars)) throw Error("Context meter systemChars is not a non-negative integer");
+  if (!validCount(entry.lawChars)) throw Error("Context meter lawChars is not a non-negative integer");
+  if (!validCount(entry.recallChars)) throw Error("Context meter recallChars is not a non-negative integer");
+  if (!validCount(entry.standingChars)) throw Error("Context meter standingChars is not a non-negative integer");
+  if (!validCount(entry.summaryChars)) throw Error("Context meter summaryChars is not a non-negative integer");
+  if (!validCount(entry.historyChars)) throw Error("Context meter historyChars is not a non-negative integer");
+}
+
 export function readContextMeters(root: string): ContextMeterEntry[] {
   const file = contextPath(root);
   let raw: string | null;
@@ -155,13 +201,19 @@ export function readContextMeters(root: string): ContextMeterEntry[] {
     throw error;
   }
   if (raw === null) return [];
-  return raw
-    .split("\n")
-    .filter(Boolean)
-    .map(line => {
-      try { return JSON.parse(line) as ContextMeterEntry; } catch { return null; }
-    })
-    .filter((x): x is ContextMeterEntry => x !== null && validCount(x.totalChars) && validCount(x.totalWords));
+  try {
+    return raw
+      .split("\n")
+      .filter(Boolean)
+      .map(line => {
+        try { return JSON.parse(line) as ContextMeterEntry; } catch { return null; }
+      })
+      .filter((x): x is ContextMeterEntry => x !== null && validCount(x.totalChars) && validCount(x.totalWords))
+      .map(entry => { assertContextMeterTierCounts(entry); return entry; });
+  } catch (error) {
+    recordContextMeterFailure(root, "sam", "read", error);
+    throw error;
+  }
 }
 
 export interface ContextSummary {
