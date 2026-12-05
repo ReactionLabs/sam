@@ -5,7 +5,7 @@ import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
 import { MemoryStore, notePatchBlocker } from "./memory.js";
 import { PreferenceStore, preferenceStatementBlocker } from "./preferences.js";
-import { addHeartbeatJob, addScheduledJob, heartbeatChannelBlocker, heartbeatChannelId, heartbeatCreationBlocker, heartbeatProfileBlocker } from "./heartbeat.js";
+import { addHeartbeatJob, addScheduledJob, heartbeatChannelBlocker, heartbeatChannelId, heartbeatCreationBlocker, heartbeatProfileBlocker, heartbeatProfileFailureName } from "./heartbeat.js";
 import { compileSchedule, ownerTimezone, scriptArgv, validateTimezone } from "./schedule.js";
 import { channelForChat, errorReason } from "./telegram.js";
 import { ChatStore } from "./chats.js";
@@ -719,16 +719,24 @@ export function knownProfileNames(root: string): string[] {
   try { return ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; }
   finally { db.close(); }
 }
-function normalizeProfileName(name: string): string {
+// The fold for a profile name (case and separators): a stored
+// profile whose name is not a string never folds - the caller
+// value dies named here ("Profile name is not a string") instead
+// of throwing raw on toLowerCase, and the fold filter in
+// correctedProfileName skips non-string stored names, so one
+// misshapen row cannot wedge the correction for the well-formed
+// profiles (the 21:04 heartbeat-profile-name-shape precedent).
+export function normalizeProfileName(name: string): string {
+  if (typeof name !== "string") throw new Error("Profile name is not a string");
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 }
 // The one unambiguous correction for a bad profile name: exactly one known
 // profile matches it once case and separators are folded ("Second Shift"
 // -> "second-shift"). Anything else is a guess and is never applied.
 export function correctedProfileName(root: string, bad: string): string | null {
-  const target = normalizeProfileName(bad ?? "");
+  const target = normalizeProfileName(bad);
   if (!target) return null;
-  const matches = knownProfileNames(root).filter(n => normalizeProfileName(n) === target);
+  const matches = knownProfileNames(root).filter(n => typeof n === "string" && normalizeProfileName(n) === target);
   return matches.length === 1 ? matches[0] : null;
 }
 function validateHeartbeatDetail(root: string, detail: string): void {
@@ -1211,7 +1219,7 @@ async function applyDecision(root: string, a: ActionProposal, approve: boolean, 
         if (bad && !names.includes(bad)) {
           const fix = correctedProfileName(root, bad);
           if (fix) reproposal = { detail: JSON.stringify({ ...(spec as object), profile: fix }), fix };
-          else a.result += ". Valid profiles: " + names.join(", ");
+          else a.result += ". Valid profiles: " + names.map(n => heartbeatProfileFailureName(n)).join(", ");
         }
       } catch { /* detail was not JSON; the failure result stands as-is */ }
     }
