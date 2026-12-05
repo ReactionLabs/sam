@@ -282,7 +282,16 @@ export function heartbeatChannelBlocker(root:string,channelId:string|null|undefi
  const fix=matches.length===1?matches[0]:null;
  return "Unknown channel \""+channelId+"\" in heartbeat detail. Valid channels: "+(known.length?known.map(c=>heartbeatChannelFailureName(c)+" ("+c.id+")").join(", "):"none registered")+(fix?". Did you mean \""+fix.name+"\" ("+fix.id+")?":"");
 }
-function normalizeHeartbeatProfileName(name:string):string{
+/** The shape-only name a profile-gate refusal carries when
+ *  the stored profile's own name is not a string (the
+ *  heartbeatChannelFailureName precedent: the reporting surface
+ *  degrades instead of taking the refusal down with it). */
+export function heartbeatProfileFailureName(profile:unknown):string{
+ if(typeof profile==="string")return profile;
+ return "(profile name is not a string)";
+}
+export function normalizeHeartbeatProfileName(name:string):string{
+ if(typeof name!=="string")throw Error("Heartbeat profile name is not a string");
  return name.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"");
 }
 /** The ONE source for why a heartbeat job cannot name this
@@ -298,17 +307,25 @@ function normalizeHeartbeatProfileName(name:string):string{
  *  isolation records that - creation doors are where the
  *  check belongs. When exactly one registered profile matches
  *  the bad name folded for case and separators, the refusal
- *  names it ("Second Shift" -> "second-shift"). Null means
+ *  names it ("Second Shift" -> "second-shift"). A stored
+ *  profile whose name is not a string never folds: the fold
+ *  filter skips it (it can never match a string target) and the
+ *  listing renders it through heartbeatProfileFailureName, so
+ *  one misshapen row cannot wedge the gate for the well-formed
+ *  profiles - the row itself is not nameable by exact name (a
+ *  blob name never equals a string), and a non-string caller
+ *  value dies named in normalizeHeartbeatProfileName instead of
+ *  folding to empty. Null means
  *  the profile can be named. */
 export function heartbeatProfileBlocker(root:string,profile:string):string|null{
  const db=new ChatStore(root);
- let names:string[];
+ let names:unknown[];
  try{names=["sam",...db.agents().map(a=>a.name).filter(n=>n!=="sam")];}finally{db.close();}
  if(names.includes(profile))return null;
- const target=normalizeHeartbeatProfileName(profile??"");
- const matches=target?names.filter(n=>normalizeHeartbeatProfileName(n)===target):[];
+ const target=normalizeHeartbeatProfileName(profile);
+ const matches=target?names.filter(n=>typeof n==="string"&&normalizeHeartbeatProfileName(n)===target):[];
  const fix=matches.length===1?matches[0]:null;
- return "Unknown profile \""+profile+"\" in heartbeat detail. Valid profiles: "+names.join(", ")+(fix?". Did you mean \""+fix+"\"?":"");
+ return "Unknown profile \""+profile+"\" in heartbeat detail. Valid profiles: "+names.map(n=>heartbeatProfileFailureName(n)).join(", ")+(fix?". Did you mean \""+fix+"\"?":"");
 }
 function createJob(root:string,input:{name:string;minutes:number;profile:string;prompt:string;channelId:string|null;cron?:string|null;schedule?:string|null;timezone?:string;mode?:"agent"|"script";script?:string|null;onceAt?:string|null}):HeartbeatJob{
  const blocker=heartbeatCreationBlocker(root,input.name); if(blocker)throw Error(blocker);
