@@ -478,6 +478,49 @@ function appendCodeWrite(root: string, record: CodeWriteRecord): boolean {
   }
 }
 
+// Line-count grading (gap found 2026-12-05, hourly run
+// 13:04 EST): the fold below cast each stored line
+// straight to CodeWriteRecord and admitted it only on a
+// string path, so addedLines and removedLines rode the
+// fold ungraded while every reader quoted them as the
+// hands' record - the CLI writes list and the sam_code
+// status payload return them raw, the coding loop maps
+// them into a task's persisted changes, and its close
+// summary prints them as "+<added>/-<removed>" beside
+// each file. Proven on scratch in that run's research: a
+// stored "abc" beside a stored -5 and a stored 2.5 /
+// "3" all read back raw, so an impossible line count
+// (a negative removal, a fraction of a line, a string
+// folded digit-wise) prints as truth about what a write
+// changed. writeCodeFileInternal and recordExternalChange
+// write only diffOf counts (line counts of real texts)
+// by construction, so a stored count that is not a
+// non-negative integer exists only from a pre-grade
+// record or a hand edit of the file. The fold now grades
+// every ADMITTED record (the path filter keeps its
+// standing contract: a record whose path is not a string
+// is not admitted, unchanged) through this seam: the
+// first misshapen count dies on a named plain Error (the
+// shape only, never the value). A non-negative safe
+// integer passes, however large: the grade is shape
+// only, never a value ruling. A grade failure rides the
+// read seam's standing fail-closed handling exactly
+// (one code-write-failed "read" line for "ledger"
+// through recordCodeWriteFailure and a rethrow):
+// per-record isolation is impossible here by the fold's
+// own arithmetic - the coding loop counts a task's new
+// writes by SLICING this fold (codeWrites(100_000)
+// .slice(writesBefore)), so a skipped record shifts
+// every later slice and closes a task on the wrong
+// writes, the code-writes analogue of the goldfish
+// coverage offset. Torn lines keep their ignore
+// contract (a line that does not parse was never a
+// record).
+export function assertCodeWriteLineCounts(record: CodeWriteRecord): void {
+  if (typeof record.addedLines !== "number" || !Number.isSafeInteger(record.addedLines) || record.addedLines < 0) throw Error("Code write addedLines is not a non-negative integer");
+  if (typeof record.removedLines !== "number" || !Number.isSafeInteger(record.removedLines) || record.removedLines < 0) throw Error("Code write removedLines is not a non-negative integer");
+}
+
 export function codeWrites(root: string, limit = 20): CodeWriteRecord[] {
   const file = writesPath(root);
   let raw: string;
@@ -489,9 +532,19 @@ export function codeWrites(root: string, limit = 20): CodeWriteRecord[] {
     throw error;
   }
   const records: CodeWriteRecord[] = [];
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    try { const parsed = JSON.parse(line) as CodeWriteRecord; if (parsed && typeof parsed.path === "string") records.push(parsed); } catch { /* torn line ignored */ }
+  try {
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      let parsed: CodeWriteRecord | null = null;
+      try { parsed = JSON.parse(line) as CodeWriteRecord; } catch { /* torn line ignored */ }
+      if (parsed && typeof parsed.path === "string") {
+        assertCodeWriteLineCounts(parsed);
+        records.push(parsed);
+      }
+    }
+  } catch (error) {
+    recordCodeWriteFailure(root, "read", "ledger", error);
+    throw error;
   }
   return records.slice(-limit);
 }
