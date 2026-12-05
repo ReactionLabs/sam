@@ -305,6 +305,58 @@ function openRegistryStore(root: string): Database.Database {
 function normalizeSubagent(item: Subagent): Subagent {
   return { ...item, role: item.role ?? "task", quiet: item.quiet === true };
 }
+// Subagent budget grading (gap found 2026-12-05, hourly
+// run 18:04 EST): rowToSubagent casts each stored row
+// straight to Subagent and normalizeSubagent above
+// repairs only role and quiet - the budget was never
+// graded, while scopeUsed sums budget.rounds and
+// budget.maxCalls raw over every non-cancelled in-scope
+// record, and spawnPoolRemaining and carveBudget (the
+// scope sum and the turn-ceiling sum alike) decide from
+// those sums whether another helper may be hired. A
+// stored budget carried as anything else therefore
+// failed the pool bound OPEN through arithmetic: beside
+// one clean done carve of 2 rounds / 5 calls from the
+// 6 / 16 parent pool (remaining 4 / 11), rounds stored
+// as "abc" read remaining rounds as NaN (the pool
+// comparison never fires), rounds stored as -100 read
+// remaining as 106 (a pool of 6 inflated past itself -
+// the double-carve this store's own convergence comment
+// warns a lost record would allow, here from a kept
+// one), maxCalls stored as "5000" folded digit-wise
+// ("05000"), and a record with no budget at all died on
+// a raw TypeError inside the accounting, naming no
+// field. carveBudget writes every budget by
+// construction (rounds and maxCalls integers, validated
+// 1 to 6 and 1 to 16 at the carve), so a stored record
+// exists only with whole non-negative counts - a string,
+// a fraction, a negative, NaN, null, a boolean, an
+// object, or a missing budget is misshapen here. The
+// readers (read and readOne below) now grade every
+// record they return through this seam: the first
+// misshapen count dies on a named plain Error (the
+// shape only, never the value; rounds grades first,
+// then maxCalls). A non-negative integer passes,
+// however large: the grade is shape only, never a
+// plausibility ruling against the pool. The grade runs
+// OUTSIDE the store-touch try on purpose (the loops
+// precedent): a shape failure is not a store failure
+// and ledgers no subagents-store-failed line - the
+// error propagates plainly to the caller that acts on
+// the read. Per-record isolation is impossible here by
+// arithmetic: the used sum folds over every carve in
+// scope, so a skipped carve understates the pool
+// exactly as a lost record would, and the pool is a
+// bound, not a work record. Cancelled records are
+// graded too (the grade runs over the whole registry
+// read, before any status or scope filter - the
+// worthiness whole-file precedent); rowToSubagent
+// keeps its forgiving contract (a row that does not
+// parse still reads as no sub-agent).
+export function assertSubagentBudget(record: Subagent): void {
+  if (typeof record.budget?.rounds !== "number" || !Number.isSafeInteger(record.budget.rounds) || record.budget.rounds < 0) throw Error("Subagent budget rounds is not a non-negative integer");
+  if (typeof record.budget?.maxCalls !== "number" || !Number.isSafeInteger(record.budget.maxCalls) || record.budget.maxCalls < 0) throw Error("Subagent budget maxCalls is not a non-negative integer");
+}
 function migrateLegacySubagents(db: Database.Database, root: string): void {
   const { n } = db.prepare("SELECT COUNT(*) AS n FROM subagents").get() as { n: number };
   if (n > 0) return;
@@ -335,22 +387,30 @@ function storeExists(root: string): boolean {
 function read(root: string): Subagent[] {
   if (!storeExists(root)) return [];
   const db = openRegistryGuarded(root, "read");
+  const items: Subagent[] = [];
   try {
     const rows = db.prepare("SELECT data FROM subagents ORDER BY rowid").all() as Array<{ data: string }>;
-    const items: Subagent[] = [];
     for (const row of rows) { const item = rowToSubagent(row.data); if (item) items.push(item); }
-    return items;
   } catch (error) { failSubagentsStore(root, "read", error); }
   finally { db.close(); }
+  // The budget grade runs after the store touch closes
+  // (see assertSubagentBudget): a shape failure is not a
+  // store failure and ledgers no subagents-store-failed
+  // line.
+  for (const item of items) assertSubagentBudget(item);
+  return items;
 }
 function readOne(root: string, id: string): Subagent | null {
   if (!storeExists(root)) return null;
   const db = openRegistryGuarded(root, "read");
+  let item: Subagent | null = null;
   try {
     const row = db.prepare("SELECT data FROM subagents WHERE id = ?").get(id) as { data: string } | undefined;
-    return row ? rowToSubagent(row.data) : null;
+    item = row ? rowToSubagent(row.data) : null;
   } catch (error) { failSubagentsStore(root, "read", error); }
   finally { db.close(); }
+  if (item) assertSubagentBudget(item);
+  return item;
 }
 function put(root: string, item: Subagent): void {
   const db = openRegistryGuarded(root, "write");
