@@ -414,6 +414,31 @@ export function heartbeatJobFailureActor(job:unknown):string{
  if(job&&typeof job==="object"&&typeof (job as {profile?:unknown}).profile==="string"&&(job as {profile:string}).profile)return (job as {profile:string}).profile;
  return "sam";
 }
+// Execution-seam shape grading (gap found 2026-12-04, hourly
+// run 00:04 EST, filed at the 2026-12-05 00:04 EST run, proven
+// in this run's research): heartbeatJobs casts each stored
+// row's JSON straight to HeartbeatJob and the tick's agent
+// path handed job.prompt to runTurn with no grade, so a stored
+// prompt carried as a non-string (a number, null, a boolean,
+// an object - the shapes JSON can hold) died raw inside the
+// turn on relayCommandPrompt's content.trim() - the ledger
+// gained a turn-failed line AND a heartbeat-failed line
+// carrying the raw "content.trim is not a function", neither
+// naming the prompt field, and the agent-path catch advanced
+// lastRun, so the corrupt row refired every interval dressed
+// as a generic turn failure forever. The agent path now
+// grades the prompt before the turn: a non-string prompt dies
+// on this named plain Error (the shape only, never the
+// prompt's value), and the tick isolates the failure exactly
+// like a due-check grade failure - the job did not run, so
+// its lastRun does not advance, a one-shot that never fired
+// is not retired, and no turn-failed line is manufactured for
+// a turn that never happened. Script jobs never key on the
+// prompt (they carry "" by construction), so the grade sits
+// on the agent path only.
+export function assertHeartbeatJobPrompt(job:HeartbeatJob):void{
+ if(typeof job.prompt!=="string")throw Error("Heartbeat job prompt is not a string");
+}
 // When a job next fires: interval jobs keep the legacy arithmetic
 // (last run + interval, due now if never run); cron jobs fire at
 // the next wall-clock match after their last run (or creation)
@@ -1637,6 +1662,24 @@ export async function runHeartbeat(root:string,deps:HeartbeatDeps):Promise<{cons
     continue;
    }
   }else{
+   // Prompt shape grading (gap found 2026-12-04, hourly run
+   // 00:04 EST, filed at the 2026-12-05 00:04 EST run): the
+   // stored prompt rides into runTurn bare, so a non-string
+   // prompt died raw inside the turn and the catch below
+   // advanced lastRun on a job that never ran. A grade
+   // failure is isolated exactly like the due-check grade
+   // above - ONE heartbeat-failed line for this job alone
+   // and the tick moves on, lastRun untouched, no one-shot
+   // retirement - until the row is fixed.
+   try{assertHeartbeatJobPrompt(job);}
+   catch(e){
+    const actor=heartbeatJobFailureActor(job);
+    const name=heartbeatJobFailureName(job);
+    failed.push(name);
+    appendLog(root,{type:"job-failed",name,profile:actor,reason:heartbeatFailureReason(e)});
+    recordActivity(root,actor,"heartbeat-failed",heartbeatFailedSummary(name,e));
+    continue;
+   }
    // Job-failure isolation (gap found 2026-11-10, Phase C item 1 live
    // review): one job's failed turn must not fail the whole tick. The
    // script path already isolates; the agent path now does the same -
