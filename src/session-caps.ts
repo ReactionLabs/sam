@@ -75,11 +75,68 @@ function ledgerPath(root: string): string {
 // catch ledgers (noteCapTrip) can tell a read failure - already
 // ledgered here, under the seam that actually died - from a
 // failure of its own write, and never records it twice.
+// Turn tokens grading (gap found 2026-12-05, hourly run
+// 08:04 EST): the fold below casts each stored line
+// straight to CapsEvent and filters only on type / at /
+// chatId - the turn event's tokens was never graded,
+// while both consumers sum it raw (sessionCapStatus, the
+// turn-entry gate, and sessionUsageToday, the status
+// surface). A stored turn carried with tokens as anything
+// else therefore failed the spend bound OPEN through
+// arithmetic: a string concatenated ("900000" + "abc"
+// reads as the string "900000abc", the cap comparison
+// never fires, and the usage surface prints the garbage
+// as truth), a negative silently erased real spend
+// (900,000 real beside a stored -500,000 read as
+// 400,000), and a numeric string folded digit-wise
+// ("05000"). This ledger is a spend BOUND, and its read
+// seam already rules fail-closed for a dead read - a
+// misshapen summand reaches the same unbounded place a
+// dead read would, with no ledger line anywhere. The
+// fold now grades every admitted turn event's tokens
+// through this seam: a stored tokens that is not a
+// non-negative integer dies on this named plain Error
+// (the shape only, never the value). recordSessionTurn
+// writes max(0, floor(tokens)) by construction, so a
+// stored event exists only with a whole non-negative
+// count - a string, a fraction, a negative, NaN, null,
+// a boolean, or an object is misshapen here. A
+// non-negative integer passes, however large: the grade
+// is shape only, never a value ruling; whether a count
+// is plausible for a chat is not this seam's call. A
+// grade failure rides the read seam's standing handling
+// exactly (one session-caps-failed "ledger read" line,
+// the error tagged, a rethrow): per-record isolation is
+// impossible here by arithmetic - a summand cannot be
+// skipped without understating the bound - so the gate
+// fails the turn closed and the status surface surfaces
+// the error instead of a false number. Torn lines keep
+// their ignore contract (a line that does not parse was
+// never a record); cap events carry no tokens and are
+// not graded.
+export function assertSessionCapsTurnTokens(event: TurnEvent): void {
+  if (typeof event.tokens !== "number" || !Number.isInteger(event.tokens) || event.tokens < 0) throw Error("Session caps turn tokens is not a non-negative integer");
+}
+
 function readEvents(root: string, chatId = ""): CapsEvent[] {
   let raw: string | null;
   try {
     const path = ledgerPath(root);
     raw = existsSync(path) ? readFileSync(path, "utf8") : null;
+    if (raw === null) return [];
+    const events: CapsEvent[] = [];
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      let parsed: CapsEvent;
+      try {
+        parsed = JSON.parse(line) as CapsEvent;
+      } catch { continue; /* torn line ignored */ }
+      if (parsed && (parsed.type === "turn" || parsed.type === "cap") && typeof parsed.at === "string" && typeof parsed.chatId === "string") {
+        if (parsed.type === "turn") assertSessionCapsTurnTokens(parsed);
+        events.push(parsed);
+      }
+    }
+    return events;
   } catch (error) {
     recordSessionCapsFailure(root, "ledger read", chatId, error);
     if (error !== null && (typeof error === "object" || typeof error === "function")) {
@@ -87,16 +144,6 @@ function readEvents(root: string, chatId = ""): CapsEvent[] {
     }
     throw error;
   }
-  if (raw === null) return [];
-  const events: CapsEvent[] = [];
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      const parsed = JSON.parse(line) as CapsEvent;
-      if (parsed && (parsed.type === "turn" || parsed.type === "cap") && typeof parsed.at === "string" && typeof parsed.chatId === "string") events.push(parsed);
-    } catch { /* torn line ignored */ }
-  }
-  return events;
 }
 
 const dayOf = (iso: string): string => iso.slice(0, 10);
