@@ -21,7 +21,7 @@ import type { GoldfishChangeInput, GoldfishRecord } from "./goldfish.js";
 import { assessDelivery } from "./worthiness.js";
 import { runSkillCurator } from "./skill-author.js";
 import { compileSchedule, nextCronRun, ownerTimezone, scriptArgv, scriptCommandNames, validateTimezone } from "./schedule.js";
-import { assertDeliveryChannelId, assertDeliveryQueuedAt, assertDeliveryText, markAttemptFailed, markDelivered, markSuppressed, pendingDeliveries, queueDelivery } from "./delivery-outbox.js";
+import { assertDeliveryAttempts, assertDeliveryChannelId, assertDeliveryQueuedAt, assertDeliveryText, markAttemptFailed, markDelivered, markSuppressed, pendingDeliveries, queueDelivery } from "./delivery-outbox.js";
 import { execFile } from "node:child_process";
 
 // Heartbeats: SAM's scheduled self-maintenance and self-directed work.
@@ -1662,10 +1662,17 @@ export async function runHeartbeat(root:string,deps:HeartbeatDeps):Promise<{cons
    // misshapen stamp (a number parses as a far-future
    // year, an unparseable string as NaN) into a silent
    // "not recovered", so a crash redelivery masqueraded
-   // as a fresh delivery. The grades run channelId, then
-   // text, then queuedAt: one record, one complaint per
-   // tick, naming the first bad field.
-   try{assertDeliveryChannelId(pending);assertDeliveryText(pending);assertDeliveryQueuedAt(pending);}
+   // as a fresh delivery. The record's attempts rides it
+   // too (gap found 2026-12-05, hourly run 06:04 EST):
+   // the recovered verdict below compares it and the
+   // fold increments it, and a misshapen count (a string
+   // concatenates in the fold and never reaches the cap,
+   // a fraction reports "attempt 3.5 of 5") misstates
+   // the attempt number, the settled verdict, and the
+   // recovered verdict at once. The grades run channelId,
+   // then text, then queuedAt, then attempts: one record,
+   // one complaint per tick, naming the first bad field.
+   try{assertDeliveryChannelId(pending);assertDeliveryText(pending);assertDeliveryQueuedAt(pending);assertDeliveryAttempts(pending);}
    catch(e){
     appendLog(root,{type:"job-failed",name:pending.jobName,profile:pending.profile,reason:heartbeatFailureReason(e)});
     recordActivity(root,pending.profile,"heartbeat-failed",heartbeatFailedSummary(pending.jobName,e));

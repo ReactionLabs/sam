@@ -277,6 +277,37 @@ export function assertDeliveryText(record: DeliveryRecord): void {
 export function assertDeliveryQueuedAt(record: DeliveryRecord): void {
   if (typeof record.queuedAt !== "string" || !Number.isFinite(Date.parse(record.queuedAt))) throw Error("Delivery queuedAt is not a valid timestamp");
 }
+
+// Redelivery attempts grading (gap found 2026-12-05,
+// hourly run 06:04 EST): the same recovery loop reads the
+// record's attempt count ungraded - the recovered verdict
+// compares it (pending.attempts > 0), the fold increments
+// it (rec.attempts += 1), and markAttemptFailed announces
+// it in every delivery-failed line ("attempt N of 5") and
+// settles the record at the cap. A misshapen stored count
+// corrupts all three at once: a string "abc" never
+// settles (the fold concatenates, "abc1", "abc11", ...
+// and the >= cap comparison against a string never
+// fires), so the record redelivers forever while its
+// delivery-failed lines lie about the attempt number; a
+// fraction 2.5 reports "attempt 3.5 of 5"; a string "3"
+// folds to "31" on delivery. The recovery loop now
+// grades every pending record's attempts beside its
+// channelId, text, and queuedAt before deliver: a stored
+// attempts that is not a non-negative integer dies on
+// this named plain Error (the shape only, never the
+// value). queueDelivery writes 0 by construction and the
+// fold adds exactly 1 per delivered / attempt-failed
+// event, so a stored record exists only with a whole
+// count of attempts already made - a string, a fraction,
+// a negative, NaN, null, a boolean, or an object is
+// misshapen here. A non-negative integer passes, 999
+// included: the grade is shape only, never a value
+// ruling; whether a count is plausible for a pending
+// record is not this seam's call.
+export function assertDeliveryAttempts(record: DeliveryRecord): void {
+  if (typeof record.attempts !== "number" || !Number.isInteger(record.attempts) || record.attempts < 0) throw Error("Delivery attempts is not a non-negative integer");
+}
 export function deliverySummary(root: string): { pending: number; delivered: number; suppressed: number; failed: number; recovered: number } {
   const all = readDeliveries(root);
   return {
