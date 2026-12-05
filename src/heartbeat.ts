@@ -247,10 +247,27 @@ export function heartbeatCreationBlocker(root:string,name:string):string|null{
  *  channel can be removed AFTER a job names it, and that
  *  job's deliveries must queue and fail in the outbox,
  *  never silently - creation doors are where the check
- *  belongs. Null means the channel can be named (or none
+ *  belongs. A stored channel whose name is not a string
+ *  never folds: the fold filter skips it (it can never
+ *  match a string target) and the listing renders it
+ *  through heartbeatChannelFailureName, so one misshapen
+ *  row cannot wedge the gate for the well-formed channels
+ *  - the row itself stays nameable by exact id, and a
+ *  non-string caller value dies named in
+ *  normalizeHeartbeatChannelName instead of folding to
+ *  empty. Null means the channel can be named (or none
  *  was). */
+/** The shape-only name a channel-gate refusal carries when
+ *  the stored channel's own name is not a string (the
+ *  heartbeatJobFailureName precedent: the reporting surface
+ *  degrades instead of taking the refusal down with it). */
+export function heartbeatChannelFailureName(channel:unknown):string{
+ if(channel&&typeof channel==="object"&&typeof (channel as {name?:unknown}).name==="string")return (channel as {name:string}).name;
+ return "(channel name is not a string)";
+}
 export function normalizeHeartbeatChannelName(value:string):string{
- return (value??"").toLowerCase().replace(/[^a-z0-9]+/g,"");
+ if(typeof value!=="string")throw Error("Heartbeat channel name is not a string");
+ return value.toLowerCase().replace(/[^a-z0-9]+/g,"");
 }
 export function heartbeatChannelId(root:string,value:string):string|null{
  const known=channels(root);
@@ -261,9 +278,9 @@ export function heartbeatChannelBlocker(root:string,channelId:string|null|undefi
  if(heartbeatChannelId(root,channelId))return null;
  const known=channels(root);
  const target=normalizeHeartbeatChannelName(channelId);
- const matches=target?known.filter(c=>normalizeHeartbeatChannelName(c.name)===target):[];
+ const matches=target?known.filter(c=>typeof c.name==="string"&&normalizeHeartbeatChannelName(c.name)===target):[];
  const fix=matches.length===1?matches[0]:null;
- return "Unknown channel \""+channelId+"\" in heartbeat detail. Valid channels: "+(known.length?known.map(c=>c.name+" ("+c.id+")").join(", "):"none registered")+(fix?". Did you mean \""+fix.name+"\" ("+fix.id+")?":"");
+ return "Unknown channel \""+channelId+"\" in heartbeat detail. Valid channels: "+(known.length?known.map(c=>heartbeatChannelFailureName(c)+" ("+c.id+")").join(", "):"none registered")+(fix?". Did you mean \""+fix.name+"\" ("+fix.id+")?":"");
 }
 function normalizeHeartbeatProfileName(name:string):string{
  return name.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"");
