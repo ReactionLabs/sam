@@ -188,6 +188,44 @@ export function recordUsage(
   }
 }
 
+// Prompt/completion token grading (gap found 2026-12-05,
+// hourly run 09:04 EST): the fold below cast each stored
+// line straight to UsageEntry and filtered only on
+// validCount(totalTokens) - promptTokens and
+// completionTokens were never graded, while summarize's
+// add() sums all three raw into every bucket (totals,
+// byModel, byRoute, byTier, byActor). A stored count
+// carried as anything else therefore corrupted every
+// bucket through arithmetic while the one graded field
+// stayed true: a string concatenated ("900" + "abc"
+// beside real rows read promptTokens as the string
+// "900abc-500000900"), a negative silently erased real
+// spend from its bucket, and a numeric string folded
+// digit-wise ("3005000"). recordUsage writes only
+// validCount values by construction, so a stored entry
+// exists only with whole non-negative counts - a string,
+// a fraction, a negative, NaN, null, a boolean, or an
+// object is misshapen here. The fold now grades every
+// ADMITTED entry (the totalTokens filter keeps its
+// standing contract: a row whose total is misshapen is
+// not admitted, unchanged) through this seam: the first
+// misshapen count dies on a named plain Error (the shape
+// only, never the value). A non-negative safe integer
+// passes, however large: the grade is shape only, never
+// a value ruling. A grade failure rides the read seam's
+// standing fail-closed handling exactly (one usage-failed
+// "ledger read" line through recordUsageReadFailure and
+// a rethrow): per-record isolation is impossible here by
+// arithmetic - a summand cannot be skipped without
+// understating the spend record - so the summaries
+// surface the error instead of a false bucket. Torn
+// lines keep their ignore contract (a line that does not
+// parse was never a record).
+export function assertUsageTokenCounts(entry: UsageEntry): void {
+  if (!validCount(entry.promptTokens)) throw Error("Usage promptTokens is not a non-negative integer");
+  if (!validCount(entry.completionTokens)) throw Error("Usage completionTokens is not a non-negative integer");
+}
+
 export function readUsage(root: string): UsageEntry[] {
   // The read seam follows the house contract fail-closed (gap
   // found 2026-11-13, hourly run 19:04): this ledger is a spend
@@ -212,13 +250,21 @@ export function readUsage(root: string): UsageEntry[] {
     throw error;
   }
   if (raw === null) return [];
-  return raw
-    .split("\n")
-    .filter(Boolean)
-    .map(line => {
-      try { return JSON.parse(line) as UsageEntry; } catch { return null; }
-    })
-    .filter((x): x is UsageEntry => x !== null && validCount(x.totalTokens));
+  const entries: UsageEntry[] = [];
+  try {
+    for (const line of raw.split("\n")) {
+      if (!line) continue;
+      let parsed: UsageEntry | null;
+      try { parsed = JSON.parse(line) as UsageEntry; } catch { parsed = null; }
+      if (parsed === null || !validCount(parsed.totalTokens)) continue;
+      assertUsageTokenCounts(parsed);
+      entries.push(parsed);
+    }
+  } catch (error) {
+    recordUsageReadFailure(root, error);
+    throw error;
+  }
+  return entries;
 }
 
 export interface UsageBucket {
