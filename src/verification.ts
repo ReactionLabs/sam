@@ -159,6 +159,49 @@ function append(root: string, event: LedgerEvent): boolean {
   }
 }
 
+// A stored verification verdict's kind and passed ride
+// the fold ungraded (gap found 2026-12-05, hourly run
+// 15:04 EST, proven in that run's research): readEvents
+// admitted a verification event on its type and stamp
+// alone, so kind and passed rode in raw while
+// verificationStatus consumed them by truthiness and by
+// an else branch - a stored passed "false" (a truthy
+// string) beside a passing test read state "verified"
+// with buildPassed true, a stored kind "tes" counted as
+// the test pass, and a stored passed 0 read as a failure
+// by falsiness alone. The gate that decides whether work
+// may close as done was reading shapes it never graded.
+// recordVerification writes kind build/test and a boolean
+// passed by construction, so a stored verdict field that
+// is not one of those exists only from a pre-grade record
+// or a hand edit of the ledger file. The fold now grades
+// every ADMITTED verification event (the admission filter
+// keeps its standing contract: a record whose type is
+// not change/verification or whose stamp is not a string
+// is not admitted, unchanged; change events carry no
+// verdict and are never graded) through this seam: the
+// first misshapen field dies on a named plain Error
+// (the shape only, never the value; kind grades first,
+// then passed, the record's own field order). Any real
+// build/test kind and either boolean passes, however the
+// verdict went: the grade is shape only, never a ruling
+// on whether the run truly passed. A grade failure rides
+// the read seam's standing fail-closed handling exactly
+// (one verification-failed "read" line for "ledger"
+// through recordVerificationFailure and a rethrow):
+// per-record isolation is impossible here by the fold's
+// own logic - an epoch's pass flags are state folded
+// over every event in order, so a skipped verdict would
+// silently resurrect an earlier epoch's passes or erase
+// a recorded failure, and verification exists to fail
+// closed. Torn lines keep their ignore contract (a line
+// that does not parse was never a record).
+export function assertVerificationVerdict(event: LedgerEvent): void {
+  if (event.type !== "verification") return;
+  if (event.kind !== "build" && event.kind !== "test") throw Error("Verification kind is not a known verification kind");
+  if (typeof event.passed !== "boolean") throw Error("Verification passed is not a boolean");
+}
+
 function readEvents(root: string): LedgerEvent[] {
   let raw: string;
   try {
@@ -170,12 +213,19 @@ function readEvents(root: string): LedgerEvent[] {
     throw error;
   }
   const events: LedgerEvent[] = [];
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      const parsed = JSON.parse(line) as LedgerEvent;
-      if (parsed && (parsed.type === "change" || parsed.type === "verification") && typeof parsed.at === "string") events.push(parsed);
-    } catch { /* a torn final line is ignored, never fatal */ }
+  try {
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      let parsed: LedgerEvent | null = null;
+      try { parsed = JSON.parse(line) as LedgerEvent; } catch { /* a torn final line is ignored, never fatal */ }
+      if (parsed && (parsed.type === "change" || parsed.type === "verification") && typeof parsed.at === "string") {
+        assertVerificationVerdict(parsed);
+        events.push(parsed);
+      }
+    }
+  } catch (error) {
+    recordVerificationFailure(root, "read", "ledger", error);
+    throw error;
   }
   return events;
 }
