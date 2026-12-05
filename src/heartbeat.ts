@@ -439,6 +439,33 @@ export function heartbeatJobFailureActor(job:unknown):string{
 export function assertHeartbeatJobPrompt(job:HeartbeatJob):void{
  if(typeof job.prompt!=="string")throw Error("Heartbeat job prompt is not a string");
 }
+// Script shape grading (gap found 2026-12-05, hourly run
+// 01:04 EST): the sibling execution seam to the prompt grade
+// above. heartbeatJobs casts each stored row's JSON straight
+// to HeartbeatJob and the tick's script path handed job.script
+// to the script runner with no grade (job.script??"" - the ??
+// masks only null/undefined, every other non-string rides
+// through), so a stored script carried as a non-string reached
+// scriptArgv raw and died on scriptNameBlocker's "Unknown
+// script '42'..." - the stored VALUE echoed into the ledger,
+// the failure dressed as an ordinary script failure, and the
+// script-path catch advanced lastRun (a one-shot carrying the
+// corrupt row would even retire), burying the defect after
+// one complaint. The script path now grades the script before
+// the runner: a non-string script dies on this named plain
+// Error (the shape only, never the script's value), and the
+// tick isolates the failure exactly like a due-check grade
+// failure - the job did not run, so its lastRun does not
+// advance, a one-shot that never fired is not retired, and
+// the next tick complains again until the row is fixed. A
+// string script naming no allowlisted command keeps the
+// standing scriptArgv refusal - a value problem, not a shape
+// problem. Agent jobs never key on the script (they carry
+// none by construction), so the grade sits on the script
+// path only.
+export function assertHeartbeatJobScript(job:HeartbeatJob):void{
+ if(typeof job.script!=="string")throw Error("Heartbeat job script is not a string");
+}
 // When a job next fires: interval jobs keep the legacy arithmetic
 // (last run + interval, due now if never run); cron jobs fire at
 // the next wall-clock match after their last run (or creation)
@@ -1634,6 +1661,24 @@ export async function runHeartbeat(root:string,deps:HeartbeatDeps):Promise<{cons
   const isScript=job.mode==="script";
   let reply:string;
   if(isScript){
+   // Script shape grading (gap found 2026-12-05, hourly run
+   // 01:04 EST): the stored script rides into the runner
+   // bare, so a non-string script died as an "unknown
+   // script" script failure and the catch below advanced
+   // lastRun on a job that never ran. A grade failure is
+   // isolated exactly like the due-check grade above - ONE
+   // heartbeat-failed line for this job alone and the tick
+   // moves on, lastRun untouched, no one-shot retirement -
+   // until the row is fixed.
+   try{assertHeartbeatJobScript(job);}
+   catch(e){
+    const actor=heartbeatJobFailureActor(job);
+    const name=heartbeatJobFailureName(job);
+    failed.push(name);
+    appendLog(root,{type:"job-failed",name,profile:actor,reason:heartbeatFailureReason(e)});
+    recordActivity(root,actor,"heartbeat-failed",heartbeatFailedSummary(name,e));
+    continue;
+   }
    const runScript=deps.runScript??defaultRunScript(root);
    let outcome:{stdout:string;code:number;stderr?:string};
    try{outcome=await runScript(job.script??"");}
