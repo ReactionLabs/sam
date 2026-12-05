@@ -252,6 +252,53 @@ export function assertAnswerJudgeOverall(record: AnswerJudgeRecord): void {
   if (typeof record.overall !== "number" || !Number.isFinite(record.overall) || record.overall < 0 || record.overall > 5) throw Error("Answer judge overall is not a score between 0 and 5");
 }
 
+// Answer judge malformed grading (gap found 2026-12-05,
+// hourly run 17:04 EST): parseRecord above special-cases
+// only malformed === true (returning the record with
+// null scores / overall / verdict), so any other
+// non-boolean malformed rode the fold ungraded while
+// answerJudgeSummary, judgeRecordedTurns, the fixed-set
+// fold, and the status text all consume the flag by
+// truthiness (!r.malformed) to decide scored vs
+// malformed. A stored flag carried as anything else
+// therefore reclassified a record while its scores
+// stayed true: beside one clean scored record and one
+// real malformed record, a scored record stored with
+// malformed "false" (a truthy string) read summary
+// judged 1 / malformed 2 instead of judged 2 /
+// malformed 1 - a fully scored turn vanished from every
+// judge mean and counted as a judge failure it never
+// was. judgeAnswer writes malformed as a boolean by
+// construction (false on a scored record, true on the
+// fail-closed malformed record), so a stored record
+// exists only with a boolean flag - a string, a number,
+// null, a missing field, or an object is misshapen
+// here. The fold now grades every ADMITTED record (the
+// admission filter keeps its standing contract: a
+// record whose scores are misshapen, whose overall is
+// not a number, or whose null-score shape is not
+// admitted is never graded, unchanged) through this
+// seam: the first misshapen flag dies on a named plain
+// Error (the shape only, never the value). Either
+// boolean passes, however the record was judged: the
+// grade is shape only, never a ruling on whether the
+// record truly was malformed. The grade runs BEFORE
+// the overall grade in the fold, because the flag is
+// the classification that grade's malformed exemption
+// rides. A grade failure rides the read seam's
+// standing fail-closed handling exactly (one
+// answer-judge-failed "read" line through
+// recordAnswerJudgeFailure and a rethrow): per-record
+// isolation is impossible here by the fold's own logic
+// - the scored / malformed split is a classification
+// folded over every record, so a skipped flag would
+// silently rewrite the judge's scored history. Torn
+// lines keep their ignore contract (a line that does
+// not parse was never a record).
+export function assertAnswerJudgeMalformed(record: AnswerJudgeRecord): void {
+  if (typeof record.malformed !== "boolean") throw Error("Answer judge malformed is not a boolean");
+}
+
 /** Every recorded judge verdict, oldest first. A pure read on
  *  an install with no ledger creates nothing and reads []. */
 export function readAnswerScores(root: string): AnswerJudgeRecord[] {
@@ -271,6 +318,7 @@ export function readAnswerScores(root: string): AnswerJudgeRecord[] {
       let parsed: AnswerJudgeRecord | null = null;
       try { parsed = parseRecord(JSON.parse(line)); } catch { /* torn line ignored */ }
       if (parsed) {
+        assertAnswerJudgeMalformed(parsed);
         if (!parsed.malformed) assertAnswerJudgeOverall(parsed);
         records.push(parsed);
       }
