@@ -199,6 +199,32 @@ export function markSuppressed(root: string, id: string, reason: string): boolea
 export function pendingDeliveries(root: string): DeliveryRecord[] {
   return readDeliveries(root).filter(d => d.status === "pending");
 }
+
+// Redelivery channel shape grading (gap found 2026-12-05,
+// hourly run 03:04 EST): the fold above casts each stored
+// event's record straight to DeliveryRecord, and the
+// heartbeat tick's recovery loop used to hand
+// pending.channelId to deliver ungraded, so a record queued
+// before the job-side channelId grade existed (hourly run
+// 02:04), or left by a hand edit of the outbox file itself,
+// reached the channel send raw: deliverToChannel threw
+// "Delivery channel not found: 42" (the stored VALUE echoed
+// into the ledger), the failure ledgered as an ordinary
+// delivery attempt, and at the attempt cap the record
+// settled FAILED - store corruption buried as a flaky
+// channel. The recovery loop now grades every pending
+// record through this seam before deliver: a stored
+// channelId that is not a string dies on this named plain
+// Error (the shape only, never the value). Null is
+// misshapen here, unlike the job field: a queued record
+// exists only because a channel delivery was owed, so
+// channel-less is not a legal shape for a record. A string
+// channelId naming no registered channel keeps the
+// standing deliverToChannel refusal and the ordinary
+// attempt path - a value problem, not a shape problem.
+export function assertDeliveryChannelId(record: DeliveryRecord): void {
+  if (typeof record.channelId !== "string") throw Error("Delivery channelId is not a string");
+}
 export function deliverySummary(root: string): { pending: number; delivered: number; suppressed: number; failed: number; recovered: number } {
   const all = readDeliveries(root);
   return {

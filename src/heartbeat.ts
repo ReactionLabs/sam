@@ -21,7 +21,7 @@ import type { GoldfishChangeInput, GoldfishRecord } from "./goldfish.js";
 import { assessDelivery } from "./worthiness.js";
 import { runSkillCurator } from "./skill-author.js";
 import { compileSchedule, nextCronRun, ownerTimezone, scriptArgv, scriptCommandNames, validateTimezone } from "./schedule.js";
-import { markAttemptFailed, markDelivered, markSuppressed, pendingDeliveries, queueDelivery } from "./delivery-outbox.js";
+import { assertDeliveryChannelId, markAttemptFailed, markDelivered, markSuppressed, pendingDeliveries, queueDelivery } from "./delivery-outbox.js";
 import { execFile } from "node:child_process";
 
 // Heartbeats: SAM's scheduled self-maintenance and self-directed work.
@@ -1636,6 +1636,27 @@ export async function runHeartbeat(root:string,deps:HeartbeatDeps):Promise<{cons
   const deliverPending=deps.deliver;
   await guardTickStage(root,"deliveries",undefined,stageFailures,async()=>{
   for(const pending of pendingDeliveries(root)){
+   // Redelivery channel shape grading (gap found
+   // 2026-12-05, hourly run 03:04 EST): a pending record
+   // queued before the job-side channelId grade existed,
+   // or left by a hand edit of the outbox file, carried
+   // its stored channelId into deliver raw and failed as
+   // an ordinary delivery attempt until the cap buried it
+   // as FAILED. The grade failure is isolated per record
+   // exactly like the tick's other execution grades - ONE
+   // heartbeat-failed line for that record's job (the
+   // grade-failure seam, NOT the delivery-failed attempt
+   // shape, whose scorecard parser would fold a
+   // non-attempt line as unparseable) - and the loop moves
+   // on WITHOUT calling deliver, WITHOUT an attempt mark,
+   // and WITHOUT settling the record: it stays pending and
+   // complains again next tick until the row is fixed.
+   try{assertDeliveryChannelId(pending);}
+   catch(e){
+    appendLog(root,{type:"job-failed",name:pending.jobName,profile:pending.profile,reason:heartbeatFailureReason(e)});
+    recordActivity(root,pending.profile,"heartbeat-failed",heartbeatFailedSummary(pending.jobName,e));
+    continue;
+   }
    const recovered=pending.attempts>0||Date.parse(pending.queuedAt)<tickStart.getTime();
    try{
     await deliverPending(pending.channelId,pending.text);
