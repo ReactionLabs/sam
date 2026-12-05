@@ -466,6 +466,44 @@ export function assertHeartbeatJobPrompt(job:HeartbeatJob):void{
 export function assertHeartbeatJobScript(job:HeartbeatJob):void{
  if(typeof job.script!=="string")throw Error("Heartbeat job script is not a string");
 }
+// Channel shape grading (gap found 2026-12-05, hourly run
+// 02:04 EST): the third execution seam of the grading
+// series, after the prompt (00:04) and script (01:04)
+// grades. heartbeatJobs casts each stored row's JSON
+// straight to HeartbeatJob and the tick consumed
+// job.channelId ungraded at the delivery leg
+// (if(job.channelId) - every non-string truthy value rides
+// through), so a stored channelId carried as a non-string
+// reached the channel send raw: the job ran a full turn,
+// read changed, advanced lastRun, deliverToChannel threw
+// "Delivery channel not found: 42" (the stored VALUE echoed
+// into the ledger), the failure ledgered as an ordinary
+// delivery-failed, and the durable outbox kept a poisoned
+// pending record carrying the misshapen channelId that
+// every later tick redelivers and fails again until the
+// attempt cap settles it - store corruption dressed as a
+// flaky channel, a wasted turn in front of it, a poisoned
+// queue record behind it. A falsy non-string (false, 0)
+// was silently swallowed by the truthiness check instead:
+// the job read as channel-less and no line ever named the
+// field. The tick now grades the channelId for EVERY due
+// job right after the due check, before either path
+// executes (channelId is a job-level field both paths
+// consume at the shared delivery leg; grading only at
+// that leg would still spend the turn and save the
+// changed output before refusing): a stored channelId
+// that is neither a string nor null/undefined dies on
+// this named plain Error (the shape only, never the
+// value), and the tick isolates the failure exactly like
+// a due-check grade failure - the job did not run, so its
+// lastRun does not advance, a one-shot that never fired
+// is not retired, and no outbox record is queued. A string
+// channelId naming no registered channel keeps the
+// standing deliverToChannel refusal - a value problem,
+// not a shape problem.
+export function assertHeartbeatJobChannelId(job:HeartbeatJob):void{
+ if(job.channelId!==null&&job.channelId!==undefined&&typeof job.channelId!=="string")throw Error("Heartbeat job channelId is not a string or null");
+}
 // When a job next fires: interval jobs keep the legacy arithmetic
 // (last run + interval, due now if never run); cron jobs fire at
 // the next wall-clock match after their last run (or creation)
@@ -1658,6 +1696,26 @@ export async function runHeartbeat(root:string,deps:HeartbeatDeps):Promise<{cons
    continue;
   }
   if(!due)continue;
+  // Channel shape grading (gap found 2026-12-05, hourly
+  // run 02:04 EST): the stored channelId rides to the
+  // delivery leg bare, so a non-string channelId spent a
+  // full turn, advanced lastRun, and poisoned the durable
+  // outbox as an ordinary delivery failure. The grade sits
+  // here, before either path executes, because channelId
+  // is a job-level field both paths consume; a grade
+  // failure is isolated exactly like the due-check grade
+  // above - ONE heartbeat-failed line for this job alone
+  // and the tick moves on, lastRun untouched, no one-shot
+  // retirement, no outbox record - until the row is fixed.
+  try{assertHeartbeatJobChannelId(job);}
+  catch(e){
+   const actor=heartbeatJobFailureActor(job);
+   const name=heartbeatJobFailureName(job);
+   failed.push(name);
+   appendLog(root,{type:"job-failed",name,profile:actor,reason:heartbeatFailureReason(e)});
+   recordActivity(root,actor,"heartbeat-failed",heartbeatFailedSummary(name,e));
+   continue;
+  }
   const isScript=job.mode==="script";
   let reply:string;
   if(isScript){
