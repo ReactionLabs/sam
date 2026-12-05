@@ -422,7 +422,8 @@ export function removeHeartbeatJob(root:string,id:string):boolean{
  return deleteJobRow(root,id);
 }
 export function normalizeHeartbeatJobName(value:string):string{
- return (value??"").toLowerCase().replace(/[^a-z0-9]+/g,"");
+ if(typeof value!=="string")throw Error("Heartbeat job name is not a string");
+ return value.toLowerCase().replace(/[^a-z0-9]+/g,"");
 }
 /** The ONE source for why a heartbeat-job door cannot pick
  *  this job: the value names no job in the registry, so a
@@ -443,14 +444,22 @@ export function normalizeHeartbeatJobName(value:string):string{
  *  this text before anything is removed.
  *  removeHeartbeatJob keeps its boolean contract (false on
  *  a miss) for internal callers - the store seam stays
- *  permissive by design. Null means the job can be named. */
+ *  permissive by design. Null means the job can be named.
+ *  A stored job whose name is not a string never folds: the
+ *  fold filter skips it (it can never match a string target)
+ *  and the listing renders it through
+ *  heartbeatJobFailureName, so one misshapen row cannot wedge
+ *  the gate for the well-formed jobs - the row itself stays
+ *  removable by exact id, and a non-string caller value dies
+ *  named in normalizeHeartbeatJobName instead of folding to
+ *  empty. */
 export function heartbeatJobBlocker(root:string,idOrName:string):string|null{
  const known=heartbeatJobs(root);
  if(known.some(j=>j.id===idOrName||j.name===idOrName))return null;
- const target=normalizeHeartbeatJobName(idOrName??"");
- const matches=target?known.filter(j=>normalizeHeartbeatJobName(j.name)===target):[];
+ const target=normalizeHeartbeatJobName(idOrName);
+ const matches=target?known.filter(j=>typeof j.name==="string"&&normalizeHeartbeatJobName(j.name)===target):[];
  const fix=matches.length===1?matches[0]:null;
- return "Heartbeat job not found: \""+idOrName+"\". Heartbeat jobs: "+(known.length?known.map(j=>j.name+" ("+j.id+")").join(", "):"none registered")+(fix?". Did you mean \""+fix.name+"\" ("+fix.id+")?":"");
+ return "Heartbeat job not found: \""+idOrName+"\". Heartbeat jobs: "+(known.length?known.map(j=>heartbeatJobFailureName(j)+" ("+j.id+")").join(", "):"none registered")+(fix?". Did you mean \""+fix.name+"\" ("+fix.id+")?":"");
 }
 export function findHeartbeatJob(root:string,idOrName:string):HeartbeatJob{
  const found=heartbeatJobs(root).find(j=>j.id===idOrName)??heartbeatJobs(root).find(j=>j.name===idOrName);
