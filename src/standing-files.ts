@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ChatStore } from "./chats.js";
+import { heartbeatProfileFailureName } from "./heartbeat.js";
 import { readActivity, recordActivity } from "./activity.js";
 import { errorReason } from "./error-reason.js";
 
@@ -70,7 +71,20 @@ export function knownProfileNames(root: string): string[] {
   try { return ["sam", ...db.agents().map(a => a.name)]; }
   finally { db.close(); }
 }
-function normalizeStandingProfileName(name: string): string {
+/** The fold for a standing-file profile name: a stored agent
+ *  name carried as a non-string (a blob, the one non-string
+ *  value a TEXT-affinity column can hold) used to throw raw
+ *  "name.toLowerCase is not a function" out of every call -
+ *  a folded good name, an unknown name, and a numeric caller
+ *  all died raw, and the standing-files profile door (and the
+ *  standingSummary read behind the dashboard status) was
+ *  wedged for every profile while the corrupt row sat in the
+ *  store. A non-string caller value now dies named instead of
+ *  folding to empty (the `?? ""` mask in the blocker is gone
+ *  with it), and the fold filter skips non-string stored names
+ *  (one can never fold-match a string target). */
+export function normalizeStandingProfileName(name: string): string {
+  if (typeof name !== "string") throw new Error("Standing file profile name is not a string");
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 }
 /** The ONE source carrying the standing-files door's profile
@@ -95,10 +109,10 @@ function normalizeStandingProfileName(name: string): string {
 export function standingFileProfileBlocker(root: string, profile: string): string | null {
   const names = knownProfileNames(root);
   if (names.includes(profile)) return null;
-  const target = normalizeStandingProfileName(profile ?? "");
-  const matches = target ? names.filter(n => normalizeStandingProfileName(n) === target) : [];
+  const target = normalizeStandingProfileName(profile);
+  const matches = target ? names.filter(n => typeof n === "string" && normalizeStandingProfileName(n) === target) : [];
   const fix = matches.length === 1 ? matches[0] : null;
-  return "Unknown profile \"" + profile + "\" in standing file detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+  return "Unknown profile \"" + profile + "\" in standing file detail. Valid profiles: " + names.map(n => heartbeatProfileFailureName(n)).join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
 }
 function assertKnownProfile(root: string, profile: string): void {
   const blocker = standingFileProfileBlocker(root, profile);
@@ -315,6 +329,13 @@ export function clearStandingFile(root: string, profile: string, name: string): 
 export function standingSummary(root: string): Array<{ profile: string; files: string[]; chars: number }> {
   const out: Array<{ profile: string; files: string[]; chars: number }> = [];
   for (const profile of knownProfileNames(root)) {
+    // A stored profile whose name is not a string is not
+    // nameable by any door (a blob never equals a string) and
+    // its standing files cannot be read by name, so the summary
+    // skips the row instead of dying on it - the well-formed
+    // profiles still read, and the bad row stays repairable
+    // by hand.
+    if (typeof profile !== "string") continue;
     const entries = listStandingFiles(root, profile).filter(e => e.present);
     if (entries.length) out.push({ profile, files: entries.map(e => e.name), chars: entries.reduce((n, e) => n + e.chars, 0) });
   }
