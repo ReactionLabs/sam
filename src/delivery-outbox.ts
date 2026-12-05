@@ -249,6 +249,34 @@ export function assertDeliveryChannelId(record: DeliveryRecord): void {
 export function assertDeliveryText(record: DeliveryRecord): void {
   if (typeof record.text !== "string") throw Error("Delivery text is not a string");
 }
+
+// Redelivery queuedAt grading (gap found 2026-12-05,
+// hourly run 05:04 EST): the same recovery loop computed
+// the record's recovered verdict from
+// Date.parse(pending.queuedAt) ungraded, and Date.parse
+// coerces whatever it is handed - a stored number 42
+// parses as the year 2042, an unparseable string or null
+// parses as NaN, and every one of those reads as "not
+// recovered", so a record that was in truth queued before
+// a crash and redelivered (the at-least-once leg's whole
+// signal) was delivered and ledgered as a fresh delivery,
+// and the recovered counts folded from that flag were
+// wrong for that record forever. The recovery loop now
+// grades every pending record's queuedAt beside its
+// channelId and text before deliver: a stored queuedAt
+// that is not a string, or does not parse to a finite
+// time, dies on this named plain Error (the shape only,
+// never the value). Null is misshapen here, as with the
+// other fields: queueDelivery writes toISOString() by
+// construction, so a queued record exists only with a
+// real queue stamp. A parseable string passes, "42"
+// included (it parses as a real, if odd, date) - the
+// grade is shape plus parseability, never a value
+// ruling; whether a stamp is plausible is not this
+// seam's call.
+export function assertDeliveryQueuedAt(record: DeliveryRecord): void {
+  if (typeof record.queuedAt !== "string" || !Number.isFinite(Date.parse(record.queuedAt))) throw Error("Delivery queuedAt is not a valid timestamp");
+}
 export function deliverySummary(root: string): { pending: number; delivered: number; suppressed: number; failed: number; recovered: number } {
   const all = readDeliveries(root);
   return {

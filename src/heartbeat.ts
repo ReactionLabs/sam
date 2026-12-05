@@ -21,7 +21,7 @@ import type { GoldfishChangeInput, GoldfishRecord } from "./goldfish.js";
 import { assessDelivery } from "./worthiness.js";
 import { runSkillCurator } from "./skill-author.js";
 import { compileSchedule, nextCronRun, ownerTimezone, scriptArgv, scriptCommandNames, validateTimezone } from "./schedule.js";
-import { assertDeliveryChannelId, assertDeliveryText, markAttemptFailed, markDelivered, markSuppressed, pendingDeliveries, queueDelivery } from "./delivery-outbox.js";
+import { assertDeliveryChannelId, assertDeliveryQueuedAt, assertDeliveryText, markAttemptFailed, markDelivered, markSuppressed, pendingDeliveries, queueDelivery } from "./delivery-outbox.js";
 import { execFile } from "node:child_process";
 
 // Heartbeats: SAM's scheduled self-maintenance and self-directed work.
@@ -1656,7 +1656,16 @@ export async function runHeartbeat(root:string,deps:HeartbeatDeps):Promise<{cons
    // argument of the same send, and a non-string text
    // reached the channel send raw and buried the record
    // at the attempt cap exactly as a bad channelId did.
-   try{assertDeliveryChannelId(pending);assertDeliveryText(pending);}
+   // The record's queuedAt rides it too (gap found
+   // 2026-12-05, hourly run 05:04 EST): the recovered
+   // verdict below parses it, and Date.parse coerces a
+   // misshapen stamp (a number parses as a far-future
+   // year, an unparseable string as NaN) into a silent
+   // "not recovered", so a crash redelivery masqueraded
+   // as a fresh delivery. The grades run channelId, then
+   // text, then queuedAt: one record, one complaint per
+   // tick, naming the first bad field.
+   try{assertDeliveryChannelId(pending);assertDeliveryText(pending);assertDeliveryQueuedAt(pending);}
    catch(e){
     appendLog(root,{type:"job-failed",name:pending.jobName,profile:pending.profile,reason:heartbeatFailureReason(e)});
     recordActivity(root,pending.profile,"heartbeat-failed",heartbeatFailedSummary(pending.jobName,e));
