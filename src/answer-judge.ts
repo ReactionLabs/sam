@@ -208,6 +208,50 @@ function parseRecord(data: unknown): AnswerJudgeRecord | null {
   return v as AnswerJudgeRecord;
 }
 
+// Answer judge overall grading (gap found 2026-12-05,
+// hourly run 12:04 EST): parseRecord above admits a scored
+// record on its at / model / summary strings and grades
+// every per-dimension score (a number, 0 to 5, or the
+// record is not admitted) - but the overall field was
+// admitted on typeof number alone, with no range grade,
+// while answerJudgeSummary sums overall raw into
+// meanOverall and the recorded-turns / fixed-set folds
+// sum the same field into their means. A stored overall
+// carried outside the rubric's domain therefore corrupted
+// every judge mean while the graded fields stayed true:
+// beside records whose four dimension scores are all a
+// clean 5, a stored 999 read meanOverall 502 and a stored
+// -500 read -247.5, with byDimension a clean 5 throughout.
+// judgeAnswer writes overall = overallOf(scores) (the
+// mean of four integer 0-5 scores, rounded to two
+// decimals) by construction, so a stored record exists
+// only with an overall inside 0 to 5 - a number outside
+// that domain, or not a finite number at all, is
+// misshapen here. The fold now grades every ADMITTED
+// scored record (the admission filter keeps its standing
+// contract: a record whose scores are misshapen or out
+// of range, or whose overall is not a number at all, is
+// not admitted, unchanged; malformed records keep their
+// null overall by construction and are never graded)
+// through this seam: the first misshapen overall dies on
+// a named plain Error (the shape only, never the value).
+// Any finite number inside 0 to 5 passes, however
+// inconsistent with the record's own dimension scores:
+// the grade is domain only, never a plausibility or
+// consistency ruling. A grade failure rides the read
+// seam's standing fail-closed handling exactly (one
+// answer-judge-failed "read" line through
+// recordAnswerJudgeFailure and a rethrow): per-record
+// isolation is impossible here by arithmetic - a mean's
+// summand cannot be skipped without understating the
+// judge's record, so the surfaces surface the error
+// instead of a false mean. Torn lines keep their ignore
+// contract (a line that does not parse was never a
+// record).
+export function assertAnswerJudgeOverall(record: AnswerJudgeRecord): void {
+  if (typeof record.overall !== "number" || !Number.isFinite(record.overall) || record.overall < 0 || record.overall > 5) throw Error("Answer judge overall is not a score between 0 and 5");
+}
+
 /** Every recorded judge verdict, oldest first. A pure read on
  *  an install with no ledger creates nothing and reads []. */
 export function readAnswerScores(root: string): AnswerJudgeRecord[] {
@@ -220,9 +264,22 @@ export function readAnswerScores(root: string): AnswerJudgeRecord[] {
     throw error;
   }
   if (raw === null) return [];
-  return raw.split("\n").filter(Boolean).map(line => {
-    try { return parseRecord(JSON.parse(line)); } catch { return null; }
-  }).filter((x): x is AnswerJudgeRecord => x !== null);
+  try {
+    const records: AnswerJudgeRecord[] = [];
+    for (const line of raw.split("\n")) {
+      if (!line) continue;
+      let parsed: AnswerJudgeRecord | null = null;
+      try { parsed = parseRecord(JSON.parse(line)); } catch { /* torn line ignored */ }
+      if (parsed) {
+        if (!parsed.malformed) assertAnswerJudgeOverall(parsed);
+        records.push(parsed);
+      }
+    }
+    return records;
+  } catch (error) {
+    recordAnswerJudgeFailure(root, "read", error);
+    throw error;
+  }
 }
 
 export interface AnswerJudgeSummary {
