@@ -66,6 +66,33 @@ function ledgerPath(root: string): string {
   return join(dir, "delivery-ledger.jsonl");
 }
 
+/** The grade every parsed delivery-ledger entry's verdict
+ *  passes at the read fold (gap found 2026-12-05, hourly
+ *  run 16:04 EST): readDeliveryLedger cast each parsed
+ *  line straight to DeliveryLedgerEntry, so deliver rode
+ *  the fold ungraded while assessDelivery's duplicate and
+ *  rate memory, deliveryLedgerSummary, the deliveries
+ *  scorecard, and the status delivered / suppressed
+ *  counts consumed it by truthiness - a stored deliver
+ *  "false" (a truthy string) on a law-held entry counted
+ *  as delivered, fed the gate's duplicate memory (the
+ *  held text would block its own redelivery for 6h), and
+ *  burned one of the profile's 3 hourly proactive slots.
+ *  The grade is shape only, never the value: either
+ *  boolean passes, however the gate judged. A grade
+ *  failure rides the read seam's standing fail-closed
+ *  handling in readDeliveryLedger below (one
+ *  worthiness-failed "read" line and a rethrow):
+ *  per-record isolation is impossible by the fold's own
+ *  logic, since the duplicate and rate memory are state
+ *  folded over every entry in order, so a skipped verdict
+ *  would silently rewrite what the gate believes it
+ *  already sent. Torn lines keep their ignore contract
+ *  (a line that does not parse was never a record). */
+export function assertWorthinessDeliver(entry: DeliveryLedgerEntry): void {
+  if (typeof entry?.deliver !== "boolean") throw Error("Worthiness deliver is not a boolean");
+}
+
 export function readDeliveryLedger(root: string, limit = 50, ctx?: { profile: string; kind: string }): DeliveryLedgerEntry[] {
   // The read seam follows the house contract fail-closed (gap
   // found 2026-11-14): this ledger is the gate's only memory
@@ -102,9 +129,22 @@ export function readDeliveryLedger(root: string, limit = 50, ctx?: { profile: st
   }
   if (raw === null) return [];
   const out: DeliveryLedgerEntry[] = [];
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    try { out.push(JSON.parse(line) as DeliveryLedgerEntry); } catch { /* a torn line is skipped, never fatal */ }
+  try {
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      let parsed: DeliveryLedgerEntry | null = null;
+      try { parsed = JSON.parse(line) as DeliveryLedgerEntry; } catch { /* a torn line is skipped, never fatal */ }
+      if (parsed === null) continue;
+      assertWorthinessDeliver(parsed);
+      out.push(parsed);
+    }
+  } catch (error) {
+    if (ctx) recordWorthinessFailure(root, "read", ctx.profile, ctx.kind, null, error);
+    else recordWorthinessReadFailure(root, error);
+    if (error !== null && (typeof error === "object" || typeof error === "function")) {
+      (error as { worthinessReadLedgered?: boolean }).worthinessReadLedgered = true;
+    }
+    throw error;
   }
   return out.slice(-limit);
 }
