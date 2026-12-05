@@ -225,6 +225,30 @@ export function pendingDeliveries(root: string): DeliveryRecord[] {
 export function assertDeliveryChannelId(record: DeliveryRecord): void {
   if (typeof record.channelId !== "string") throw Error("Delivery channelId is not a string");
 }
+
+// Redelivery text shape grading (gap found 2026-12-05,
+// hourly run 04:04 EST): the same recovery loop handed
+// pending.text to deliver ungraded, and text is the payload
+// itself - the other argument of the same send. A record
+// queued before the queue existed, or left by a hand edit
+// of the outbox file, carried a non-string text into the
+// channel send raw: the send rejected it (the Telegram API
+// takes a string text), each failure ledgered as an
+// ordinary delivery attempt, and at the attempt cap the
+// record settled FAILED - store corruption buried as a
+// flaky channel, one field over from the channelId grade
+// above. The recovery loop now grades every pending
+// record's text beside its channelId before deliver: a
+// stored text that is not a string dies on this named
+// plain Error (the shape only, never the value - the text
+// is the person's reply and never enters a refusal). Null
+// is misshapen here, as with the channelId: a queued
+// record exists only because a reply was owed, so
+// text-less is not a legal shape for a record. An empty
+// string is a string and passes - the grade is shape only.
+export function assertDeliveryText(record: DeliveryRecord): void {
+  if (typeof record.text !== "string") throw Error("Delivery text is not a string");
+}
 export function deliverySummary(root: string): { pending: number; delivered: number; suppressed: number; failed: number; recovered: number } {
   const all = readDeliveries(root);
   return {

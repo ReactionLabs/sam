@@ -21,7 +21,7 @@ import type { GoldfishChangeInput, GoldfishRecord } from "./goldfish.js";
 import { assessDelivery } from "./worthiness.js";
 import { runSkillCurator } from "./skill-author.js";
 import { compileSchedule, nextCronRun, ownerTimezone, scriptArgv, scriptCommandNames, validateTimezone } from "./schedule.js";
-import { assertDeliveryChannelId, markAttemptFailed, markDelivered, markSuppressed, pendingDeliveries, queueDelivery } from "./delivery-outbox.js";
+import { assertDeliveryChannelId, assertDeliveryText, markAttemptFailed, markDelivered, markSuppressed, pendingDeliveries, queueDelivery } from "./delivery-outbox.js";
 import { execFile } from "node:child_process";
 
 // Heartbeats: SAM's scheduled self-maintenance and self-directed work.
@@ -1651,7 +1651,12 @@ export async function runHeartbeat(root:string,deps:HeartbeatDeps):Promise<{cons
    // on WITHOUT calling deliver, WITHOUT an attempt mark,
    // and WITHOUT settling the record: it stays pending and
    // complains again next tick until the row is fixed.
-   try{assertDeliveryChannelId(pending);}
+   // The record's text rides the same grade (gap found
+   // 2026-12-05, hourly run 04:04 EST): it is the payload
+   // argument of the same send, and a non-string text
+   // reached the channel send raw and buried the record
+   // at the attempt cap exactly as a bad channelId did.
+   try{assertDeliveryChannelId(pending);assertDeliveryText(pending);}
    catch(e){
     appendLog(root,{type:"job-failed",name:pending.jobName,profile:pending.profile,reason:heartbeatFailureReason(e)});
     recordActivity(root,pending.profile,"heartbeat-failed",heartbeatFailedSummary(pending.jobName,e));
