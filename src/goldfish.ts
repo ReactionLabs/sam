@@ -172,6 +172,48 @@ function appendRecord(root: string, record: GoldfishRecord): void {
   }
 }
 
+// Goldfish changeCount grading (gap found 2026-12-05,
+// hourly run 11:04 EST): the fold below cast each stored
+// line straight to GoldfishRecord and admitted it only on
+// verdict PASS / BLOCK and an Array changeHashes - the
+// changeCount field was never graded, while goldfishStatus
+// rides it through the coverage arithmetic raw (the
+// covered offset slice, the tail slice through Math.min,
+// the strict changeCount === changes.length covers test,
+// and uncoveredChanges = changes.length - Math.min(...)),
+// and runGoldfishReview rides the latest record's
+// changeCount as its covered offset. A stored count
+// carried as anything else therefore corrupted the
+// reviewer's coverage while the graded fields stayed
+// true: "abc" read uncoveredChanges as NaN, -5 read an
+// impossible 8 uncovered over a total of 3, "3" read
+// exact coverage as stale on type alone, and 2.5 read
+// uncovered 0.5. runGoldfishReview writes changeCount =
+// changes.length by construction, so a stored record
+// exists only with a whole non-negative count - a string,
+// a fraction, a negative, NaN, null, a boolean, or an
+// object is misshapen here. The fold now grades every
+// ADMITTED record (the verdict / changeHashes filter
+// keeps its standing contract: a record whose verdict or
+// hashes are misshapen is not admitted, unchanged)
+// through this seam: the first misshapen count dies on a
+// named plain Error (the shape only, never the value). A
+// non-negative safe integer passes, however large: the
+// grade is shape only, never a value ruling. A grade
+// failure rides the read seam's standing fail-closed
+// handling exactly (one goldfish-failed "read" line for
+// "ledger" through recordGoldfishFailure and a rethrow):
+// per-record isolation is impossible here by arithmetic -
+// a coverage offset cannot be skipped without misstating
+// which changes a review covered, and a goldfish verdict
+// is a permission, so the surfaces surface the error
+// instead of a false coverage state. Torn lines keep
+// their ignore contract (a line that does not parse was
+// never a record).
+export function assertGoldfishChangeCount(record: GoldfishRecord): void {
+  if (typeof record.changeCount !== "number" || !Number.isSafeInteger(record.changeCount) || record.changeCount < 0) throw Error("Goldfish changeCount is not a non-negative integer");
+}
+
 function readRecords(root: string): GoldfishRecord[] {
   const path = recordsPath(root);
   if (!existsSync(path)) return [];
@@ -183,12 +225,19 @@ function readRecords(root: string): GoldfishRecord[] {
     throw error;
   }
   const records: GoldfishRecord[] = [];
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      const parsed = JSON.parse(line) as GoldfishRecord;
-      if (parsed && (parsed.verdict === "PASS" || parsed.verdict === "BLOCK") && Array.isArray(parsed.changeHashes)) records.push(parsed);
-    } catch { /* torn line ignored */ }
+  try {
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      let parsed: GoldfishRecord | null = null;
+      try { parsed = JSON.parse(line) as GoldfishRecord; } catch { /* torn line ignored */ }
+      if (parsed && (parsed.verdict === "PASS" || parsed.verdict === "BLOCK") && Array.isArray(parsed.changeHashes)) {
+        assertGoldfishChangeCount(parsed);
+        records.push(parsed);
+      }
+    }
+  } catch (error) {
+    recordGoldfishFailure(root, "read", "ledger", error);
+    throw error;
   }
   return records;
 }
