@@ -21,7 +21,7 @@ import type { GoldfishChangeInput, GoldfishRecord } from "./goldfish.js";
 import { assessDelivery } from "./worthiness.js";
 import { runSkillCurator } from "./skill-author.js";
 import { compileSchedule, nextCronRun, ownerTimezone, scriptArgv, scriptCommandNames, validateTimezone } from "./schedule.js";
-import { assertDeliveryAttempts, assertDeliveryChannelId, assertDeliveryQueuedAt, assertDeliveryStatus, assertDeliveryText, markAttemptFailed, markDelivered, markSuppressed, pendingDeliveries, queueDelivery, readDeliveries } from "./delivery-outbox.js";
+import { assertDeliveryAttempts, assertDeliveryChannelId, assertDeliveryQueuedAt, assertDeliveryRecovered, assertDeliveryStatus, assertDeliveryText, markAttemptFailed, markDelivered, markSuppressed, pendingDeliveries, queueDelivery, readDeliveries } from "./delivery-outbox.js";
 import { execFile } from "node:child_process";
 
 // Heartbeats: SAM's scheduled self-maintenance and self-directed work.
@@ -1656,6 +1656,31 @@ export async function runHeartbeat(root:string,deps:HeartbeatDeps):Promise<{cons
    // it. Only a record graded "pending" rides the
    // field grades and the deliver path below.
    try{assertDeliveryStatus(pending);}
+   catch(e){
+    appendLog(root,{type:"job-failed",name:pending.jobName,profile:pending.profile,reason:heartbeatFailureReason(e)});
+    recordActivity(root,pending.profile,"heartbeat-failed",heartbeatFailedSummary(pending.jobName,e));
+    continue;
+   }
+   // Redelivery recovered grading (gap found 2026-12-05,
+   // hourly run 14:04 EST): the record's recovered flag
+   // rides beside its status, graded for EVERY record
+   // before the terminal skip below, because
+   // deliverySummary counts recovered on records of
+   // every status (d.deliveredAt && d.recovered) - a
+   // stored truthy non-boolean on a delivered record is
+   // the same false recovered count as on a pending
+   // one, and the fold's delivered transition
+   // (!!event.recovered || rec.recovered) lets it
+   // survive even a fresh delivery whose own flag is
+   // false. A grade failure is isolated per record
+   // exactly like the status grade above - ONE
+   // heartbeat-failed line for that record's job, no
+   // deliver call, no attempt mark, no settle - and
+   // the record stays as stored and complains again
+   // next tick until the row is fixed. The grades run
+   // status, then recovered: one record, one complaint
+   // per tick, naming the first bad field.
+   try{assertDeliveryRecovered(pending);}
    catch(e){
     appendLog(root,{type:"job-failed",name:pending.jobName,profile:pending.profile,reason:heartbeatFailureReason(e)});
     recordActivity(root,pending.profile,"heartbeat-failed",heartbeatFailedSummary(pending.jobName,e));

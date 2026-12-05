@@ -345,6 +345,39 @@ export function assertDeliveryAttempts(record: DeliveryRecord): void {
 export function assertDeliveryStatus(record: DeliveryRecord): void {
   if (record.status !== "pending" && record.status !== "delivered" && record.status !== "suppressed" && record.status !== "failed") throw Error("Delivery status is not a known delivery status");
 }
+
+// Redelivery recovered grading (gap found 2026-12-05,
+// hourly run 14:04 EST): the fold above spreads each
+// queued event's record straight into the folded
+// DeliveryRecord, and the delivered transition computes
+// rec.recovered = !!event.recovered || rec.recovered, so
+// a stored queued record's recovered rides the fold
+// ungraded and a truthy non-boolean survives a delivered
+// event whose own recovered is false. Every consumer
+// trusts it as a boolean: deliverySummary counts
+// d.deliveredAt && d.recovered as the recovered count
+// (the outbox scorecard's Recovered line and the status
+// payload fold the same summary), and the record dumps
+// print it raw - a stored "yes" beside a stored
+// deliveredAt on a record still pending counted as a
+// recovered delivery that never happened, and stayed
+// counted after a fresh (recovered:false) delivery.
+// The recovery loop now grades every record's recovered
+// beside its status, before the terminal skip (the
+// status grade's placement, because the summary counts
+// recovered on records of every status): a stored
+// recovered that is not a boolean dies on this named
+// plain Error (the shape only, never the value).
+// queueDelivery writes false by construction and the
+// fold writes only booleans, so a stored record exists
+// only with a boolean flag - a string, a number, null,
+// or an object is misshapen here. True and false both
+// pass, however plausible: the grade is shape only,
+// never a ruling on whether this delivery truly was a
+// crash recovery.
+export function assertDeliveryRecovered(record: DeliveryRecord): void {
+  if (typeof record.recovered !== "boolean") throw Error("Delivery recovered is not a boolean");
+}
 export function deliverySummary(root: string): { pending: number; delivered: number; suppressed: number; failed: number; recovered: number } {
   const all = readDeliveries(root);
   return {
