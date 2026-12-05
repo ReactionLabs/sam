@@ -308,6 +308,43 @@ export function assertDeliveryQueuedAt(record: DeliveryRecord): void {
 export function assertDeliveryAttempts(record: DeliveryRecord): void {
   if (typeof record.attempts !== "number" || !Number.isInteger(record.attempts) || record.attempts < 0) throw Error("Delivery attempts is not a non-negative integer");
 }
+
+// Redelivery status grading (gap found 2026-12-05, hourly
+// run 07:04 EST): the fold above casts each queued event's
+// record straight to DeliveryRecord, and every consumer
+// keys on the folded status - pendingDeliveries filters
+// status === "pending", deliverySummary counts only the
+// four exact statuses, and the tick's recovery loop only
+// ever saw what pendingDeliveries returned. A stored
+// status carried as anything else (a folded "PENDING", a
+// typo "pendin", a number, null) therefore read as
+// silently absent: the record was never redelivered (it
+// is not pending), never counted (it matches no summary
+// bucket), and never complained about (the recovery loop
+// grades only pending records, so a misshapen status
+// removed the record from the very leg that would grade
+// its other fields) - a delivery owed, invisible
+// everywhere. The fold's own transitions are safe (a
+// delivered / attempt-failed / suppressed / failed event
+// overwrites the folded status deterministically), so
+// only a queued record with no transition event yet can
+// carry a misshapen status into the fold - exactly the
+// crash-redelivery case the leg exists for. The recovery
+// loop now iterates the full fold and grades every
+// record's status FIRST through this seam: a stored
+// status that is not exactly one of the four known
+// statuses dies on this named plain Error (the shape
+// only, never the value). queueDelivery writes "pending"
+// by construction and the fold writes the other three, so
+// a stored record exists only with one of the four - a
+// folded case, a typo, a non-string, or null is
+// misshapen here. A valid terminal status passes and is
+// skipped silently by the loop, exactly as
+// pendingDeliveries skipped it; a valid "pending" passes
+// and rides the four standing grades unchanged.
+export function assertDeliveryStatus(record: DeliveryRecord): void {
+  if (record.status !== "pending" && record.status !== "delivered" && record.status !== "suppressed" && record.status !== "failed") throw Error("Delivery status is not a known delivery status");
+}
 export function deliverySummary(root: string): { pending: number; delivered: number; suppressed: number; failed: number; recovered: number } {
   const all = readDeliveries(root);
   return {

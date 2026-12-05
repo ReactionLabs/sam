@@ -21,7 +21,7 @@ import type { GoldfishChangeInput, GoldfishRecord } from "./goldfish.js";
 import { assessDelivery } from "./worthiness.js";
 import { runSkillCurator } from "./skill-author.js";
 import { compileSchedule, nextCronRun, ownerTimezone, scriptArgv, scriptCommandNames, validateTimezone } from "./schedule.js";
-import { assertDeliveryAttempts, assertDeliveryChannelId, assertDeliveryQueuedAt, assertDeliveryText, markAttemptFailed, markDelivered, markSuppressed, pendingDeliveries, queueDelivery } from "./delivery-outbox.js";
+import { assertDeliveryAttempts, assertDeliveryChannelId, assertDeliveryQueuedAt, assertDeliveryStatus, assertDeliveryText, markAttemptFailed, markDelivered, markSuppressed, pendingDeliveries, queueDelivery, readDeliveries } from "./delivery-outbox.js";
 import { execFile } from "node:child_process";
 
 // Heartbeats: SAM's scheduled self-maintenance and self-directed work.
@@ -1635,7 +1635,33 @@ export async function runHeartbeat(root:string,deps:HeartbeatDeps):Promise<{cons
  if(deps.deliver){
   const deliverPending=deps.deliver;
   await guardTickStage(root,"deliveries",undefined,stageFailures,async()=>{
-  for(const pending of pendingDeliveries(root)){
+  for(const pending of readDeliveries(root)){
+   // Redelivery status grading (gap found 2026-12-05,
+   // hourly run 07:04 EST): this loop used to iterate
+   // pendingDeliveries, which filters status ===
+   // "pending", so a record whose stored status was
+   // misshapen (a folded "PENDING", a typo, a number)
+   // never reached the loop at all - never redelivered,
+   // counted in no deliverySummary bucket, and graded
+   // by nobody: a delivery owed, silently absent. The
+   // loop now iterates the full fold, grades every
+   // record's status FIRST (a grade failure is isolated
+   // per record exactly like the field grades below -
+   // ONE heartbeat-failed line for that record's job,
+   // no deliver call, no attempt mark, no settle - and
+   // the record stays as stored and complains again
+   // next tick until the row is fixed), and skips a
+   // record whose status is a valid terminal state
+   // silently, exactly as the pending filter skipped
+   // it. Only a record graded "pending" rides the
+   // field grades and the deliver path below.
+   try{assertDeliveryStatus(pending);}
+   catch(e){
+    appendLog(root,{type:"job-failed",name:pending.jobName,profile:pending.profile,reason:heartbeatFailureReason(e)});
+    recordActivity(root,pending.profile,"heartbeat-failed",heartbeatFailedSummary(pending.jobName,e));
+    continue;
+   }
+   if(pending.status!=="pending")continue;
    // Redelivery channel shape grading (gap found
    // 2026-12-05, hourly run 03:04 EST): a pending record
    // queued before the job-side channelId grade existed,
@@ -1669,9 +1695,10 @@ export async function runHeartbeat(root:string,deps:HeartbeatDeps):Promise<{cons
    // concatenates in the fold and never reaches the cap,
    // a fraction reports "attempt 3.5 of 5") misstates
    // the attempt number, the settled verdict, and the
-   // recovered verdict at once. The grades run channelId,
-   // then text, then queuedAt, then attempts: one record,
-   // one complaint per tick, naming the first bad field.
+   // recovered verdict at once. The grades run status
+   // (above), then channelId, then text, then queuedAt,
+   // then attempts: one record, one complaint per tick,
+   // naming the first bad field.
    try{assertDeliveryChannelId(pending);assertDeliveryText(pending);assertDeliveryQueuedAt(pending);assertDeliveryAttempts(pending);}
    catch(e){
     appendLog(root,{type:"job-failed",name:pending.jobName,profile:pending.profile,reason:heartbeatFailureReason(e)});
