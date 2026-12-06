@@ -296,6 +296,59 @@ function migrateLegacyDelegations(db: Database.Database, root: string): void {
   importAll(data);
   renameSync(legacy, legacy + ".migrated");
 }
+// Delegation status grading (gap found 2026-12-06, hourly
+// run 02:04 EST): rowToDelegation cast each stored row's
+// JSON straight to Delegation, so status rode the fold
+// ungraded while status IS the delegation store's
+// classification - runApprovedDelegation refuses to run
+// only exactly "cancelled" (and re-checks exactly
+// "cancelled" after the spawn and in its catch),
+// cancelDelegation refuses only exactly "done" / "failed"
+// / "cancelled" with "Delegation is already <status>",
+// and the run's terminal stamp writes "delegate-<status>"
+// ledger kinds off the value it computes from those
+// checks. Proven against the built dist on scratch beside
+// one clean done record: records stored with status
+// "DONE", 42, and "pendingg" read back raw through
+// listDelegations; cancelDelegation on the folded "DONE"
+// record SUCCEEDED and rewrote the finished job to
+// cancelled (the terminal refusal never fired, because
+// "DONE" is not "done"); and a record stored with status
+// "CANCELLED" read back raw, so runApprovedDelegation's
+// cancelled check would miss it and a job the owner
+// cancelled would run. proposeDelegation,
+// runApprovedDelegation, and cancelDelegation write every
+// status by construction ("pending" at proposal,
+// "running" at the run, "done" / "failed" / "cancelled"
+// at the terminal seams), so a status outside the
+// five-word vocabulary exists only from a pre-grade
+// record or a hand edit of delegations.db. The readers
+// (readAll and readOne, rowToDelegation's only
+// consumers) now grade every parsed record through
+// assertDelegationStatus: a stored status that is not
+// exactly one of pending / running / done / failed /
+// cancelled dies on this named plain Error (shape only,
+// never the value - a delegation's prompt is the owner's
+// words and its status value never enters an error).
+// This store has no store-failure ledger seam (its
+// touches throw plainly today), so the grade simply
+// propagates, exactly as a store error would. Per-record
+// isolation is impossible by the fold's own logic:
+// readAll folds the whole registry into getDelegation,
+// the status / cancel gates, and runApprovedDelegation's
+// existing-job lookup, so a skipped record would silently
+// drop a job from all of them (and a skipped cancelled
+// job would be re-proposed and run). rowToDelegation
+// keeps its torn-JSON contract (an unparseable row still
+// reads as no delegation; only a parsed record is
+// graded). The stored adapter keeps its
+// permissive-by-design handling (codingAdapterBlocker
+// above: an adapter removed after a record names it
+// leaves the record readable), recorded here as the
+// assessed tail, not silently dropped.
+export function assertDelegationStatus(record: Delegation): void {
+  if (record.status !== "pending" && record.status !== "running" && record.status !== "done" && record.status !== "failed" && record.status !== "cancelled") throw Error("Delegation status is not a known delegation status");
+}
 function rowToDelegation(data: string): Delegation | null {
   try { const value: unknown = JSON.parse(data); return value && typeof value === "object" ? value as Delegation : null; }
   catch { return null; }
@@ -309,7 +362,7 @@ function readAll(root: string): Delegation[] {
   try {
     const rows = db.prepare("SELECT data FROM delegations ORDER BY rowid").all() as Array<{ data: string }>;
     const items: Delegation[] = [];
-    for (const row of rows) { const item = rowToDelegation(row.data); if (item) items.push(item); }
+    for (const row of rows) { const item = rowToDelegation(row.data); if (item) { assertDelegationStatus(item); items.push(item); } }
     return items;
   } finally { db.close(); }
 }
@@ -318,7 +371,9 @@ function readOne(root: string, id: string): Delegation | null {
   const db = openDelegationsStore(root);
   try {
     const row = db.prepare("SELECT data FROM delegations WHERE id = ?").get(id) as { data: string } | undefined;
-    return row ? rowToDelegation(row.data) : null;
+    const item = row ? rowToDelegation(row.data) : null;
+    if (item) assertDelegationStatus(item);
+    return item;
   } finally { db.close(); }
 }
 export function listDelegations(root: string): Delegation[] { return readAll(root); }
