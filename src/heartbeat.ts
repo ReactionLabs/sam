@@ -543,6 +543,45 @@ export function assertHeartbeatJobChannelId(job:HeartbeatJob):void{
 export function assertHeartbeatJobMode(job:HeartbeatJob):void{
  if(job.mode!==null&&job.mode!==undefined&&job.mode!=="agent"&&job.mode!=="script")throw Error("Heartbeat job mode is not a known heartbeat job mode");
 }
+// Profile shape grading (gap found 2026-12-06, hourly run
+// 09:04 EST): the identity seam of the grading series, after
+// the prompt (2026-12-05 00:04), script (01:04), channelId
+// (02:04), and mode (2026-12-06 08:04) grades. heartbeatJobs
+// casts each stored row's JSON straight to HeartbeatJob and
+// the tick rode job.profile raw into every consumer: the
+// agent path hands it to ensureChat (the CLI door binds any
+// profile other than exactly "sam" as a chat's agent name,
+// so a folded "SAM" runs the turn in a chat bound to a
+// nonexistent agent instead of the core, and 42 / null bind
+// as agent names outright), both paths ledger every line
+// under it as the activity actor (a numeric or null actor
+// lands in the ledger JSON as a number / null, a folded
+// string as a phantom actor distinct from the real profile
+// in every actor fold), and the delivery leg queues and
+// worthiness-checks under it. The writers grade the shape
+// by construction (validJobProfile below, on both
+// addHeartbeatJob and addScheduledJob), and the failure
+// lines already treat a non-string profile as unusable
+// (heartbeatJobFailureActor falls back to "sam") - the
+// execution paths were the ones still riding it bare. The
+// tick now grades the profile for EVERY due job right
+// after the mode grade, before either path executes
+// (profile is job-level: the script path consumes it as
+// the ledger actor on every line, so grading only on the
+// agent path would still ledger a script job under a
+// phantom): a stored profile that is not a string in the
+// writers' own profile shape dies on this named plain
+// Error (the shape only, never the value), and the tick
+// isolates the failure exactly like the mode grade - the
+// job did not run, so its lastRun does not advance, a
+// one-shot that never fired is not retired, and no turn
+// is spent - until the row is fixed. Unlike mode, profile
+// is a required field on every job (legacy interval jobs
+// carry one by construction), so an absent or null
+// profile is misshapen, not a standing read.
+export function assertHeartbeatJobProfile(job:HeartbeatJob):void{
+ if(typeof job.profile!=="string"||!/^[a-z][a-z0-9._-]{0,63}$/.test(job.profile))throw Error("Heartbeat job profile is not a valid heartbeat job profile");
+}
 // When a job next fires: interval jobs keep the legacy arithmetic
 // (last run + interval, due now if never run); cron jobs fire at
 // the next wall-clock match after their last run (or creation)
@@ -1862,6 +1901,28 @@ export async function runHeartbeat(root:string,deps:HeartbeatDeps):Promise<{cons
   // tick moves on, lastRun untouched, no one-shot
   // retirement, no turn spent - until the row is fixed.
   try{assertHeartbeatJobMode(job);}
+  catch(e){
+   const actor=heartbeatJobFailureActor(job);
+   const name=heartbeatJobFailureName(job);
+   failed.push(name);
+   appendLog(root,{type:"job-failed",name,profile:actor,reason:heartbeatFailureReason(e)});
+   recordActivity(root,actor,"heartbeat-failed",heartbeatFailedSummary(name,e));
+   continue;
+  }
+  // Profile shape grading (gap found 2026-12-06, hourly
+  // run 09:04 EST): the stored profile rides into
+  // ensureChat, every ledger line's actor, and the
+  // delivery leg bare, so a folded or non-string profile
+  // ran the job under a phantom profile and ledgered it
+  // under a phantom actor. The grade sits here, after the
+  // mode grade and before the routing comparison, because
+  // profile is the identity both paths execute under; a
+  // grade failure is isolated exactly like the mode grade
+  // above - ONE heartbeat-failed line for this job alone
+  // and the tick moves on, lastRun untouched, no one-shot
+  // retirement, no turn spent, no script run - until the
+  // row is fixed.
+  try{assertHeartbeatJobProfile(job);}
   catch(e){
    const actor=heartbeatJobFailureActor(job);
    const name=heartbeatJobFailureName(job);
