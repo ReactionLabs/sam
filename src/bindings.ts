@@ -86,6 +86,54 @@ function rowToBinding(data: string): Binding | null {
   try { const value: unknown = JSON.parse(data); return value && typeof value === "object" ? value as Binding : null; }
   catch { return null; }
 }
+// Profile shape grading (gap found 2026-12-06, hourly run
+// 16:04 EST): the routing seam of the grading series.
+// rowToBinding cast each stored row's JSON straight to
+// Binding, so profile rode the fold ungraded while
+// profile IS the binding's routing target:
+// resolveBindingProfile returns it raw to the Telegram
+// and webhook bridges, which run the person's turn under
+// it, and listBindings prints it raw in the CLI bindings
+// view and the dashboard status payload. Proven against
+// the built dist on scratch beside one clean control:
+// bindings stored with profile "SAM" and 42 both read
+// back raw through listBindings, and the resolver
+// returned "SAM" and 42 as the profile for the bound
+// peer - a person's messages routed to a phantom profile
+// instead of their own SAM or the channel default. The
+// writers grade the shape by construction (setBinding
+// and updateBinding refuse any profile failing
+// profilePattern, and the CLI bind door gates through
+// bindingProfileBlocker); the readers (listBindings,
+// findBindingRow, findPairRow - rowToBinding's only
+// consumers) now grade every record they return through
+// this seam: a stored profile that is not a string
+// matching the writers' own profilePattern dies on this
+// named plain Error (the shape only, never the value).
+// The grade runs outside listBindings' store-touch try
+// on purpose (the loops precedent): a shape failure is
+// not a store failure and ledgers no binding-failed line
+// of its own - the resolver catches it exactly like a
+// failed read, ledgers ONE binding-failed resolve line,
+// and falls back to the channel default, so the fallback
+// is countable instead of the message routing to a
+// phantom. Per-record isolation is impossible by the
+// fold's own logic: listBindings folds the whole
+// registry into the resolver and the status payload, so
+// a skipped record would silently drop a routing rule.
+// rowToBinding keeps its torn-JSON contract (an
+// unparseable row still reads as no binding; only a
+// parsed record is graded). A well-formed profile that
+// names a removed profile keeps its standing read (the
+// bindingProfileBlocker precedent: this grade is shape,
+// not registry existence). setBinding, updateBinding,
+// and the legacy migration write every profile by
+// construction or through the writers' own validation,
+// so a value outside the shape exists only from a
+// pre-grade record or a hand edit of bindings.db.
+export function assertBindingProfile(binding: Binding): void {
+  if (typeof binding.profile !== "string" || !profilePattern.test(binding.profile)) throw Error("Binding profile is not a valid binding profile");
+}
 function storeExists(root: string): boolean {
   return existsSync(bindingsDbFile(root)) || existsSync(storePath(root));
 }
@@ -165,32 +213,40 @@ export function listBindings(root: string, ctx?: { channel: Channel }): Binding[
     tagBindingLedgered(error);
     throw error;
   }
+  let items: Binding[];
   try {
     const rows = db.prepare("SELECT data FROM bindings ORDER BY rowid").all() as Array<{ data: string }>;
-    const items: Binding[] = [];
+    items = [];
     for (const row of rows) { const binding = rowToBinding(row.data); if (binding) items.push(binding); }
-    return items;
   } catch (error) {
     if (ctx) recordBindingResolveFailure(root, ctx.channel, error);
     else recordBindingReadFailure(root, error);
     tagBindingLedgered(error);
     throw error;
   } finally { db.close(); }
+  // The profile grade runs outside the store-touch try
+  // (see assertBindingProfile): a shape failure ledgers
+  // no binding-failed line of its own here.
+  for (const binding of items) assertBindingProfile(binding);
+  return items;
 }
 function findBindingRow(root: string, id: string): Binding | null {
   if (!storeExists(root)) return null;
   const db = openBindingsStore(root);
+  let found: Binding | null;
   try {
     const row = db.prepare("SELECT data FROM bindings WHERE id = ?").get(id) as { data: string } | undefined;
-    return row ? rowToBinding(row.data) : null;
+    found = row ? rowToBinding(row.data) : null;
   } finally { db.close(); }
+  if (found) assertBindingProfile(found);
+  return found;
 }
 function findPairRow(root: string, channelId: string, peer: string | null): Binding | null {
   if (!storeExists(root)) return null;
   const db = openBindingsStore(root);
   try {
     const rows = db.prepare("SELECT data FROM bindings ORDER BY rowid").all() as Array<{ data: string }>;
-    for (const row of rows) { const binding = rowToBinding(row.data); if (binding && binding.channelId === channelId && binding.peer === peer) return binding; }
+    for (const row of rows) { const binding = rowToBinding(row.data); if (binding) { assertBindingProfile(binding); if (binding.channelId === channelId && binding.peer === peer) return binding; } }
     return null;
   } finally { db.close(); }
 }
