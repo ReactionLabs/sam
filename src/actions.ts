@@ -115,8 +115,49 @@ function actionsDbFile(root: string): string { return join(resolve(root), ".sam"
 // neither file creates nothing, so read-only audits stay read-only.
 const ACTION_COLUMNS = "id, actor, kind, title, detail, status, created_at, decided_at, result, chat_id, supersedes, risk, decided_by";
 interface ActionRow { id: string; actor: string; kind: string; title: string; detail: string; status: string; created_at: string; decided_at: string | null; result: string | null; chat_id: string | null; supersedes: string | null; risk: string | null; decided_by: string | null }
+// Status shape grading (gap found 2026-12-06, hourly
+// run 00:04 EST): rowToProposal cast each stored row's
+// status straight to ActionStatus, so a stored status
+// rode the fold ungraded while status IS the ONE gate's
+// classification - decideAction decides only "pending",
+// settleAutoApprovals settles only "pending", the gate
+// scorecard counts by exact match, the brief's needs-you
+// fold and the re-proposal dedup find only "pending".
+// Proven against the built dist beside one clean pending
+// proposal: a proposal stored with status "PENDING" (the
+// folded form) read back raw, the scorecard counted
+// Pending 1 of the 2 stored cards (a registry holding
+// only the folded card reads "Approval gate: clear"
+// while a card waits), and decideAction on the folded
+// card threw "Action already decided" - a false
+// statement about a card nobody has decided, which the
+// owner can therefore never decide. The fold now grades
+// every row through assertActionStatus: a stored status
+// that is not exactly one of the four known statuses
+// dies on this named plain Error (the shape only, never
+// the value - a proposal's words are the owner's gated
+// data and its status value never enters an error), and
+// the grade rides this store's own validation exemption
+// (ACTION_STORE_VALIDATION below): a shape failure is
+// not a store failure and ledgers no action-store-failed
+// line - the error propagates plainly to the caller that
+// acts on the read. Per-record isolation is impossible
+// by the fold's own logic: listActions (rowToProposal's
+// only caller) folds the whole registry into the gate's
+// every surface, so a skipped record would silently drop
+// a card from all of them. proposeAction and
+// applyDecision write every status by construction
+// ("pending" at insert; "done" / "rejected" / "failed"
+// at the decision seams), so a status outside the
+// vocabulary exists only from a pre-grade record or a
+// hand edit of actions.db.
+export function assertActionStatus(proposal: ActionProposal): void {
+  if (proposal.status !== "pending" && proposal.status !== "done" && proposal.status !== "rejected" && proposal.status !== "failed") throw Error("Action status is not a known action status");
+}
 function rowToProposal(row: ActionRow): ActionProposal {
-  return { id: row.id, actor: row.actor, kind: row.kind as ActionKind, title: row.title, detail: row.detail, status: row.status as ActionStatus, createdAt: row.created_at, decidedAt: row.decided_at ?? null, result: row.result ?? null, chatId: row.chat_id ?? null, supersedes: row.supersedes ?? null, risk: (row.risk ?? null) as ProposalRisk | null, decidedBy: row.decided_by ?? null };
+  const proposal: ActionProposal = { id: row.id, actor: row.actor, kind: row.kind as ActionKind, title: row.title, detail: row.detail, status: row.status as ActionStatus, createdAt: row.created_at, decidedAt: row.decided_at ?? null, result: row.result ?? null, chatId: row.chat_id ?? null, supersedes: row.supersedes ?? null, risk: (row.risk ?? null) as ProposalRisk | null, decidedBy: row.decided_by ?? null };
+  assertActionStatus(proposal);
+  return proposal;
 }
 function proposalParams(a: ActionProposal): Record<string, string | null> {
   return { id: a.id, actor: a.actor, kind: a.kind, title: a.title, detail: a.detail, status: a.status, created_at: a.createdAt, decided_at: a.decidedAt ?? null, result: a.result ?? null, chat_id: a.chatId ?? null, supersedes: a.supersedes ?? null, risk: a.risk ?? null, decided_by: a.decidedBy ?? null };
@@ -172,7 +213,11 @@ function migrateLegacyActions(db: Database.Database, root: string): void {
 // would hide pending cards the owner still must decide).
 // Validation errors in proposeAction and the never-list
 // refusal are not store failures and ledger nothing at this
-// seam - they throw before any store touch - and an executor
+// seam - they throw before any store touch; the status
+// shape grade (assertActionStatus above) throws DURING the
+// read fold, so it rides ACTION_STORE_VALIDATION instead:
+// a shape failure is not a store failure and ledgers no
+// action-store-failed line either - and an executor
 // failure inside a decision keeps its existing kind "failed"
 // line, gaining an action-store line only when the decision's
 // own update touch is what dies. An absent store still reads
@@ -213,9 +258,15 @@ export function isActionStoreLedgered(error: unknown): boolean {
     && (error as { actionStoreLedgered?: boolean }).actionStoreLedgered === true;
 }
 
+const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/];
+
+function isActionStoreValidation(error: unknown): boolean {
+  return error instanceof Error && ACTION_STORE_VALIDATION.some(re => re.test(error.message));
+}
+
 function failActionStore(root: string, phase: ActionStorePhase, error: unknown): never {
-  if (!isActionStoreLedgered(error)) recordActionStoreFailure(root, phase, error);
-  tagActionStoreLedgered(error);
+  if (!isActionStoreLedgered(error) && !isActionStoreValidation(error)) recordActionStoreFailure(root, phase, error);
+  if (!isActionStoreValidation(error)) tagActionStoreLedgered(error);
   throw error;
 }
 // The approval-gate queue as a plain-text scorecard - the
