@@ -104,13 +104,49 @@ function rowToCode(data: string): PairingCodeRecord | null {
   try { const value: unknown = JSON.parse(data); return value && typeof value === "object" ? value as PairingCodeRecord : null; }
   catch { return null; }
 }
+// Pairing guard grading (gap found 2026-12-05, hourly run
+// 20:04 EST): rowToGuard did not cast the stored guard, it
+// REPAIRED it - a failures that was not an array folded to
+// [], non-number entries dropped silently, and a non-string
+// lockedUntil folded to null - while the guard IS the
+// anti-brute-force record behind channel ownership (5
+// failures in 10 minutes lock the channel for 15). Proven
+// against the built dist in that run's research: failures
+// stored as "abc" read back as no failures at all, a mixed
+// list kept -5 and 1.5 raw, and a guard holding 4 recent
+// failures with lockedUntil "not-a-date" was CLEARED by
+// redeem itself (Date.parse NaN reads as no lock, and the
+// expired-lock branch resets failures), so the fifth
+// failure restarted the count at 1 instead of locking.
+// The fold now grades the raw guard before repairing it:
+// failures first (an array whose every entry is a
+// non-negative safe integer - the stamps the redeem seam
+// writes by construction), then lockedUntil (null, or a
+// string Date.parse accepts). Shape only, never the
+// value: guard counts are security data and never enter
+// an error. The grade throws inside each seam's standing
+// fail-closed handling (the answer-judge precedent), so a
+// poisoned read ledgers ONE pairing-failed line and
+// rethrows, and a poisoned redeem dies named BEFORE any
+// mutation - the act of attempting a redeem can no
+// longer clear a guard. rowToGuard keeps its torn-JSON
+// contract: an unparseable row still reads as no guard,
+// and only a parsed row is graded. Per-record isolation
+// is impossible by the fold's own logic: pairingStatus
+// folds every channel's guard into the status payload,
+// so a skipped guard would read as a channel with no
+// failures and no lock, the fail-open display.
+export function assertPairingGuard(guard: Partial<PairingGuard>): void {
+  if (!Array.isArray(guard.failures) || guard.failures.some(t => typeof t !== "number" || !Number.isSafeInteger(t) || t < 0)) throw Error("Pairing guard failures is not an array of non-negative integers");
+  if (guard.lockedUntil !== null && (typeof guard.lockedUntil !== "string" || Number.isNaN(Date.parse(guard.lockedUntil)))) throw Error("Pairing guard lockedUntil is not a valid timestamp or null");
+}
 function rowToGuard(data: string): PairingGuard | null {
-  try {
-    const value: unknown = JSON.parse(data);
-    if (!value || typeof value !== "object") return null;
-    const guard = value as Partial<PairingGuard>;
-    return { failures: Array.isArray(guard.failures) ? guard.failures.filter(t => typeof t === "number") : [], lockedUntil: typeof guard.lockedUntil === "string" ? guard.lockedUntil : null };
-  } catch { return null; }
+  let value: unknown;
+  try { value = JSON.parse(data); } catch { return null; }
+  if (!value || typeof value !== "object") return null;
+  const guard = value as Partial<PairingGuard>;
+  assertPairingGuard(guard);
+  return { failures: guard.failures as number[], lockedUntil: guard.lockedUntil as string | null };
 }
 function readStore(db: Database.Database): PairingStore {
   const codes: PairingCodeRecord[] = [];
