@@ -216,7 +216,7 @@ export function isParallelStoreLedgered(error: unknown): boolean {
     && (error as { parallelStoreLedgered?: boolean }).parallelStoreLedgered === true;
 }
 
-const PARALLEL_STORE_VALIDATION = [/^Invalid actor$/, /^Invalid parallel job spec$/, /^A chat is required$/, /^Parallel job queue is full$/];
+const PARALLEL_STORE_VALIDATION = [/^Invalid actor$/, /^Invalid parallel job spec$/, /^A chat is required$/, /^Parallel job queue is full$/, /^Parallel job status is not a known parallel status$/, /^Parallel slice status is not a known parallel slice status$/];
 
 function isParallelStoreValidation(error: unknown): boolean {
   return error instanceof Error && PARALLEL_STORE_VALIDATION.some(re => re.test(error.message));
@@ -243,13 +243,47 @@ function rowToJob(data: string): ParallelJob | null {
   try { const value: unknown = JSON.parse(data); return value && typeof value === "object" ? value as ParallelJob : null; }
   catch { return null; }
 }
+const PARALLEL_JOB_STATUSES: readonly ParallelStatus[] = ["queued", "running", "done", "blocked", "failed"];
+const PARALLEL_SLICE_STATUSES: readonly SliceStatus[] = ["queued", "running", "done", "failed", "conflicted"];
+/** The parallel job status grade (gap found 2026-12-06,
+ *  hourly run 05:04 EST): rowToJob casts each parsed row
+ *  straight to ParallelJob, so BOTH classification fields
+ *  on the record rode the fold ungraded - the job status
+ *  and every slice's status - while status IS this
+ *  store's classification: the drain works only exactly
+ *  "queued", stale recovery fails only exactly "running",
+ *  the MAX_OPEN_JOBS bound counts only exactly "queued" /
+ *  "running", the push door accepts only exactly "done",
+ *  parallelSummary counts by exact match, and the job
+ *  summary plus the coordinator's result accounting count
+ *  slices by exact "done" / "failed" / "conflicted". A
+ *  folded "QUEUED" job was invisible to the drain and
+ *  would wait forever silently, a folded stale "RUNNING"
+ *  job was invisible to recovery, the open count failed
+ *  the cap open by the folded count, and a "DONE" slice
+ *  counted as no slice done. The readers grade every
+ *  record they return; the error names the shape only,
+ *  never the stored value, and rides PARALLEL_STORE_
+ *  VALIDATION so a shape failure ledgers no
+ *  parallel-store-failed line. rowToJob keeps its
+ *  torn-JSON contract: an unparseable row still reads as
+ *  no job; only a parsed record is graded. */
+export function assertParallelJobStatus(record: ParallelJob): void {
+  if (typeof record.status !== "string" || !(PARALLEL_JOB_STATUSES as readonly string[]).includes(record.status)) throw Error("Parallel job status is not a known parallel status");
+  if (Array.isArray(record.slices)) {
+    for (const slice of record.slices) {
+      const status = slice && typeof slice === "object" ? slice.status : undefined;
+      if (typeof status !== "string" || !(PARALLEL_SLICE_STATUSES as readonly string[]).includes(status)) throw Error("Parallel slice status is not a known parallel slice status");
+    }
+  }
+}
 export function listParallelJobs(root: string): ParallelJob[] {
   if (!existsSync(parallelDbFile(root))) return [];
   const db = openParallelGuarded(root, "read");
   try {
     const rows = db.prepare("SELECT data FROM parallel_jobs ORDER BY rowid").all() as Array<{ data: string }>;
     const items: ParallelJob[] = [];
-    for (const row of rows) { const job = rowToJob(row.data); if (job) items.push(job); }
+    for (const row of rows) { const job = rowToJob(row.data); if (job) { assertParallelJobStatus(job); items.push(job); } }
     return items;
   } catch (error) { failParallelStore(root, "read", error); }
   finally { db.close(); }
@@ -284,7 +318,9 @@ export function getParallelJob(root: string, id: string): ParallelJob | null {
   const db = openParallelGuarded(root, "read");
   try {
     const row = db.prepare("SELECT data FROM parallel_jobs WHERE id = ?").get(id) as { data: string } | undefined;
-    return row ? rowToJob(row.data) : null;
+    const job = row ? rowToJob(row.data) : null;
+    if (job) assertParallelJobStatus(job);
+    return job;
   } catch (error) { failParallelStore(root, "read", error); }
   finally { db.close(); }
 }
