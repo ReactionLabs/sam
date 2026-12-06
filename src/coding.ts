@@ -445,16 +445,46 @@ function rowToTask(data: string): CodingTask | null {
   try { const value: unknown = JSON.parse(data); return value && typeof value === "object" ? value as CodingTask : null; }
   catch { return null; }
 }
+/** The coding task iteration grade (gap found 2026-12-05,
+ *  hourly run 19:04 EST): rowToTask casts each stored row
+ *  straight to CodingTask, so iterations and maxIterations
+ *  rode the fold ungraded while the drain loop bounds
+ *  itself on maxIterations raw and the close summary and
+ *  codingPrompt print both raw - a stored maxIterations
+ *  of "abc", -100, or missing read back raw and the drain
+ *  bound ran ZERO iterations (a queued task would never
+ *  progress and never error), and a stored iterations of
+ *  "abc", -5, or 2.5 printed as the task's record.
+ *  queueCodingTask writes both by construction
+ *  (iterations 0; maxIterations clamped 1 to 5 at queue),
+ *  so a non-non-negative-integer exists only from a
+ *  pre-grade record or a hand edit of the registry. The
+ *  grade is shape only, never the value, and never a
+ *  plausibility ruling: any non-negative integer passes,
+ *  however large. Iterations grades first, then
+ *  maxIterations. The readers run the grade OUTSIDE the
+ *  store-touch try (the subagent budget precedent: a
+ *  shape failure is not a store failure and ledgers no
+ *  coding-store-failed line). Per-record isolation is
+ *  impossible by the fold's own logic: codingSummary
+ *  counts by status over the whole list and the drain
+ *  works the whole queue, so a skipped record would
+ *  silently drop a task from both. */
+export function assertCodingTaskIterations(record: CodingTask): void {
+  if (typeof record.iterations !== "number" || !Number.isSafeInteger(record.iterations) || record.iterations < 0) throw Error("Coding task iterations is not a non-negative integer");
+  if (typeof record.maxIterations !== "number" || !Number.isSafeInteger(record.maxIterations) || record.maxIterations < 0) throw Error("Coding task maxIterations is not a non-negative integer");
+}
 export function listCodingTasks(root: string): CodingTask[] {
   if (!existsSync(codingDbFile(root)) && !existsSync(codingFile(root))) return [];
   const db = openCodingGuarded(root, "read");
+  let items: CodingTask[] = [];
   try {
     const rows = db.prepare("SELECT data FROM coding_tasks ORDER BY rowid").all() as Array<{ data: string }>;
-    const items: CodingTask[] = [];
     for (const row of rows) { const task = rowToTask(row.data); if (task) items.push(task); }
-    return items;
   } catch (error) { failCodingStore(root, "read", error); }
   finally { db.close(); }
+  for (const item of items) assertCodingTaskIterations(item);
+  return items;
 }
 /** The coding list --chat filter door's names over
  *  the chat registry's ONE source (chatCodingListBlocker
@@ -483,11 +513,14 @@ export function findCodingTasksForList(root: string, opts: { chat?: string } = {
 export function getCodingTask(root: string, id: string): CodingTask | null {
   if (!existsSync(codingDbFile(root)) && !existsSync(codingFile(root))) return null;
   const db = openCodingGuarded(root, "read");
+  let item: CodingTask | null = null;
   try {
     const row = db.prepare("SELECT data FROM coding_tasks WHERE id = ?").get(id) as { data: string } | undefined;
-    return row ? rowToTask(row.data) : null;
+    item = row ? rowToTask(row.data) : null;
   } catch (error) { failCodingStore(root, "read", error); }
   finally { db.close(); }
+  if (item) assertCodingTaskIterations(item);
+  return item;
 }
 function normalizeCodingTaskId(id: string): string {
   return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
