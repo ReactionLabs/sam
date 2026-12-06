@@ -357,6 +357,48 @@ export function assertSubagentBudget(record: Subagent): void {
   if (typeof record.budget?.rounds !== "number" || !Number.isSafeInteger(record.budget.rounds) || record.budget.rounds < 0) throw Error("Subagent budget rounds is not a non-negative integer");
   if (typeof record.budget?.maxCalls !== "number" || !Number.isSafeInteger(record.budget.maxCalls) || record.budget.maxCalls < 0) throw Error("Subagent budget maxCalls is not a non-negative integer");
 }
+// Subagent status grading (gap found 2026-12-06, hourly
+// run 01:04 EST): normalizeSubagent repairs only role
+// and quiet, so status rode the same fold ungraded
+// while status IS this registry's classification: the
+// spawn pool's used sum excludes only exactly
+// "cancelled", the concurrency cap counts only exactly
+// "running", listSubagents' orphan sweep interrupts
+// only exactly "running", the run loop's settle check
+// treats any non-"running" as cancelled,
+// startBackgroundSubagent's dedup returns any
+// non-"running" record as the finished helper, and
+// cancelSubagent refuses any non-"running" record with
+// "Sub-agent is already <status>". Proven against the
+// built dist beside one clean done record: records
+// stored with status "DONE", 42, and "pending" read
+// back raw, and a record stored with status "RUNNING"
+// (a helper that is in truth live) read back raw, was
+// never orphan-swept, and died on cancel with "Sub-agent
+// is already RUNNING" - a false statement about a live
+// helper the owner can therefore never cancel. Spawn,
+// finish, cancel, and interrupt write every status by
+// construction, so a status outside the five-word
+// vocabulary exists only from a pre-grade record or a
+// hand edit of subagent-registry.db. The readers grade
+// every record they return through this seam, beside
+// the budget grade and under its rules: the grade runs
+// OUTSIDE the store-touch try, so a shape failure is
+// not a store failure and ledgers no
+// subagents-store-failed line, and the error is shape
+// only, never the value (a helper's status value is a
+// stored value, not a shape fact). Per-record isolation
+// is impossible by the fold's own logic: read folds the
+// whole registry into the pool sums, the cap count, and
+// the orphan sweep, so a skipped record would silently
+// free its carve and strand its run exactly as a lost
+// record would. rowToSubagent keeps its forgiving
+// contract (a row that does not parse still reads as
+// no sub-agent; only a parsed record is graded). The
+// budget grades first, then status.
+export function assertSubagentStatus(record: Subagent): void {
+  if (record.status !== "running" && record.status !== "done" && record.status !== "failed" && record.status !== "cancelled" && record.status !== "interrupted") throw Error("Subagent status is not a known subagent status");
+}
 function migrateLegacySubagents(db: Database.Database, root: string): void {
   const { n } = db.prepare("SELECT COUNT(*) AS n FROM subagents").get() as { n: number };
   if (n > 0) return;
@@ -393,11 +435,12 @@ function read(root: string): Subagent[] {
     for (const row of rows) { const item = rowToSubagent(row.data); if (item) items.push(item); }
   } catch (error) { failSubagentsStore(root, "read", error); }
   finally { db.close(); }
-  // The budget grade runs after the store touch closes
-  // (see assertSubagentBudget): a shape failure is not a
+  // The budget and status grades run after the store
+  // touch closes (see assertSubagentBudget /
+  // assertSubagentStatus): a shape failure is not a
   // store failure and ledgers no subagents-store-failed
   // line.
-  for (const item of items) assertSubagentBudget(item);
+  for (const item of items) { assertSubagentBudget(item); assertSubagentStatus(item); }
   return items;
 }
 function readOne(root: string, id: string): Subagent | null {
@@ -409,7 +452,7 @@ function readOne(root: string, id: string): Subagent | null {
     item = row ? rowToSubagent(row.data) : null;
   } catch (error) { failSubagentsStore(root, "read", error); }
   finally { db.close(); }
-  if (item) assertSubagentBudget(item);
+  if (item) { assertSubagentBudget(item); assertSubagentStatus(item); }
   return item;
 }
 function put(root: string, item: Subagent): void {
