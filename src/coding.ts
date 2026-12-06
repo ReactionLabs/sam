@@ -474,6 +474,42 @@ export function assertCodingTaskIterations(record: CodingTask): void {
   if (typeof record.iterations !== "number" || !Number.isSafeInteger(record.iterations) || record.iterations < 0) throw Error("Coding task iterations is not a non-negative integer");
   if (typeof record.maxIterations !== "number" || !Number.isSafeInteger(record.maxIterations) || record.maxIterations < 0) throw Error("Coding task maxIterations is not a non-negative integer");
 }
+/** The coding task status grade (gap found 2026-12-06,
+ *  hourly run 03:04 EST): rowToTask casts each stored row
+ *  straight to CodingTask, so status rode the fold
+ *  ungraded while status IS the store's classification -
+ *  the drain works only exactly "queued" tasks, stale
+ *  recovery fails only exactly "running" tasks,
+ *  queueCodingTask's MAX_OPEN bound counts only exactly
+ *  "queued" / "running", and codingSummary counts by
+ *  exact match. Proven against the built dist beside one
+ *  clean queued task: a stored status of "QUEUED", 42,
+ *  and "pending" read back raw, the folded "QUEUED" task
+ *  was invisible to the drain (a handed-off task waiting
+ *  forever with no error and no ledger line), a stored
+ *  "RUNNING" task with a long-stale startedAt was
+ *  invisible to stale recovery, and the open count read
+ *  1 of the 3 stored open tasks, so the queue cap failed
+ *  open by the folded count. queueCodingTask,
+ *  updateCodingTask, and the drain write every status by
+ *  construction, so a status outside the vocabulary
+ *  exists only from a pre-grade record or a hand edit of
+ *  the registry. The grade is shape only, never the
+ *  value: exactly queued / running / done / blocked /
+ *  failed pass. The readers run the grade OUTSIDE the
+ *  store-touch try, beside the iterations grade (a shape
+ *  failure is not a store failure and ledgers no
+ *  coding-store-failed line). Status grades before the
+ *  iteration counts: classification first, then the
+ *  numbers it classifies. Per-record isolation is
+ *  impossible by the fold's own logic: listCodingTasks
+ *  folds the whole registry into codingSummary's counts,
+ *  the MAX_OPEN count, and the drain, so a skipped record
+ *  would silently drop a task from all of them. */
+const CODING_TASK_STATUSES: readonly CodingStatus[] = ["queued", "running", "done", "blocked", "failed"];
+export function assertCodingTaskStatus(record: CodingTask): void {
+  if (typeof record.status !== "string" || !(CODING_TASK_STATUSES as readonly string[]).includes(record.status)) throw Error("Coding task status is not a known coding status");
+}
 export function listCodingTasks(root: string): CodingTask[] {
   if (!existsSync(codingDbFile(root)) && !existsSync(codingFile(root))) return [];
   const db = openCodingGuarded(root, "read");
@@ -483,7 +519,7 @@ export function listCodingTasks(root: string): CodingTask[] {
     for (const row of rows) { const task = rowToTask(row.data); if (task) items.push(task); }
   } catch (error) { failCodingStore(root, "read", error); }
   finally { db.close(); }
-  for (const item of items) assertCodingTaskIterations(item);
+  for (const item of items) { assertCodingTaskStatus(item); assertCodingTaskIterations(item); }
   return items;
 }
 /** The coding list --chat filter door's names over
@@ -519,7 +555,7 @@ export function getCodingTask(root: string, id: string): CodingTask | null {
     item = row ? rowToTask(row.data) : null;
   } catch (error) { failCodingStore(root, "read", error); }
   finally { db.close(); }
-  if (item) assertCodingTaskIterations(item);
+  if (item) { assertCodingTaskStatus(item); assertCodingTaskIterations(item); }
   return item;
 }
 function normalizeCodingTaskId(id: string): string {
