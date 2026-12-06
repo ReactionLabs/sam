@@ -138,9 +138,25 @@ export function isChatQueueLedgered(error: unknown): boolean {
     && (error as { chatQueueLedgered?: boolean }).chatQueueLedgered === true;
 }
 
+// Validation exemption (status shape grading, gap
+// found 2026-12-06, hourly run 04:04 EST): the queue
+// fold's status grade (assertQueueItemStatus in
+// chat-queue.ts) dies on this named plain Error, and a
+// shape failure is not a store failure - the store
+// answered; the record it holds is misshapen - so the
+// grade rides this exemption (the engine / background
+// fail shape): it ledgers no chat-queue-failed line
+// and takes no ledgered tag, and propagates plainly to
+// the caller that acts on the read.
+const CHAT_QUEUE_VALIDATION = [/^Queue item status is not a known queue status$/];
+
+function isChatQueueValidation(error: unknown): boolean {
+  return error instanceof Error && CHAT_QUEUE_VALIDATION.some(re => re.test(error.message));
+}
+
 function failChatQueue(root: string, phase: ChatQueuePhase, error: unknown): never {
-  if (!isChatQueueLedgered(error)) recordChatQueueFailure(root, phase, error);
-  tagChatQueueLedgered(error);
+  if (!isChatQueueLedgered(error) && !isChatQueueValidation(error)) recordChatQueueFailure(root, phase, error);
+  if (!isChatQueueValidation(error)) tagChatQueueLedgered(error);
   throw error;
 }
 

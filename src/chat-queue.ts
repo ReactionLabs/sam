@@ -116,13 +116,59 @@ function openStore(root: string): Database.Database {
   if (!cols.some(c => c.name === "message_id")) db.exec("ALTER TABLE queue_items ADD COLUMN message_id TEXT");
   return db;
 }
+// Status shape grading (gap found 2026-12-06, hourly
+// run 04:04 EST): rowToItem cast String(row.status)
+// straight to QueueItemStatus, so a stored status rode
+// the fold ungraded while status IS the queue's
+// classification - the drain and resumeChatQueues
+// select only exactly "queued" (in SQL, so a folded row
+// is invisible to both forever, with no error and no
+// ledger line), resendFailedMessage accepts only
+// exactly "failed", and mergeQueueIntoMessages
+// decorates and surfaces bubbles by exact match.
+// Proven against the built dist beside one clean queued
+// item: items stored with status "QUEUED", "42", and
+// "FAILED" read back raw, resumeChatQueues never named
+// the folded item's chat (its message would wait
+// forever, silently - in the store whose own contract
+// is that an owner message is never dropped silently),
+// and resendFailedMessage on the folded failed item
+// died on "Only a failed message can be resent", a
+// false statement about a truly failed item the owner
+// could therefore never resend. The fold now grades
+// every row through assertQueueItemStatus: a stored
+// status that is not exactly one of the seven known
+// statuses dies on this named plain Error (the shape
+// only, never the value - an item's content is the
+// owner's message and its status value never enters an
+// error), and the grade rides this store's own
+// validation exemption (CHAT_QUEUE_VALIDATION in
+// chat-queue-failure.ts): a shape failure is not a
+// store failure and ledgers no chat-queue-failed line -
+// the error propagates plainly to the caller that acts
+// on the read (the engine / background status
+// precedent, expressed through this store's mechanism).
+// Per-record isolation is impossible by the fold's own
+// logic: the readers fold a chat's items into the
+// drain batch, the resend registry, and the rendered
+// transcript, so a skipped record would silently drop
+// an owner message from all of them. enqueueMessage,
+// takeQueued, setStatus, and the nevermind / stop
+// seams write every status by construction, so a
+// status outside the vocabulary exists only from a
+// pre-grade record or a hand edit of chat-queue.db.
+export function assertQueueItemStatus(item: QueueItem): void {
+  if (item.status !== "queued" && item.status !== "folded" && item.status !== "steered" && item.status !== "dropped" && item.status !== "consumed" && item.status !== "failed" && item.status !== "cancelled") throw Error("Queue item status is not a known queue status");
+}
 function rowToItem(row: Record<string, unknown>): QueueItem {
-  return {
+  const item: QueueItem = {
     id: String(row.id), chatId: String(row.chat_id), content: String(row.content), source: String(row.source),
     status: String(row.status) as QueueItemStatus, createdAt: String(row.created_at),
     settledAt: row.settled_at === null || row.settled_at === undefined ? null : String(row.settled_at),
     messageId: row.message_id === null || row.message_id === undefined ? null : String(row.message_id),
   };
+  assertQueueItemStatus(item);
+  return item;
 }
 function actorForChat(root: string, chatId: string): string {
   try {
