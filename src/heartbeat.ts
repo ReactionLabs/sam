@@ -620,6 +620,47 @@ export function assertHeartbeatJobProfile(job:HeartbeatJob):void{
 export function assertHeartbeatJobName(job:HeartbeatJob):void{
  if(typeof job.name!=="string"||!/^[a-zA-Z0-9 _-]{1,80}$/.test(job.name))throw Error("Heartbeat job name is not a valid heartbeat job name");
 }
+// Id shape grading (gap found 2026-12-06, hourly run
+// 11:04 EST): the key seam of the grading series, after
+// the prompt (2026-12-05 00:04), script (01:04),
+// channelId (02:04), mode (2026-12-06 08:04), profile
+// (09:04), and name (10:04) grades. heartbeatJobs reads
+// each row's JSON payload straight to HeartbeatJob and
+// never compares the payload id with the row's own id
+// column, and the tick rode job.id raw into every write
+// it addresses: the ran set and the closing updateJobRow
+// (UPDATE ... WHERE id = job.id), one-shot retirement
+// (the retired list and deleteJobRow), the P3 state
+// outputs map keyed by job.id, and the delivery outbox
+// record's jobId. So a stored id carried as a non-string
+// (42, null, an object) or an empty string read back
+// raw, the job RAN, and its lastRun never persisted -
+// the update's WHERE keyed on the misshapen id matches
+// no row - so the job refired every tick forever,
+// spending a turn each time, dressed as an ordinary
+// changed job; a one-shot carrying the corrupt row
+// never retired either (the delete matches nothing),
+// and an object id keyed the outputs map under
+// "[object Object]", colliding distinct jobs. The
+// writers grade the shape by construction (createJob
+// mints randomUUID; the legacy migration guard refuses
+// a row whose id is not a non-empty string) - the
+// execution path was the one still riding it bare. The
+// tick now grades the id for EVERY due job right after
+// the name grade, before either path executes (id is
+// job-level: both paths write under it, so grading on
+// one path only would still strand the other path's
+// writes): a stored id that is not a non-empty string
+// dies on this named plain Error (the shape only, never
+// the value), and the tick isolates the failure exactly
+// like the name grade - the job did not run, so its
+// lastRun does not advance, a one-shot that never fired
+// is not retired, and no turn is spent - until the row
+// is fixed. Id is a required field on every job, so an
+// absent or null id is misshapen, not a standing read.
+export function assertHeartbeatJobId(job:HeartbeatJob):void{
+ if(typeof job.id!=="string"||!job.id)throw Error("Heartbeat job id is not a valid heartbeat job id");
+}
 // When a job next fires: interval jobs keep the legacy arithmetic
 // (last run + interval, due now if never run); cron jobs fire at
 // the next wall-clock match after their last run (or creation)
@@ -1985,6 +2026,30 @@ export async function runHeartbeat(root:string,deps:HeartbeatDeps):Promise<{cons
   // one-shot retirement, no turn spent - until the
   // row is fixed.
   try{assertHeartbeatJobName(job);}
+  catch(e){
+   const actor=heartbeatJobFailureActor(job);
+   const name=heartbeatJobFailureName(job);
+   failed.push(name);
+   appendLog(root,{type:"job-failed",name,profile:actor,reason:heartbeatFailureReason(e)});
+   recordActivity(root,actor,"heartbeat-failed",heartbeatFailedSummary(name,e));
+   continue;
+  }
+  // Id shape grading (gap found 2026-12-06, hourly
+  // run 11:04 EST): the stored id rides into the ran
+  // set, the closing updateJobRow WHERE clause,
+  // one-shot retirement, the outputs map key, and
+  // the outbox jobId bare, so a misshapen id ran the
+  // job while its lastRun never persisted - the job
+  // refired every tick forever and a one-shot never
+  // retired. The grade sits here, after the name
+  // grade and before the routing comparison, because
+  // id is the key both paths write under; a grade
+  // failure is isolated exactly like the name grade
+  // above - ONE heartbeat-failed line for this job
+  // alone and the tick moves on, lastRun untouched,
+  // no one-shot retirement, no turn spent - until
+  // the row is fixed.
+  try{assertHeartbeatJobId(job);}
   catch(e){
    const actor=heartbeatJobFailureActor(job);
    const name=heartbeatJobFailureName(job);
