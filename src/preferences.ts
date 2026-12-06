@@ -244,7 +244,7 @@ export function isPreferenceStoreLedgered(error: unknown): boolean {
     && (error as { preferenceStoreLedgered?: boolean }).preferenceStoreLedgered === true;
 }
 
-const PREFERENCE_STORE_VALIDATION = [/^Invalid preference statement$/, /^Invalid profile$/];
+const PREFERENCE_STORE_VALIDATION = [/^Invalid preference statement$/, /^Invalid profile$/, /^Preference hits is not a non-negative integer$/];
 
 function isPreferenceStoreValidation(error: unknown): boolean {
   return error instanceof Error && PREFERENCE_STORE_VALIDATION.some(re => re.test(error.message));
@@ -254,6 +254,48 @@ function failPreferenceStore(root: string, phase: PreferenceStorePhase, error: u
   if (!isPreferenceStoreLedgered(error) && !isPreferenceStoreValidation(error)) recordPreferenceStoreFailure(root, phase, error);
   if (!isPreferenceStoreValidation(error)) tagPreferenceStoreLedgered(error);
   throw error;
+}
+
+// Stored hits shape grading (gap found 2026-12-05, hourly run
+// 21:04 EST, proven in this run's research): every read in
+// PreferenceStore casts its rows straight to Preference, so a
+// stored hits rode the fold ungraded while hits IS the
+// promotion bound - a noted preference becomes standing LAW,
+// injected into every prompt for its profile, when its count
+// reaches PROMOTE_HITS. The column is INTEGER by schema, but
+// SQLite stores what it is handed: beside one clean noted
+// preference (hits 1), hits stored as the TEXT "abc" satisfied
+// the promotion query's hits >= 3 in SQL itself (SQLite type
+// ordering ranks every TEXT above every INTEGER), so a single
+// note promoted straight to law on the next promote() with no
+// reinforcement at all; note() on the same record returned
+// hits "abc1" (JS string concat) while the store's own
+// hits = hits + 1 wrote 1 (SQLite numeric cast), so the
+// returned record and the stored record disagreed about the
+// count that governs promotion; hits stored as 2.5 or -5 read
+// back raw and printed as the record. The readers now grade
+// every record they return or act on through
+// assertPreferenceHits (a stored count that is not a
+// non-negative integer dies on "Preference hits is not a
+// non-negative integer", shape only, never the value; any
+// non-negative integer passes, however large), and promote()
+// grades every candidate BEFORE any row is updated, so a
+// poisoned candidate can never be promoted by the read that
+// refuses it. The grade rides this store's own validation
+// exemption (PREFERENCE_STORE_VALIDATION above): a shape
+// failure is not a store failure and ledgers no
+// preference-store-failed line - the error propagates plainly
+// to the caller that acts on the read (the subagent budget /
+// coding iterations precedent, expressed through this store's
+// mechanism). Per-record isolation is impossible by the
+// fold's own logic: promote folds its whole candidate set
+// into law and list folds the whole registry into status, so
+// a skipped record would silently rewrite both. note writes
+// hits by construction (1 at insert, hits + 1 in SQL on
+// reinforcement), so a non-non-negative-integer exists only
+// from a pre-grade record or a hand edit of preferences.db.
+export function assertPreferenceHits(record: Preference): void {
+  if (typeof record.hits !== "number" || !Number.isSafeInteger(record.hits) || record.hits < 0) throw Error("Preference hits is not a non-negative integer");
 }
 
 export class PreferenceStore {
@@ -282,6 +324,7 @@ export class PreferenceStore {
     if(!/^[a-z][a-z0-9._-]{0,63}$/.test(profile)&&profile!=="sam")throw new Error("Invalid profile");
     const now=new Date().toISOString(),k=key(profile,clean);
     const existing=this.db.prepare("SELECT * FROM preferences WHERE pkey=?").get(k) as Preference|undefined;
+    if(existing)assertPreferenceHits(existing);
     if(existing){
       if(existing.status!=="revoked")this.db.prepare("UPDATE preferences SET hits=hits+1,updated_at=? WHERE id=?").run(now,existing.id);
       return {...existing,hits:existing.hits+(existing.status!=="revoked"?1:0),updated_at:now};
@@ -294,6 +337,7 @@ export class PreferenceStore {
   promote(profile?:string):Preference[]{
     return this.touch("write",()=>{
     const rows=(profile?this.db.prepare("SELECT * FROM preferences WHERE status='noted' AND hits>=? AND profile=?").all(PROMOTE_HITS,profile):this.db.prepare("SELECT * FROM preferences WHERE status='noted' AND hits>=?").all(PROMOTE_HITS)) as Preference[];
+    for(const row of rows)assertPreferenceHits(row);
     const now=new Date().toISOString();
     for(const row of rows)this.db.prepare("UPDATE preferences SET status='law',updated_at=? WHERE id=?").run(now,row.id);
     return rows.map(r=>({...r,status:"law" as PreferenceStatus,updated_at:now}));
@@ -301,11 +345,13 @@ export class PreferenceStore {
   }
   list(profile?:string):Preference[]{
     return this.touch("read",()=>{
-    return (profile?this.db.prepare("SELECT * FROM preferences WHERE profile=? ORDER BY status,updated_at DESC LIMIT 200").all(profile):this.db.prepare("SELECT * FROM preferences ORDER BY updated_at DESC LIMIT 200").all()) as Preference[];
+    const rows=(profile?this.db.prepare("SELECT * FROM preferences WHERE profile=? ORDER BY status,updated_at DESC LIMIT 200").all(profile):this.db.prepare("SELECT * FROM preferences ORDER BY updated_at DESC LIMIT 200").all()) as Preference[];
+    for(const row of rows)assertPreferenceHits(row);
+    return rows;
     });
   }
-  lawsFor(profile:string):Preference[]{return this.touch("read",()=>this.db.prepare("SELECT * FROM preferences WHERE profile=? AND status='law' ORDER BY updated_at DESC LIMIT 50").all(profile) as Preference[]);}
-  get(id:string):Preference|undefined{return this.touch("read",()=>this.db.prepare("SELECT * FROM preferences WHERE id=?").get(id) as Preference|undefined);}
+  lawsFor(profile:string):Preference[]{return this.touch("read",()=>{const rows=this.db.prepare("SELECT * FROM preferences WHERE profile=? AND status='law' ORDER BY updated_at DESC LIMIT 50").all(profile) as Preference[];for(const row of rows)assertPreferenceHits(row);return rows;});}
+  get(id:string):Preference|undefined{return this.touch("read",()=>{const row=this.db.prepare("SELECT * FROM preferences WHERE id=?").get(id) as Preference|undefined;if(row)assertPreferenceHits(row);return row;});}
   revoke(id:string):boolean{return this.touch("write",()=>this.db.prepare("UPDATE preferences SET status='revoked',updated_at=? WHERE id=? AND status!='revoked'").run(new Date().toISOString(),id).changes===1);}
   close(){this.db.close();}
 }
