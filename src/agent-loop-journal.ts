@@ -43,12 +43,48 @@ const LOOP_STATES: readonly string[] = ["running", "completed", "failed", "inter
 export function assertLoopState(record: LoopRecord): void {
   if (typeof record.state !== "string" || !LOOP_STATES.includes(record.state)) throw Error("Agent loop state is not a known agent loop state");
 }
+// Counts shape grading (gap found 2026-12-06, hourly run
+// 13:04 EST): the counters seam of the grading series, in
+// the same store as the state grade above. get / list /
+// all graded state and cast rounds and calls straight to
+// LoopRecord, and the agent_loops table carries no CHECK
+// constraint on rounds or calls either (both are bare
+// INTEGER columns), so a stored counter outside the
+// writers' shape read back raw while the counters ARE
+// the journal's progress evidence: progress()'s SQL is
+// a monotonic guard keyed on the stored values (WHERE
+// rounds<=? AND calls<=?), the CLI loop list and inspect
+// read them raw, and the subagent runner rides
+// journal.progress as a checkpoint on every loop it
+// runs. Proven against the built dist on scratch beside
+// one clean control: a loop stored with rounds "abc"
+// read back raw through get / list, and progress died on
+// "Loop progress rejected" - the caller's own valid
+// checkpoint refused forever, dressed as a caller
+// regression - and a loop stored with rounds -4 and
+// calls 2.5 read both back raw before progress silently
+// overwrote them. The readers now grade every returned
+// record through this seam beside assertLoopState: a
+// stored rounds or calls that is not a non-negative safe
+// integer dies on its named plain Error (the shape only,
+// never the value), propagating plainly (this store has
+// no store-failure ledger seam for the journal - the
+// team-runtime precedent, same as the state grade).
+// Per-record isolation is impossible by the fold logic,
+// for the state grade's reason. create writes 0 / 0 and
+// progress validates its inputs before writing, so a
+// value outside the shape exists only from a pre-grade
+// record or a hand edit of the journal db.
+export function assertLoopCounts(record: LoopRecord): void {
+  if (typeof record.rounds !== "number" || !Number.isSafeInteger(record.rounds) || record.rounds < 0) throw Error("Agent loop rounds is not a non-negative integer");
+  if (typeof record.calls !== "number" || !Number.isSafeInteger(record.calls) || record.calls < 0) throw Error("Agent loop calls is not a non-negative integer");
+}
 function gradeLoop(record: LoopRecord | undefined): LoopRecord | undefined {
-  if (record) assertLoopState(record);
+  if (record) { assertLoopState(record); assertLoopCounts(record); }
   return record;
 }
 function gradeLoops(records: LoopRecord[]): LoopRecord[] {
-  for (const record of records) assertLoopState(record);
+  for (const record of records) { assertLoopState(record); assertLoopCounts(record); }
   return records;
 }
 export type LoopRecord = {
