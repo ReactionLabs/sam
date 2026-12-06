@@ -5,6 +5,52 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
 export type LoopState = "running" | "completed" | "failed" | "interrupted";
+const LOOP_STATES: readonly string[] = ["running", "completed", "failed", "interrupted"];
+// State shape grading (gap found 2026-12-06, hourly run
+// 12:04 EST): the journal classification seam of the
+// grading series. get / list / all cast each stored row
+// straight to LoopRecord, and the agent_loops table
+// carries no CHECK constraint on state (the approvals
+// and tasks tables do; this one never got one), so a
+// stored state outside the vocabulary read back raw
+// while state IS the journal's classification: event()
+// and the SQL in progress / finish accept only exactly
+// "running", interruptOrphans fences only exactly
+// "running", the inspect gate describes the state raw,
+// and the CLI loop list prints it raw. Proven against
+// the built dist on scratch beside one clean control: a
+// loop stored "RUNNING" (in truth live) read back raw,
+// event() died on the false "Loop is not running",
+// progress and finish both rejected, and
+// interruptOrphans fenced the clean control while
+// missing the folded loop entirely - a crashed folded
+// loop would never be fenced on restart. The readers
+// (get / list / all, the folds every loop reader
+// rides) now grade every returned record through this
+// seam: a stored state that is not exactly one of the
+// four known states dies on this named plain Error
+// (the shape only, never the value), propagating
+// plainly (this store has no store-failure ledger seam
+// for the journal - the team-runtime precedent).
+// Per-record isolation is impossible by the fold
+// logic: list / all fold the whole registry into the
+// CLI list door and the inspect gate, so a skipped
+// record would silently drop a loop from all of them.
+// create / finish / interruptOrphans write every state
+// by construction, so a value outside the vocabulary
+// exists only from a pre-grade record or a hand edit
+// of the journal db.
+export function assertLoopState(record: LoopRecord): void {
+  if (typeof record.state !== "string" || !LOOP_STATES.includes(record.state)) throw Error("Agent loop state is not a known agent loop state");
+}
+function gradeLoop(record: LoopRecord | undefined): LoopRecord | undefined {
+  if (record) assertLoopState(record);
+  return record;
+}
+function gradeLoops(records: LoopRecord[]): LoopRecord[] {
+  for (const record of records) assertLoopState(record);
+  return records;
+}
 export type LoopRecord = {
   id: string; goal: string; state: LoopState; created_at: string;
   updated_at: string; rounds: number; calls: number; result: string | null;
@@ -70,7 +116,7 @@ export class AgentLoopJournal {
     if (update.changes !== 1) throw new Error("Loop transition rejected");
   }
   get(id: string): LoopRecord | undefined {
-    return this.db.prepare("SELECT * FROM agent_loops WHERE id=?").get(id) as LoopRecord | undefined;
+    return gradeLoop(this.db.prepare("SELECT * FROM agent_loops WHERE id=?").get(id) as LoopRecord | undefined);
   }
   events(id: string): {seq:number;event:string;detail:string;at:string}[] {
     return this.db.prepare("SELECT seq,event,detail,at FROM agent_loop_events WHERE loop_id=? ORDER BY seq")
@@ -79,15 +125,15 @@ export class AgentLoopJournal {
   list(limit = 20): LoopRecord[] {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
       throw new Error("Invalid loop list limit");
-    return this.db.prepare("SELECT * FROM agent_loops ORDER BY created_at DESC, rowid DESC LIMIT ?")
-      .all(limit) as LoopRecord[];
+    return gradeLoops(this.db.prepare("SELECT * FROM agent_loops ORDER BY created_at DESC, rowid DESC LIMIT ?")
+      .all(limit) as LoopRecord[]);
   }
   /** Every loop in the journal, newest first, with no limit:
    *  the registry enumeration the inspect gate reads (list
    *  above keeps its capped contract for display callers). */
   all(): LoopRecord[] {
-    return this.db.prepare("SELECT * FROM agent_loops ORDER BY created_at DESC, rowid DESC")
-      .all() as LoopRecord[];
+    return gradeLoops(this.db.prepare("SELECT * FROM agent_loops ORDER BY created_at DESC, rowid DESC")
+      .all() as LoopRecord[]);
   }
   /** On restart, old running loops become interrupted. Never replay tool calls automatically. */
   interruptOrphans(): number {
