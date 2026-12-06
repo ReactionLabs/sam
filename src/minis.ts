@@ -162,28 +162,80 @@ function rowToMini(data:string):Mini|null{
  try{const value:unknown=JSON.parse(data);return value&&typeof value==="object"?value as Mini:null;}
  catch{return null;}
 }
+export const miniNamePattern=/^[a-z][a-z0-9._-]{0,63}$/;
+// Stored name shape grading (gap found 2026-12-06, hourly run
+// 18:04 EST, proven in that run's research): rowToMini casts
+// each stored row's JSON straight to Mini, so name rode the
+// fold ungraded while name IS the mini's profile - the scoped
+// SAM's identity every read path keys on (the dashboard finds
+// the mini record by exact name, the mini door builds its
+// served names from minis(), spawn validation's duplicate
+// check compares exact names, and the status payload and
+// self-audit print the names raw). Beside one clean control,
+// minis stored with name "SAM" and 42 read back raw through
+// minis() and through updateMini's findMiniRow read - a
+// phantom profile in the registry the console lists and the
+// doors serve, and a folded stored "ALEX" would not even
+// block a fresh spawn of "alex", whose profile already
+// exists. The writers grade the shape by construction
+// (spawnMini refuses any name failing miniNamePattern) -
+// the read fold is the one place it rides bare. The readers
+// (minis() and findMiniRow - rowToMini's only consumers)
+// now grade every returned record through assertMiniName
+// (a string matching the writers' own miniNamePattern
+// passes; anything else dies on "Mini name is not a valid
+// mini name", shape only, never the value), with the grade
+// running after both doors' store-touch try closes (the
+// channels / bindings precedent: a shape failure is not a
+// store failure and ledgers no mini-store-failed line of
+// its own), propagating plainly into every caller's
+// standing catch. updateMini and removeMini ride the graded
+// reads, so a write against a misshapen record fails at its
+// read instead of patching or deleting blind. Per-record
+// isolation is impossible by the fold's own logic: minis()
+// folds the whole registry into the door names, the status
+// payload, and spawn validation, so a skipped record would
+// silently drop a scoped SAM from all of them. rowToMini
+// keeps its torn-JSON contract (an unparseable row still
+// reads as no mini; only a parsed record is graded). A
+// stored name that is well-formed but names a removed
+// profile keeps its standing read (the grade is shape, not
+// registry existence).
+export function assertMiniName(mini:Mini):void{
+ if(typeof mini.name!=="string"||!miniNamePattern.test(mini.name))throw new Error("Mini name is not a valid mini name");
+}
 function storeExists(root:string):boolean{
  return existsSync(minisDbFile(root))||existsSync(minisPath(root));
 }
 export function minis(root:string):Mini[]{
  if(!storeExists(root))return [];
  const db=openMinisGuarded(root,"read");
+ let items:Mini[]=[];
  try{
   const rows=db.prepare("SELECT data FROM minis ORDER BY rowid").all() as Array<{data:string}>;
-  const items:Mini[]=[];
   for(const row of rows){const mini=rowToMini(row.data);if(mini)items.push(mini);}
-  return items;
  }catch(error){failMiniStore(root,"read",error);}
  finally{db.close();}
+ // The name grade (see assertMiniName) runs after the
+ // store touch closes: a shape failure is not a store
+ // failure and ledgers no mini-store-failed line of its own.
+ for(const mini of items)assertMiniName(mini);
+ return items;
 }
 function findMiniRow(root:string,id:string):Mini|null{
  if(!storeExists(root))return null;
  const db=openMinisGuarded(root,"read");
+ let found:Mini|null=null;
  try{
   const row=db.prepare("SELECT data FROM minis WHERE id = ?").get(id) as {data:string}|undefined;
-  return row?rowToMini(row.data):null;
+  found=row?rowToMini(row.data):null;
  }catch(error){failMiniStore(root,"read",error);}
  finally{db.close();}
+ // The name grade (see assertMiniName) runs after the
+ // store touch closes, exactly as in minis(): no
+ // mini-store-failed line of its own.
+ if(found)assertMiniName(found);
+ return found;
 }
 function insertMiniRow(root:string,item:Mini):void{
  const db=openMinisGuarded(root,"write");
@@ -211,7 +263,7 @@ export function updateMini(root:string,id:string,patch:Partial<Mini>):Mini|null{
 }
 export interface SpawnMiniInput { name:string; person:string; instructions:string; model?:string|null; connectorId?:string|null; starterHeartbeat?:boolean }
 export function spawnMini(root:string,input:SpawnMiniInput):Mini{
-  if(!/^[a-z][a-z0-9._-]{0,63}$/.test(input.name))throw new Error("Invalid mini name");
+  if(!miniNamePattern.test(input.name))throw new Error("Invalid mini name");
   if(!input.person.trim()||input.person.length>80)throw new Error("Invalid person");
   const existing=minis(root);
   if(existing.some(m=>m.name===input.name))throw new Error("Mini already exists");
