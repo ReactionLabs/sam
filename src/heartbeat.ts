@@ -504,6 +504,45 @@ export function assertHeartbeatJobScript(job:HeartbeatJob):void{
 export function assertHeartbeatJobChannelId(job:HeartbeatJob):void{
  if(job.channelId!==null&&job.channelId!==undefined&&typeof job.channelId!=="string")throw Error("Heartbeat job channelId is not a string or null");
 }
+// Mode shape grading (gap found 2026-12-06, hourly run
+// 08:04 EST): the routing seam of the grading series, after
+// the prompt (2026-12-05 00:04), script (01:04), and
+// channelId (02:04) grades. heartbeatJobs casts each stored
+// row's JSON straight to HeartbeatJob and the tick routes
+// the job on ONE exact comparison - isScript =
+// job.mode === "script" - with no grade, and every other
+// mode consumer compares exactly too (the brief and
+// self-work finders look their standing script jobs up by
+// mode === "script", the CLI next door prints mode ??
+// "agent"). So a stored mode carried as "SCRIPT", "Agent",
+// or a non-string (42, true, an object) read back raw and
+// routed by default: a script job - which carries prompt ""
+// by construction - ran as an AGENT turn, spending a model
+// call on an empty prompt, advancing lastRun (a one-shot
+// carrying the corrupt row would even retire), and
+// delivering whatever the model made of nothing, dressed
+// as an ordinary changed/unchanged job; the brief and
+// self-work finders meanwhile missed the folded job
+// entirely. No line ever named the mode field. The tick
+// now grades the mode for EVERY due job right after the
+// channelId grade, before either path executes (mode is
+// the routing field both paths are chosen by; grading only
+// on one path would still misroute the other): a stored
+// mode that is present and non-null and not exactly
+// "agent" or "script" dies on this named plain Error (the
+// shape only, never the value), and the tick isolates the
+// failure exactly like the due-check grade - the job did
+// not run, so its lastRun does not advance, a one-shot that
+// never fired is not retired, and no turn is spent - until
+// the row is fixed. An absent or null mode keeps its
+// standing agent read (legacy interval jobs carry no mode
+// by construction; createJob and addScheduledJob write
+// exactly "script" for script jobs and no mode otherwise,
+// so a value outside the vocabulary exists only from a
+// pre-grade record or a hand edit of heartbeat-jobs.db).
+export function assertHeartbeatJobMode(job:HeartbeatJob):void{
+ if(job.mode!==null&&job.mode!==undefined&&job.mode!=="agent"&&job.mode!=="script")throw Error("Heartbeat job mode is not a known heartbeat job mode");
+}
 // When a job next fires: interval jobs keep the legacy arithmetic
 // (last run + interval, due now if never run); cron jobs fire at
 // the next wall-clock match after their last run (or creation)
@@ -1802,6 +1841,27 @@ export async function runHeartbeat(root:string,deps:HeartbeatDeps):Promise<{cons
   // and the tick moves on, lastRun untouched, no one-shot
   // retirement, no outbox record - until the row is fixed.
   try{assertHeartbeatJobChannelId(job);}
+  catch(e){
+   const actor=heartbeatJobFailureActor(job);
+   const name=heartbeatJobFailureName(job);
+   failed.push(name);
+   appendLog(root,{type:"job-failed",name,profile:actor,reason:heartbeatFailureReason(e)});
+   recordActivity(root,actor,"heartbeat-failed",heartbeatFailedSummary(name,e));
+   continue;
+  }
+  // Mode shape grading (gap found 2026-12-06, hourly
+  // run 08:04 EST): the stored mode rides the routing
+  // comparison bare, so a folded or non-string mode sent
+  // a script job down the agent path as a model turn on
+  // an empty prompt and advanced lastRun on a job that
+  // never ran its script. The grade sits here, after the
+  // channelId grade and before the routing comparison,
+  // because mode chooses the path; a grade failure is
+  // isolated exactly like the due-check grade above -
+  // ONE heartbeat-failed line for this job alone and the
+  // tick moves on, lastRun untouched, no one-shot
+  // retirement, no turn spent - until the row is fixed.
+  try{assertHeartbeatJobMode(job);}
   catch(e){
    const actor=heartbeatJobFailureActor(job);
    const name=heartbeatJobFailureName(job);
