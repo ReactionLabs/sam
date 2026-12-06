@@ -79,12 +79,54 @@ export function assertLoopCounts(record: LoopRecord): void {
   if (typeof record.rounds !== "number" || !Number.isSafeInteger(record.rounds) || record.rounds < 0) throw Error("Agent loop rounds is not a non-negative integer");
   if (typeof record.calls !== "number" || !Number.isSafeInteger(record.calls) || record.calls < 0) throw Error("Agent loop calls is not a non-negative integer");
 }
+// Timestamps shape grading (gap found 2026-12-06, hourly
+// run 14:04 EST): the timestamps seam of the grading
+// series, in the same store as the state (12:04) and
+// counts (13:04) grades above. get / list / all graded
+// state and counts and cast created_at and updated_at
+// straight to LoopRecord, and the agent_loops table
+// carries no CHECK constraint on either column, so a
+// stored stamp outside the writers' shape read back raw
+// while the stamps ARE the journal's ordering and
+// timeline evidence: list / all ORDER BY created_at
+// DESC (the registry order the CLI loop list and the
+// inspect gate fold over), and the CLI list / inspect
+// print both stamps raw. Proven against the built dist
+// on scratch beside one clean control: a loop stored
+// with created_at as the number 9999999999999 read back
+// through get as the string "9999999999999.0" and sorted
+// FIRST in list, ahead of the genuinely newer clean
+// control, and a loop stored with updated_at
+// "not-a-date" read it back raw. The readers now grade
+// every returned record through this seam beside
+// assertLoopState and assertLoopCounts: a stored
+// created_at or updated_at that is not exactly the
+// writers' ISO shape (the toISOString pattern naming a
+// parseable instant) dies on its named plain Error (the
+// shape only, never the value), propagating plainly
+// (this store has no store-failure ledger seam for the
+// journal - the team-runtime precedent, same as the
+// state and counts grades). Per-record isolation is
+// impossible by the fold logic, for the state grade's
+// reason. create / event / progress / finish /
+// interruptOrphans all write new Date().toISOString()
+// and nothing else, so a value outside the shape exists
+// only from a pre-grade record or a hand edit of the
+// journal db.
+const LOOP_TIMESTAMP_SHAPE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+function isLoopTimestamp(value: unknown): boolean {
+  return typeof value === "string" && LOOP_TIMESTAMP_SHAPE.test(value) && !Number.isNaN(Date.parse(value));
+}
+export function assertLoopTimestamps(record: LoopRecord): void {
+  if (!isLoopTimestamp(record.created_at)) throw Error("Agent loop created_at is not an ISO timestamp");
+  if (!isLoopTimestamp(record.updated_at)) throw Error("Agent loop updated_at is not an ISO timestamp");
+}
 function gradeLoop(record: LoopRecord | undefined): LoopRecord | undefined {
-  if (record) { assertLoopState(record); assertLoopCounts(record); }
+  if (record) { assertLoopState(record); assertLoopCounts(record); assertLoopTimestamps(record); }
   return record;
 }
 function gradeLoops(records: LoopRecord[]): LoopRecord[] {
-  for (const record of records) { assertLoopState(record); assertLoopCounts(record); }
+  for (const record of records) { assertLoopState(record); assertLoopCounts(record); assertLoopTimestamps(record); }
   return records;
 }
 export type LoopRecord = {
