@@ -110,6 +110,61 @@ function rowToChannel(data: string): Channel | null {
   try { const value: unknown = JSON.parse(data); return value && typeof value === "object" ? value as Channel : null; }
   catch { return null; }
 }
+// Profile shape grading (gap found 2026-12-06, hourly run
+// 17:04 EST): the routing seam of the grading series, one
+// store downstream of the bindings grade (16:04).
+// rowToChannel cast each stored row's JSON straight to
+// Channel, so profile rode the fold ungraded while
+// profile IS the channel's routing target:
+// resolveBindingProfile falls back to the channel's own
+// profile when no binding names the peer, the Telegram
+// and webhook bridges run the person's turn under it,
+// and the status payload, CLI views, pairing, and
+// heartbeat delivery all read it raw. Proven against
+// the built dist on scratch beside one clean control:
+// channels stored with profile "SAM" and 42 both read
+// back raw through channels() and getChannel(), and the
+// resolver returned them as the default profile for an
+// unbound peer - the bindings grade's fallback landed on
+// a phantom. The writers grade the shape by
+// construction (addChannel refuses any profile failing
+// profilePattern, and the creation doors gate registry
+// existence through channelProfileBlocker); the readers
+// (channels() via readChannels, getChannel -
+// rowToChannel's only consumers) now grade every record
+// they return through this seam: a stored profile that
+// is not a string matching the writers' own
+// profilePattern dies on this named plain Error (the
+// shape only, never the value). The grade runs outside
+// both doors' store-touch try on purpose (the bindings
+// precedent): a shape failure is not a store failure
+// and ledgers no channel-failed line of its own - it
+// propagates plainly into every caller's standing
+// catch, unchanged. updateChannel and setChannelOwners
+// ride getChannel, so a write against a misshapen
+// record fails at its read with the field named instead
+// of patching blind. Per-record isolation is impossible
+// by the fold's own logic: channels() folds the whole
+// registry into the bridge's channel pick, the status
+// payload, and heartbeat delivery, so a skipped record
+// would silently drop a channel. rowToChannel keeps
+// its torn-JSON contract (an unparseable row still
+// reads as no channel; only a parsed record is
+// graded). A well-formed profile that names a removed
+// profile keeps its standing read (the
+// channelProfileBlocker design: the store stays
+// permissive on registry existence - this grade is
+// shape, not existence). The channel kind stays
+// permissive by its own recorded design
+// (channelKindBlocker) and is not graded here.
+// addChannel and the legacy migration write every
+// profile by construction or carry it forward as
+// stored.
+export function assertChannelProfile(channel: Channel): void {
+  if (typeof channel.profile !== "string" || !profilePattern.test(channel.profile)) {
+    throw new Error("Channel profile is not a valid channel profile");
+  }
+}
 function storeExists(root: string): boolean {
   return existsSync(channelsDbFile(root)) || existsSync(channelsFile(root));
 }
@@ -244,13 +299,18 @@ function readChannels(root: string, phase: ChannelPhase): Channel[] {
   if (!storeExists(root)) return [];
   let db: Database.Database;
   try { db = openChannelsStore(root); } catch (error) { failChannel(root, phase, error); }
+  let items: Channel[] = [];
   try {
     const rows = db!.prepare("SELECT data FROM channels ORDER BY rowid").all() as Array<{ data: string }>;
-    const items: Channel[] = [];
     for (const row of rows) { const channel = rowToChannel(row.data); if (channel) items.push(channel); }
-    return items;
   } catch (error) { failChannel(root, phase, error); }
   finally { db!.close(); }
+  // The profile grade (see assertChannelProfile) runs
+  // after the store touch closes: a shape failure is
+  // not a store failure and ledgers no channel-failed
+  // line of its own.
+  for (const channel of items) assertChannelProfile(channel);
+  return items;
 }
 
 export function channels(root: string): Channel[] {
@@ -260,11 +320,17 @@ export function getChannel(root: string, id: string): Channel | null {
   if (!storeExists(root)) return null;
   let db: Database.Database;
   try { db = openChannelsStore(root); } catch (error) { failChannel(root, "lookup", error); }
+  let found: Channel | null = null;
   try {
     const row = db!.prepare("SELECT data FROM channels WHERE id = ?").get(id) as { data: string } | undefined;
-    return row ? rowToChannel(row.data) : null;
+    found = row ? rowToChannel(row.data) : null;
   } catch (error) { failChannel(root, "lookup", error); }
   finally { db!.close(); }
+  // The profile grade (see assertChannelProfile) runs
+  // after the store touch closes, exactly as in
+  // readChannels: no channel-failed line of its own.
+  if (found) assertChannelProfile(found);
+  return found;
 }
 function insertChannelRow(root: string, item: Channel): void {
   const db = openChannelsStore(root);
