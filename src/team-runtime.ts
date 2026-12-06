@@ -257,6 +257,44 @@ function rowToRecord<T>(data: string): T | null {
   try { const value: unknown = JSON.parse(data); return value && typeof value === "object" ? value as T : null; }
   catch { return null; }
 }
+const TEAM_RUN_STATUSES: readonly string[] = ["running", "done", "blocked", "failed"];
+const TEAM_RUN_VERDICTS: readonly string[] = ["approve", "request-changes"];
+/** The team run status grade (gap found 2026-12-06,
+ *  hourly run 07:04 EST): readRuns folded each stored row
+ *  through the generic rowToRecord<T> cast straight to
+ *  TeamRunRecord, so BOTH classification fields on the
+ *  run record rode the fold ungraded - the run status
+ *  and the run verdict - while those fields ARE the
+ *  record's classification: the CLI review list door and
+ *  team status (the dashboard status payload) print the
+ *  status and verdict raw, review show reads the run
+ *  back through listTeamRuns, and runStandingTeam's
+ *  closing accounting compares the status by exact
+ *  string. A run stored "DONE" / "APPROVED" and a run
+ *  stored with status 42 read back raw (scratch proof,
+ *  this run): the folded run was neither "done" nor
+ *  "running" to any exact-match reader - a finished run
+ *  its own review trail cannot count as finished. The
+ *  reader grades every record it returns; each error
+ *  names the shape only, never the stored value, and
+ *  propagates plainly (this store has no store-failure
+ *  ledger seam for team.db - the delegation precedent).
+ *  A verdict of null is the standing not-yet-reviewed
+ *  read and passes; only a present non-null verdict is
+ *  graded. rowToRecord keeps its torn-JSON contract: an
+ *  unparseable row still reads as no record; only a
+ *  parsed record is graded. Per-record isolation is
+ *  impossible by the fold's own logic: readRuns folds
+ *  the whole registry into listTeamRuns, teamStatus, and
+ *  the review doors, so a skipped record would silently
+ *  drop a run from all of them. The member record is NOT
+ *  graded: stored member roles and tool lists stay
+ *  permissive by design (the documented ruling beside
+ *  teamRoleBlocker) - the assessed tail. */
+export function assertTeamRunStatus(record: TeamRunRecord): void {
+  if (typeof record.status !== "string" || !TEAM_RUN_STATUSES.includes(record.status)) throw Error("Team run status is not a known team run status");
+  if (record.verdict !== null && record.verdict !== undefined && (typeof record.verdict !== "string" || !TEAM_RUN_VERDICTS.includes(record.verdict))) throw Error("Team run verdict is not a known team run verdict");
+}
 function readMembers(root: string): StandingMember[] {
   if (!teamStoreExists(root)) return [];
   const db = openTeamStore(root);
@@ -273,7 +311,7 @@ function readRuns(root: string): TeamRunRecord[] {
   try {
     const rows = db.prepare("SELECT data FROM team_runs ORDER BY rowid").all() as Array<{ data: string }>;
     const items: TeamRunRecord[] = [];
-    for (const row of rows) { const item = rowToRecord<TeamRunRecord>(row.data); if (item) items.push(item); }
+    for (const row of rows) { const item = rowToRecord<TeamRunRecord>(row.data); if (item) { assertTeamRunStatus(item); items.push(item); } }
     return items;
   } finally { db.close(); }
 }
