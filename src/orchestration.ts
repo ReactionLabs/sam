@@ -185,8 +185,64 @@ export function orchestrationStoreFailureReason(error: unknown): string {
 }
 
 function recordStoreFailure(root: string, phase: "read" | "write", error: unknown): void {
+  if (isOrchestrationValidation(error)) return;
   const reason = orchestrationStoreFailureReason(error);
   try { recordActivity(root, "sam", "orchestration-failed", orchestrationFailureSummary(phase, reason)); } catch { /* the ledger must never mask the store error */ }
+}
+
+const ORCHESTRATION_STORE_VALIDATION = [
+  /^Orchestration job status is not a known orchestration status$/,
+  /^Orchestration lane status is not a known orchestration lane status$/,
+  /^Orchestration lane kind is not a known orchestration lane kind$/,
+  /^Orchestration lane verdict is not a known orchestration lane verdict$/,
+];
+
+function isOrchestrationValidation(error: unknown): boolean {
+  return error instanceof Error && ORCHESTRATION_STORE_VALIDATION.some(re => re.test(error.message));
+}
+
+const ORCH_JOB_STATUSES: readonly JobStatus[] = ["planned", "running", "done", "partial", "blocked"];
+const ORCH_LANE_STATUSES: readonly LaneStatus[] = ["planned", "assigned", "working", "verifying", "done", "failed", "replaced"];
+const ORCH_LANE_VERDICTS: readonly LaneVerdict[] = ["verified", "unverified", "rejected"];
+/** The orchestration status grade (gap found 2026-12-06,
+ *  hourly run 06:04 EST): readJobs / readLanes cast each
+ *  parsed row straight to OrchestrationJob / Lane, so EVERY
+ *  classification field on both records rode the fold
+ *  ungraded - the job status, and each lane's status, kind,
+ *  and verdict - while those fields ARE this store's
+ *  classification: runJob works only exactly "planned"
+ *  lanes, treats only exactly "done" / "failed" as
+ *  terminal, fails only exactly "planned" / "assigned" /
+ *  "working" as stuck, gates runnable dependencies and
+ *  the consolidated result on exactly "done" with verdict
+ *  exactly "verified", dispatches coordinate lanes by
+ *  exact kind, and the CLI jobs door prints the job status
+ *  raw. A folded "PLANNED" job and a "DONE" / "VERIFIED"
+ *  lane read back raw (scratch proof, this run): the
+ *  folded lane was neither runnable nor terminal nor
+ *  stuck, so its job would close around a lane that never
+ *  ran and count nothing it did as landed. The readers
+ *  grade every record they return; each error names the
+ *  shape only, never the stored value, and rides
+ *  ORCHESTRATION_STORE_VALIDATION so a shape failure
+ *  ledgers no orchestration-failed line. A lane verdict
+ *  of null is the standing not-yet-verified read and
+ *  passes; only a present non-null verdict is graded.
+ *  The folds keep their torn-JSON contract: an
+ *  unparseable row still reads as no record; only a
+ *  parsed record is graded. Per-record isolation is
+ *  impossible by the fold's own logic: readJobs folds the
+ *  whole registry into the list and dedup reads, and
+ *  readLanes folds a job's lanes into runJob's runnable /
+ *  terminal / stuck accounting, so a skipped record would
+ *  silently drop a job or lane from all of them. */
+export function assertOrchestrationJobStatus(record: OrchestrationJob): void {
+  if (typeof record.status !== "string" || !(ORCH_JOB_STATUSES as readonly string[]).includes(record.status)) throw Error("Orchestration job status is not a known orchestration status");
+}
+export function assertOrchestrationLaneStatus(record: Lane): void {
+  if (typeof record.status !== "string" || !(ORCH_LANE_STATUSES as readonly string[]).includes(record.status)) throw Error("Orchestration lane status is not a known orchestration lane status");
+  if (typeof record.kind !== "string" || !(LANE_KINDS as readonly string[]).includes(record.kind)) throw Error("Orchestration lane kind is not a known orchestration lane kind");
+  if (record.verdict !== null && record.verdict !== undefined && (typeof record.verdict !== "string" || !(ORCH_LANE_VERDICTS as readonly string[]).includes(record.verdict))) throw Error("Orchestration lane verdict is not a known orchestration lane verdict");
 }
 
 // The orchestration failed history scorecard (2026-11-22, the
@@ -244,7 +300,8 @@ function readJobs(root: string): OrchestrationJob[] {
   try {
     return (db.prepare("SELECT data FROM orch_jobs ORDER BY rowid").all() as Array<{ data: string }>)
       .map(row => { try { return JSON.parse(row.data) as OrchestrationJob; } catch { return null; } })
-      .filter((j): j is OrchestrationJob => j !== null);
+      .filter((j): j is OrchestrationJob => j !== null)
+      .map(j => { assertOrchestrationJobStatus(j); return j; });
   } catch (error) { recordStoreFailure(root, "read", error); throw error; } finally { db.close(); }
 }
 function readLanes(root: string, jobId?: string): Lane[] {
@@ -255,7 +312,8 @@ function readLanes(root: string, jobId?: string): Lane[] {
       ? db.prepare("SELECT data FROM orch_lanes WHERE job_id = ? ORDER BY rowid").all(jobId)
       : db.prepare("SELECT data FROM orch_lanes ORDER BY rowid").all()) as Array<{ data: string }>;
     return rows.map(row => { try { return JSON.parse(row.data) as Lane; } catch { return null; } })
-      .filter((l): l is Lane => l !== null);
+      .filter((l): l is Lane => l !== null)
+      .map(l => { assertOrchestrationLaneStatus(l); return l; });
   } catch (error) { recordStoreFailure(root, "read", error); throw error; } finally { db.close(); }
 }
 function putJob(root: string, job: OrchestrationJob): void {
