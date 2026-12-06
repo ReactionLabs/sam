@@ -212,7 +212,7 @@ export function isEngineStoreLedgered(error: unknown): boolean {
     && (error as { engineStoreLedgered?: boolean }).engineStoreLedgered === true;
 }
 
-const ENGINE_STORE_VALIDATION = [/^Invalid actor$/, /^Invalid engine task spec$/, /^A chat is required$/, /^Engine queue is full$/];
+const ENGINE_STORE_VALIDATION = [/^Invalid actor$/, /^Invalid engine task spec$/, /^A chat is required$/, /^Engine queue is full$/, /^Engine task status is not a known engine status$/];
 
 function isEngineStoreValidation(error: unknown): boolean {
   return error instanceof Error && ENGINE_STORE_VALIDATION.some(re => re.test(error.message));
@@ -255,9 +255,56 @@ function migrateLegacyEngine(db: Database.Database, root: string): void {
   importAll(data);
   renameSync(file, file + ".migrated");
 }
+// Status shape grading (gap found 2026-12-05, hourly
+// run 23:04 EST): rowToTask cast each stored row's JSON
+// straight to EngineTask, so a stored status rode the
+// fold ungraded while status IS the queue's
+// classification - the drain runs only "queued", stale
+// recovery fails only "running", engineStatus counts by
+// exact match, and queueEngineTask's MAX_OPEN bound
+// counts only queued-or-running rows. Proven against
+// the built dist beside one clean queued task: a task
+// stored with status "QUEUED" (the folded form) read
+// back raw, status stored as 42 and as "pending" read
+// back raw the same way, and engineStatus counted 1
+// queued of the 4 stored tasks, so a managed run with a
+// misshapen status would strand in the queue forever
+// with no error and no ledger line, and a queue of
+// misshapen rows also understates the bound that keeps
+// the queue finite. The fold now grades every parsed
+// record through assertEngineTaskStatus: a stored
+// status that is not exactly one of the five known
+// statuses dies on this named plain Error (the shape
+// only, never the value), and the grade rides this
+// store's own validation exemption
+// (ENGINE_STORE_VALIDATION above): a shape failure is
+// not a store failure and ledgers no
+// engine-store-failed line - the error propagates
+// plainly to the caller that acts on the read (the
+// background status precedent, expressed through this
+// store's mechanism). Per-record isolation is
+// impossible by the fold's own logic: list folds the
+// whole queue into the status payload, the queue cap,
+// and the drain's selection, so a skipped record would
+// silently drop a task from all three. rowToTask keeps
+// its torn-JSON contract (an unparseable row still
+// reads as no task; only a parsed record is graded).
+// queueEngineTask and the drain's transitions write
+// every status by construction ("queued" at insert,
+// "running" / "done" / "blocked" / "failed" at the
+// transitions), so a status outside the vocabulary
+// exists only from a pre-grade record or a hand edit
+// of engine.db.
+export function assertEngineTaskStatus(task: EngineTask): void {
+  if (task.status !== "queued" && task.status !== "running" && task.status !== "done" && task.status !== "blocked" && task.status !== "failed") throw Error("Engine task status is not a known engine status");
+}
 function rowToTask(data: string): EngineTask | null {
-  try { const value: unknown = JSON.parse(data); return value && typeof value === "object" ? value as EngineTask : null; }
-  catch { return null; }
+  let value: unknown;
+  try { value = JSON.parse(data); } catch { return null; }
+  if (!value || typeof value !== "object") return null;
+  const task = value as EngineTask;
+  assertEngineTaskStatus(task);
+  return task;
 }
 export function listEngineTasks(root: string): EngineTask[] {
   if (!existsSync(engineDbFile(root)) && !existsSync(engineFile(root))) return [];
