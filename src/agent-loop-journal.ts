@@ -121,6 +121,46 @@ export function assertLoopTimestamps(record: LoopRecord): void {
   if (!isLoopTimestamp(record.created_at)) throw Error("Agent loop created_at is not an ISO timestamp");
   if (!isLoopTimestamp(record.updated_at)) throw Error("Agent loop updated_at is not an ISO timestamp");
 }
+// Event shape grading (gap found 2026-12-06, hourly run
+// 15:04 EST): the events seam of the grading series, in
+// the same store as the state (12:04), counts (13:04),
+// and timestamps (14:04) grades above. events() cast
+// each stored agent_loop_events row straight to its
+// return type, and the table carries no CHECK
+// constraint on event or at (both bare TEXT), so a
+// stored event outside the writers' shape read back
+// raw while the events ARE the journal's evidence
+// trail: the CLI loop inspect door prints them raw as
+// the proof of what a loop did, ordered by seq. Proven
+// against the built dist on scratch beside one clean
+// control: an event row stored with event "Started"
+// and at "not-a-date" read back raw through events(),
+// while the clean control read exactly. The readers
+// now grade every returned row through this seam: a
+// stored seq that is not a positive safe integer, an
+// event name outside the writers' pattern, or an at
+// outside the writers' ISO shape dies on its named
+// plain Error (the shape only, never the value),
+// propagating plainly (this store has no store-failure
+// ledger seam for the journal - the team-runtime
+// precedent, same as the state, counts, and timestamps
+// grades). detail is the caller's free text, content
+// not shape, and is not graded. event() validates its
+// inputs and writes at as new Date().toISOString() and
+// nothing else, and seq is the AUTOINCREMENT rowid, so
+// a value outside the shape exists only from a
+// pre-grade record or a hand edit of the journal db.
+const LOOP_EVENT_NAME_SHAPE = /^[a-z_]{1,40}$/;
+export type LoopEvent = { seq: number; event: string; detail: string; at: string };
+export function assertLoopEvent(record: LoopEvent): void {
+  if (typeof record.seq !== "number" || !Number.isSafeInteger(record.seq) || record.seq < 1) throw Error("Agent loop event seq is not a positive integer");
+  if (typeof record.event !== "string" || !LOOP_EVENT_NAME_SHAPE.test(record.event)) throw Error("Agent loop event name is not a valid loop event name");
+  if (!isLoopTimestamp(record.at)) throw Error("Agent loop event at is not an ISO timestamp");
+}
+function gradeLoopEvents(records: LoopEvent[]): LoopEvent[] {
+  for (const record of records) assertLoopEvent(record);
+  return records;
+}
 function gradeLoop(record: LoopRecord | undefined): LoopRecord | undefined {
   if (record) { assertLoopState(record); assertLoopCounts(record); assertLoopTimestamps(record); }
   return record;
@@ -196,9 +236,9 @@ export class AgentLoopJournal {
   get(id: string): LoopRecord | undefined {
     return gradeLoop(this.db.prepare("SELECT * FROM agent_loops WHERE id=?").get(id) as LoopRecord | undefined);
   }
-  events(id: string): {seq:number;event:string;detail:string;at:string}[] {
-    return this.db.prepare("SELECT seq,event,detail,at FROM agent_loop_events WHERE loop_id=? ORDER BY seq")
-      .all(id) as {seq:number;event:string;detail:string;at:string}[];
+  events(id: string): LoopEvent[] {
+    return gradeLoopEvents(this.db.prepare("SELECT seq,event,detail,at FROM agent_loop_events WHERE loop_id=? ORDER BY seq")
+      .all(id) as LoopEvent[]);
   }
   list(limit = 20): LoopRecord[] {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
