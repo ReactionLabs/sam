@@ -582,6 +582,44 @@ export function assertHeartbeatJobMode(job:HeartbeatJob):void{
 export function assertHeartbeatJobProfile(job:HeartbeatJob):void{
  if(typeof job.profile!=="string"||!/^[a-z][a-z0-9._-]{0,63}$/.test(job.profile))throw Error("Heartbeat job profile is not a valid heartbeat job profile");
 }
+// Name shape grading (gap found 2026-12-06, hourly run
+// 10:04 EST): the display-identity seam of the grading
+// series, after the prompt (2026-12-05 00:04), script
+// (01:04), channelId (02:04), mode (2026-12-06 08:04),
+// and profile (09:04) grades. heartbeatJobs casts each
+// stored row's JSON straight to HeartbeatJob and the
+// tick rode job.name raw into every consumer: the agent
+// path builds its chat title from it, both paths push
+// it into the tick result lists, every heartbeat log
+// line carries it as the line's name, every activity
+// summary interpolates it, one-shot retirement logs
+// it, and the delivery leg queues it as the outbox
+// record's jobName. The writers grade the shape by
+// construction (validJobName above, on both
+// addHeartbeatJob and addScheduledJob), and the
+// failure and registry surfaces already treat a
+// non-string name as unusable (heartbeatJobFailureName
+// falls back to "(job name is not a string)"; the
+// heartbeatJobBlocker fold skips non-string names) -
+// the execution paths were the ones still riding it
+// bare. The tick now grades the name for EVERY due job
+// right after the profile grade, before either path
+// executes (name is job-level: both paths file every
+// output under it, so grading only on one path would
+// still file the other path's outputs under a
+// phantom): a stored name that is not a string in the
+// writers' own name shape dies on this named plain
+// Error (the shape only, never the value), and the
+// tick isolates the failure exactly like the profile
+// grade - the job did not run, so its lastRun does not
+// advance, a one-shot that never fired is not retired,
+// and no turn is spent - until the row is fixed. Name
+// is a required field on every job (legacy interval
+// jobs carry one by construction), so an absent or
+// null name is misshapen, not a standing read.
+export function assertHeartbeatJobName(job:HeartbeatJob):void{
+ if(typeof job.name!=="string"||!/^[a-zA-Z0-9 _-]{1,80}$/.test(job.name))throw Error("Heartbeat job name is not a valid heartbeat job name");
+}
 // When a job next fires: interval jobs keep the legacy arithmetic
 // (last run + interval, due now if never run); cron jobs fire at
 // the next wall-clock match after their last run (or creation)
@@ -1923,6 +1961,30 @@ export async function runHeartbeat(root:string,deps:HeartbeatDeps):Promise<{cons
   // retirement, no turn spent, no script run - until the
   // row is fixed.
   try{assertHeartbeatJobProfile(job);}
+  catch(e){
+   const actor=heartbeatJobFailureActor(job);
+   const name=heartbeatJobFailureName(job);
+   failed.push(name);
+   appendLog(root,{type:"job-failed",name,profile:actor,reason:heartbeatFailureReason(e)});
+   recordActivity(root,actor,"heartbeat-failed",heartbeatFailedSummary(name,e));
+   continue;
+  }
+  // Name shape grading (gap found 2026-12-06, hourly
+  // run 10:04 EST): the stored name rides into the
+  // chat title, the tick result lists, every log line,
+  // every activity summary, retirement, and the
+  // outbox jobName bare, so a misshapen or off-shape
+  // name ran and filed every output under a phantom.
+  // The grade sits here, after the profile grade and
+  // before the routing comparison, because name is
+  // the display identity both paths file under; a
+  // grade failure is isolated exactly like the profile
+  // grade above - ONE heartbeat-failed line for this
+  // job alone (named through heartbeatJobFailureName)
+  // and the tick moves on, lastRun untouched, no
+  // one-shot retirement, no turn spent - until the
+  // row is fixed.
+  try{assertHeartbeatJobName(job);}
   catch(e){
    const actor=heartbeatJobFailureActor(job);
    const name=heartbeatJobFailureName(job);
