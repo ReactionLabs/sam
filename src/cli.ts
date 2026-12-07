@@ -73,6 +73,7 @@ import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { requestDaemon, samVersion, serveDaemon } from "./daemon.js";
 import { doctorScorecardText, runDoctor } from "./doctor.js";
+import { generateScorecard } from "./scorecard.js";
 import { buildStatusPayload } from "./status.js";
 import { missionStatusText } from "./mission-status.js";
 import { MemoryStore, findMemoryRecordForAliases, findMemoryRecordForNoteClassifySupersedes, findMemoryRecordForNotePatch, findMemoryRecordForNoteSaveSupersedes, findMemoryRecordToArchive, type MemoryKind } from "./memory.js";
@@ -102,7 +103,7 @@ import { grooveEnabled, makeTheme } from "./theme.js";
 import { authorizeMcpTool } from "./mcp-policy.js";
 import { homedir } from "node:os";
 import { join,resolve } from "node:path";
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { MissionStore, missionCodeBlocker } from "./storage.js";
 import { listActions, proposeAction, decideAction, findActionToDecide, settleAutoApprovals, actionProfileBlocker, actionKindBlocker, actionScorecardText, actionFailureScorecardText, proposalScorecardText, decisionScorecardText, neverListHistoryScorecardText, skillScanHoldHistoryScorecardText, reproposalHistoryScorecardText, ACTION_KINDS } from "./actions.js";
 import { loadApprovalPolicy, saveApprovalPolicy, scanNeverList, neverListSummary, classifyProposal, approvalModeLedgerSummary, approvalPolicyFailedHistoryScorecardText, approvalModeBlocker } from "./approval-policy.js";
@@ -1287,6 +1288,19 @@ doctorCmd.command("run",{isDefault:true}).description("Diagnose stores, the daem
 doctorCmd.command("scorecard").description("The diagnosis as plain text with no clock reading - verdict, per-status counts, and one id: status line per check (never evidence, a fix text, a version, a host, a mode, or a reason), the trending surface a daily script job P3-diffs, so a held install stays silent and a flipped check is the news (this is the sam-doctor script job's stdout; it runs the diagnosis with NO fix requested and spends no model call - the model check is a TCP connect that sends no request and never uses the key; `sam doctor --fix` stays the operator's act)").action(async()=>{
     const report=await runDoctor(resolve(program.opts().workspace),{env:process.env});
     output(doctorScorecardText(report));
+  });
+const scorecardCmd=program.command("scorecard").description("The generated engineering scorecard (initiative direction 7): measures the SAM codebase itself, never a workspace; read-only against the repo, writes only the file --out names");
+scorecardCmd.command("generate",{isDefault:true}).description("Measure the repository (git facts, package facts, source and store inventory), fold in the human-rated axes from the ratings input with rater, date, and basis printed beside each rating, and a captured node --test summary when --suite names one; a figure that was not measured says so in the document instead of being estimated, and a rating whose input drops its provenance refuses the run")
+  .option("--repo <path>","Repository to measure (default: current directory)")
+  .option("--ratings <path>","Human-ratings input JSON (default: <repo>/docs/scorecard-ratings.json)")
+  .option("--suite <path>","Captured node --test summary output to fold in as the suite measurement")
+  .option("--out <path>","Write the markdown to this file instead of stdout")
+  .action((o:{repo?:string;ratings?:string;suite?:string;out?:string})=>{
+    const repo=resolve(o.repo??process.cwd());
+    const ratings=o.ratings?resolve(o.ratings):join(repo,"docs","scorecard-ratings.json");
+    const text=generateScorecard(repo,ratings,o.suite?resolve(o.suite):null,new Date().toISOString());
+    if(o.out){ writeFileSync(resolve(o.out),text); output({written:resolve(o.out),bytes:text.length}); return; }
+    output(text);
   });
 mission.command("status").description("The Claudia Mission Status wall as plain text with no clock reading - the headline (All systems groovy only when every light is green), the light counts, and one level, name, and plain sentence per system (model, memory, vault, each connector, backups, Telegram, approvals waiting, doctor, verify), the trending surface a daily script job P3-diffs, so a held install stays silent and a flipped light is the news (this is the sam-mission script job's stdout; a pure read over the status payload plus a real doctor run with NO fix requested and no model call spent - the doctor model check is a TCP connect that sends no request; exits 0 always, the verdict lives in the text)").action(async()=>{
     const root=resolve(program.opts().workspace);
