@@ -165,6 +165,53 @@ export function assertChannelProfile(channel: Channel): void {
     throw new Error("Channel profile is not a valid channel profile");
   }
 }
+// Enabled shape grading (gap found 2026-12-06, hourly run
+// 19:04 EST, proven in that run's research): rowToChannel
+// cast each stored row's JSON straight to Channel, so
+// enabled rode the fold ungraded while enabled IS the
+// channel's on/off switch, and every consumer reads it by
+// truthiness, not by exact boolean (the Telegram bridge
+// finds its channel by kind + enabled, runnerChannel
+// filters c.enabled, pairing and heartbeat delivery throw
+// only when !channel.enabled, mission-status and the
+// status payload print it raw). Beside one clean control,
+// a channel stored with enabled "false" (the string) and
+// with enabled 42 read back raw through channels() and
+// getChannel(), and runnerChannel picked the channel as
+// enabled in both cases - a channel a pre-grade record or
+// a hand edit meant to switch off runs anyway, because a
+// non-empty string and a non-zero number are truthy; a
+// stored null read back as disabled, equally by accident.
+// The writers grade the shape by construction (addChannel
+// writes enabled: true, a real boolean, and nothing else;
+// the heartbeat store already grades its own job enabled
+// as a boolean at its due seam) - the read fold is the
+// one place it rides bare. The readers (channels() via
+// readChannels, getChannel - rowToChannel's only
+// consumers) now grade every returned record through
+// assertChannelEnabled beside assertChannelProfile (a
+// real boolean passes, true and false both standing
+// reads; anything else dies on "Channel enabled is not a
+// boolean", shape only, never the value), with the grade
+// running after both doors' store-touch try closes (the
+// profile grade's own precedent: a shape failure is not
+// a store failure and ledgers no channel-failed line of
+// its own), propagating plainly into every caller's
+// standing catch. updateChannel and setChannelOwners
+// ride getChannel, so a write against a misshapen record
+// fails at its read instead of patching blind. Per-record
+// isolation is impossible by the fold's own logic:
+// channels() folds the whole registry into the bridge's
+// channel pick, the status payload, and heartbeat
+// delivery, so a skipped record would silently drop a
+// channel. rowToChannel keeps its torn-JSON contract (an
+// unparseable row still reads as no channel; only a
+// parsed record is graded).
+export function assertChannelEnabled(channel: Channel): void {
+  if (typeof channel.enabled !== "boolean") {
+    throw new Error("Channel enabled is not a boolean");
+  }
+}
 function storeExists(root: string): boolean {
   return existsSync(channelsDbFile(root)) || existsSync(channelsFile(root));
 }
@@ -308,8 +355,10 @@ function readChannels(root: string, phase: ChannelPhase): Channel[] {
   // The profile grade (see assertChannelProfile) runs
   // after the store touch closes: a shape failure is
   // not a store failure and ledgers no channel-failed
-  // line of its own.
-  for (const channel of items) assertChannelProfile(channel);
+  // line of its own. The enabled grade (see
+  // assertChannelEnabled) runs in the same place, for
+  // the same reason.
+  for (const channel of items) { assertChannelProfile(channel); assertChannelEnabled(channel); }
   return items;
 }
 
@@ -329,7 +378,9 @@ export function getChannel(root: string, id: string): Channel | null {
   // The profile grade (see assertChannelProfile) runs
   // after the store touch closes, exactly as in
   // readChannels: no channel-failed line of its own.
-  if (found) assertChannelProfile(found);
+  // The enabled grade (see assertChannelEnabled) runs
+  // in the same place, for the same reason.
+  if (found) { assertChannelProfile(found); assertChannelEnabled(found); }
   return found;
 }
 function insertChannelRow(root: string, item: Channel): void {
