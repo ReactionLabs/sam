@@ -132,6 +132,73 @@ export function assertConnectorAllowedTools(connector:Connector):void{
   throw error;
  }
 }
+function connectorShapeError(message:string):Error&{connectorShape?:boolean}{
+ const error=new Error(message) as Error&{connectorShape?:boolean};
+ error.connectorShape=true;
+ return error;
+}
+// The remaining registry fields grade (adversarial battery,
+// 2026-12-07): the allowed-tools grade covered the one field
+// the census had reached, but a stored row's name, enabled
+// flag, tokenEnv, and vaultKey still rode the fold ungraded
+// while each of them is load-bearing at a consumer:
+// - enabled is read by truthiness (getConnector, mcpCall), so
+//   a stored string "false" - a disabled connector in every
+//   human sense - read back TRUTHY and the connector the
+//   owner disabled stayed callable (the channel store's
+//   enabled grade closed this exact shape there; the
+//   connector registry had not had its turn).
+// - tokenEnv IS the credential lookup key: writers confine it
+//   to SAM_MCP_TOKEN_* names (envPattern), but a stored row
+//   rewritten outside the writers resolved ANY environment
+//   variable at call time and sent its value as the
+//   connector's bearer credential (proven against the built
+//   dist: tokenEnv "OTHER_SECRET" resolved that variable's
+//   value through resolveConnectorCredential). The channel
+//   store's tokenEnv grade closed this there; here it had
+//   not had its turn either.
+// - name is interpolated into the connector-chat system
+//   prompt and tool descriptions; the writers confine it to
+//   namePattern, a stored row rewritten outside them carried
+//   arbitrary text - including instruction-shaped text -
+//   into a system surface.
+// - vaultKey names the vault credential resolved at call
+//   time; its shape grades as a slug (existence is NOT
+//   graded: a credential removed after pairing keeps its
+//   stored record and resolution fails closed at call time,
+//   the standing design).
+// Each grade dies on its named plain Error, shape only,
+// never a value - names, credential names, and flags are
+// authorization data and never enter an error - and each is
+// tagged connectorShape so the store seams ledger no
+// connector-failed line for it, exactly as the allowed-tools
+// grade rides. The writers produce every graded shape by
+// construction (addConnector / addConnectorVault), so a value
+// outside the shape exists only from a pre-grade record or a
+// hand edit of connectors.db.
+export function assertConnectorEnabled(connector:Connector):void{
+ if(typeof (connector as {enabled?:unknown}).enabled!=="boolean")throw connectorShapeError("Connector enabled is not a valid connector enabled flag");
+}
+export function assertConnectorName(connector:Connector):void{
+ const name=(connector as {name?:unknown}).name;
+ if(typeof name!=="string"||!namePattern.test(name))throw connectorShapeError("Connector name is not a valid connector name");
+}
+export function assertConnectorTokenEnv(connector:Connector):void{
+ const tokenEnv=(connector as {tokenEnv?:unknown}).tokenEnv;
+ if(typeof tokenEnv!=="string"||(tokenEnv!==""&&!envPattern.test(tokenEnv)))throw connectorShapeError("Connector token env is not a valid connector token env");
+}
+export function assertConnectorVaultKey(connector:Connector):void{
+ const vaultKey=(connector as {vaultKey?:unknown}).vaultKey;
+ if(vaultKey===undefined||vaultKey===null)return;
+ if(typeof vaultKey!=="string"||!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(vaultKey))throw connectorShapeError("Connector vault key is not a valid connector vault key");
+}
+export function assertConnectorShape(connector:Connector):void{
+ assertConnectorAllowedTools(connector);
+ assertConnectorEnabled(connector);
+ assertConnectorName(connector);
+ assertConnectorTokenEnv(connector);
+ assertConnectorVaultKey(connector);
+}
 export function isConnectorShapeError(error:unknown):boolean{
  return error!==null&&typeof error==="object"&&(error as {connectorShape?:boolean}).connectorShape===true;
 }
@@ -320,11 +387,11 @@ export function connectors(root:string):Connector[]{
   for(const row of rows){const connector=rowToConnector(row.data);if(connector)items.push(connector);}
  }catch(error){failConnector(root,"read",error);}
  finally{db!.close();}
- // The allowed-tools grade (see assertConnectorAllowedTools)
- // runs after the store touch closes: a shape failure is
- // not a store failure and ledgers no connector-failed
- // line of its own.
- for(const connector of items)assertConnectorAllowedTools(connector);
+ // The shape grades (see assertConnectorAllowedTools and
+ // assertConnectorShape) run after the store touch closes:
+ // a shape failure is not a store failure and ledgers no
+ // connector-failed line of its own.
+ for(const connector of items)assertConnectorShape(connector);
  return items;
 }
 // The connector-pin field gate (gap found 2026-11-25,
@@ -382,10 +449,10 @@ function findConnectorRow(root:string,id:string):Connector|null{
   const row=db.prepare("SELECT data FROM connectors WHERE id = ?").get(id) as {data:string}|undefined;
   found=row?rowToConnector(row.data):null;
  }finally{db.close();}
- // The allowed-tools grade (see assertConnectorAllowedTools)
- // runs after the store touch closes, for the same reason
- // as in connectors().
- if(found)assertConnectorAllowedTools(found);
+ // The shape grades (see assertConnectorAllowedTools and
+ // assertConnectorShape) run after the store touch closes,
+ // for the same reason as in connectors().
+ if(found)assertConnectorShape(found);
  return found;
 }
 function insertConnectorRow(root:string,item:Connector):void{
