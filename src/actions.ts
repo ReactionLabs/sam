@@ -166,6 +166,7 @@ function openActionStore(root: string): Database.Database {
   mkdirSync(join(resolve(root), ".sam"), { recursive: true });
   const db = openDatabase(actionsDbFile(root));
   db.exec("CREATE TABLE IF NOT EXISTS actions (id TEXT PRIMARY KEY, actor TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, detail TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, decided_at TEXT, result TEXT, chat_id TEXT, supersedes TEXT, risk TEXT, decided_by TEXT)");
+  db.exec("CREATE TABLE IF NOT EXISTS action_decision_claims (id TEXT PRIMARY KEY, by TEXT NOT NULL, claimed_at TEXT NOT NULL)");
   migrateLegacyActions(db, root);
   return db;
 }
@@ -1215,12 +1216,59 @@ export function actionFailureReason(error: unknown): string {
   return error instanceof Error ? errorReason(error) : "Execution failed";
 }
 
+// The decision claim (adversarial battery, 2026-12-07): a
+// decision used to be a read, a status check, an execution, and
+// a write, in that order, with the write landing only after the
+// execution finished - so two decisions racing on one pending
+// card (an owner's double-tap on a slow card, a dashboard retry,
+// two processes settling at once) BOTH read "pending", both
+// executed, and one approval bought two effects: two memory
+// notes, two posted messages, two spawned agents. Proven
+// against the built dist: two concurrent decideAction calls on
+// one note proposal wrote two memory records. The claim is the
+// atomic seam the read never was: an INSERT into
+// action_decision_claims keyed by the proposal id - exactly one
+// decider, in any process, holds it; the loser is refused
+// before anything executes. The claim is released in exactly
+// one place: the skill-scan hold, which reverts a card to
+// pending for the owner's own later decision. A decided card
+// keeps its claim row forever (one small row per decision, the
+// audit trail of who decided first); a process that dies
+// mid-decision leaves its card pending and claimed, which
+// fails closed - the refusal names the state, and clearing a
+// dead claim is an operator act, never a silent retry.
+export class ActionDecisionClaimError extends Error {
+  constructor(id: string) {
+    super("Action decision is already in progress for " + id);
+    this.name = "ActionDecisionClaimError";
+  }
+}
+function claimActionDecision(root: string, id: string, by: string): boolean {
+  let db: Database.Database;
+  try { db = openActionStore(root); } catch (error) { failActionStore(root, "write", error); }
+  try {
+    db!.prepare("INSERT INTO action_decision_claims (id, by, claimed_at) VALUES (?, ?, ?)").run(id, by, new Date().toISOString());
+    return true;
+  } catch (error) {
+    if (error instanceof Error && /UNIQUE constraint failed/.test(error.message)) return false;
+    failActionStore(root, "write", error);
+  } finally { db!.close(); }
+}
+function releaseActionDecision(root: string, id: string): void {
+  let db: Database.Database;
+  try { db = openActionStore(root); } catch (error) { failActionStore(root, "write", error); }
+  try { db!.prepare("DELETE FROM action_decision_claims WHERE id = ?").run(id); }
+  catch (error) { failActionStore(root, "write", error); }
+  finally { db!.close(); }
+}
+
 // One decision path for every decider: the owner (dashboard / CLI)
 // and the approvals engine's auto modes. `by` is "owner" or the auto
 // via stamp ("auto:smart" / "auto:off"); it lands on the record as
 // decidedBy and shapes the ledger lines, so an auto-execution is
 // never mistaken for an owner's tap after the fact.
 async function applyDecision(root: string, a: ActionProposal, approve: boolean, by: string): Promise<ActionProposal> {
+  if (!claimActionDecision(root, a.id, by)) throw new ActionDecisionClaimError(a.id);
   const decider = by === "owner" ? "owner" : a.actor;
   a.decidedAt = new Date().toISOString();
   a.decidedBy = by;
@@ -1250,6 +1298,7 @@ async function applyDecision(root: string, a: ActionProposal, approve: boolean, 
       // owner's own approval of the same proposal executes as-is.
       a.status = "pending"; a.decidedAt = null; a.decidedBy = null;
       a.result = "Auto-install held by the skill content scan (" + e.message + ") - waiting for the owner, who can approve it as-is or install it from the CLI";
+      releaseActionDecision(root, a.id);
       updateAction(root, a);
       recordActivity(root, a.actor, "skill-scan-hold", skillScanHoldLedgerSummary(a.kind, a.title, e.message));
       return a;
@@ -1380,7 +1429,16 @@ export async function settleAutoApprovals(root: string, onlyId?: string): Promis
     if (!auto) continue;
     const fresh = listActions(root).find(x => x.id === candidate.id);
     if (!fresh || fresh.status !== "pending") continue;
-    settled.push(await applyDecision(root, fresh, true, auto.via));
+    try {
+      settled.push(await applyDecision(root, fresh, true, auto.via));
+    } catch (e) {
+      // A decision claim lost to a racing decider (the owner's
+      // own tap, another settling process) is not a settle
+      // failure: the card is being decided elsewhere, exactly
+      // once, and this pass simply stands down.
+      if (e instanceof ActionDecisionClaimError) continue;
+      throw e;
+    }
   }
   return settled;
 }

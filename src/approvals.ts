@@ -97,6 +97,31 @@ function canonical(value:unknown):string {
 export function actionDigest(action:unknown):string {
   return createHash("sha256").update(canonical(action)).digest("hex");
 }
+/** Stored-timestamp grading (adversarial battery, 2026-12-07):
+ *  the readers cast each stored row straight to Approval, so
+ *  the stamps rode the fold ungraded while expires_at IS the
+ *  authorization's lifetime. SQLite's dynamic typing stores a
+ *  TEXT value in the INTEGER column without complaint, and in
+ *  SQL comparisons TEXT sorts above every integer - so a row
+ *  whose expires_at was rewritten as text ("tomorrow") read
+ *  `expires_at > now` TRUE forever: an approval that expired
+ *  hours earlier decided and consumed cleanly (proven against
+ *  the built dist). The status and risk columns carry CHECK
+ *  constraints; the stamps carry none, so the grade lives
+ *  here: every stamp the readers return must be a safe
+ *  integer (decided_at / consumed_at may be null), else the
+ *  read dies on this named plain Error, shape only, never a
+ *  value. The decide / consume UPDATEs additionally guard
+ *  with typeof(expires_at) = 'integer' in their WHERE clause,
+ *  so the enforcement seam itself refuses a misshapen row
+ *  even for a caller that never reads it first. */
+export function assertApprovalShape(approval: Approval): void {
+  if (!Number.isSafeInteger(approval.requested_at) || !Number.isSafeInteger(approval.expires_at)
+    || (approval.decided_at !== null && !Number.isSafeInteger(approval.decided_at))
+    || (approval.consumed_at !== null && !Number.isSafeInteger(approval.consumed_at))) {
+    throw new Error("Approval timestamps are not valid approval timestamps");
+  }
+}
 export class ApprovalStore {
   constructor(private readonly db:Database.Database) {
     this.db.pragma("foreign_keys = ON");
@@ -123,18 +148,24 @@ export class ApprovalStore {
     return row;
   }
   get(id:string):Approval|undefined {
-    return this.db.prepare("SELECT * FROM approvals WHERE id=?").get(id) as Approval|undefined;
+    const row = this.db.prepare("SELECT * FROM approvals WHERE id=?").get(id) as Approval|undefined;
+    if (row) assertApprovalShape(row);
+    return row;
   }
   list(missionId:string):Approval[] {
-    return this.db.prepare("SELECT * FROM approvals WHERE mission_id=? ORDER BY requested_at,id").all(missionId) as Approval[];
+    const rows = this.db.prepare("SELECT * FROM approvals WHERE mission_id=? ORDER BY requested_at,id").all(missionId) as Approval[];
+    for (const row of rows) assertApprovalShape(row);
+    return rows;
   }
   listAll():Approval[] {
-    return this.db.prepare("SELECT * FROM approvals ORDER BY requested_at,id").all() as Approval[];
+    const rows = this.db.prepare("SELECT * FROM approvals ORDER BY requested_at,id").all() as Approval[];
+    for (const row of rows) assertApprovalShape(row);
+    return rows;
   }
   decide(id:string,actor:string,allow:boolean,now=Date.now()):boolean {
     if(!actor.trim())throw new Error("Approver identity required");
     return this.db.prepare(`UPDATE approvals SET status=?,decided_by=?,decided_at=?
-      WHERE id=? AND status='PENDING' AND expires_at>?`)
+      WHERE id=? AND status='PENDING' AND typeof(expires_at)='integer' AND expires_at>?`)
       .run(allow?"APPROVED":"DENIED",actor,now,id,now).changes===1;
   }
   consume(id:string,missionId:string,risk:RiskClass,action:unknown,now=Date.now()):boolean {
@@ -144,7 +175,7 @@ export class ApprovalStore {
     // separate reconciliation/idempotency before retries.
     return this.db.prepare(`UPDATE approvals SET status='CONSUMED',consumed_at=?
       WHERE id=? AND mission_id=? AND risk=? AND action_digest=?
-      AND status='APPROVED' AND expires_at>?
+      AND status='APPROVED' AND typeof(expires_at)='integer' AND expires_at>?
       AND EXISTS (SELECT 1 FROM missions m WHERE m.id=approvals.mission_id AND m.status='RUNNING')`)
       .run(now,id,missionId,risk,digest,now).changes===1;
   }
