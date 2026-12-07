@@ -8,7 +8,7 @@ import { PreferenceStore, extractPreferences } from "./preferences.js";
 import { captureSuppressionsFromText, filterUnsuppressed } from "./capture-guard.js";
 import { detectCorrection, proposeCorrection, withoutCorrectedRules } from "./corrections.js";
 import { readDashboardConfig } from "./dashboard.js";
-import { channels } from "./channels.js";
+import { channels, channelsForNameGate } from "./channels.js";
 import { errorReason, loadBridgeState } from "./telegram.js";
 import { readActivity, recordActivity } from "./activity.js";
 import { writeEpisode, type EpisodeChat } from "./episodes.js";
@@ -270,13 +270,17 @@ export function normalizeHeartbeatChannelName(value:string):string{
  return value.toLowerCase().replace(/[^a-z0-9]+/g,"");
 }
 export function heartbeatChannelId(root:string,value:string):string|null{
- const known=channels(root);
+ // This gate is the channel name grade's ONE exemption
+ // (channelsForNameGate): a diagnostic refusal surface
+ // that degrades shape-only around a misshapen stored
+ // name instead of dying on it (2026-12-04 design).
+ const known=channelsForNameGate(root);
  return known.find(c=>c.id===value)?.id??known.find(c=>c.name===value)?.id??null;
 }
 export function heartbeatChannelBlocker(root:string,channelId:string|null|undefined):string|null{
  if(channelId===null||channelId===undefined||channelId==="")return null;
  if(heartbeatChannelId(root,channelId))return null;
- const known=channels(root);
+ const known=channelsForNameGate(root);
  const target=normalizeHeartbeatChannelName(channelId);
  const matches=target?known.filter(c=>typeof c.name==="string"&&normalizeHeartbeatChannelName(c.name)===target):[];
  const fix=matches.length===1?matches[0]:null;

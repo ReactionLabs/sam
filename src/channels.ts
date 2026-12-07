@@ -324,6 +324,63 @@ export function assertChannelTokenEnv(channel: Channel): void {
     throw new Error("Channel token env is not a valid channel token env");
   }
 }
+// Name shape grading (gap found 2026-12-06, hourly run
+// 22:04 EST, proven in that run's research): rowToChannel
+// cast each stored row's JSON straight to Channel, so
+// name rode the fold ungraded while name IS the
+// channel's human identity and its name-addressing key
+// (channelNameBlocker matches a door's value against
+// c.name exactly and folds it for corrections,
+// runnerChannel picks a named channel by c.name,
+// addChannel's duplicate check is c.name === name, and
+// the status payload, CLI views, and pairing surfaces
+// print it raw as the channel's label). Beside one
+// clean control, a channel stored with name 42 read
+// back raw through channels() and getChannel() and
+// channelNameBlocker died on a raw TypeError
+// ((value ?? "").toLowerCase is not a function) at the
+// naming door; name "" read back raw and the registry
+// listing printed a blank label (the channel is
+// unfindable by name); name "Bad\nName!" and a 65-char
+// name read back raw (both shapes the writers refuse);
+// null and an absent name read back raw, unnamed at the
+// channel seam. The writers grade the shape by
+// construction (addChannel refuses any name failing
+// namePattern) - the read fold is the one place it
+// rides bare. The readers (channels() via readChannels,
+// getChannel - rowToChannel's only consumers) now grade
+// every returned record through assertChannelName
+// beside assertChannelProfile, assertChannelEnabled,
+// assertChannelOwners, and assertChannelTokenEnv (a
+// string matching the writers' own namePattern passes;
+// anything else dies on "Channel name is not a valid
+// channel name", shape only, never the value - a
+// channel name is the person's label for their door and
+// never enters an error), with the grade running after
+// both doors' store-touch try closes (the series
+// precedent: a shape failure is not a store failure and
+// ledgers no channel-failed line of its own),
+// propagating plainly into every caller's standing
+// catch. updateChannel and setChannelOwners ride
+// getChannel, so a write against a misshapen record
+// fails at its read instead of patching blind.
+// Per-record isolation is impossible by the fold's own
+// logic: channels() folds the whole registry into the
+// bridge's channel pick, the status payload, and
+// heartbeat delivery, so a skipped record would
+// silently drop a channel. rowToChannel keeps its
+// torn-JSON contract (an unparseable row still reads as
+// no channel; only a parsed record is graded). The ONE
+// exemption is the heartbeat channel gate's diagnostic
+// read (channelsForNameGate, below): that refusal
+// surface was built on 2026-12-04 to degrade shape-only
+// around a misshapen stored name, and it never runs a
+// channel.
+export function assertChannelName(channel: Channel): void {
+  if (typeof channel.name !== "string" || !namePattern.test(channel.name)) {
+    throw new Error("Channel name is not a valid channel name");
+  }
+}
 function storeExists(root: string): boolean {
   return existsSync(channelsDbFile(root)) || existsSync(channelsFile(root));
 }
@@ -454,7 +511,31 @@ function failChannel(root: string, phase: ChannelPhase, error: unknown): never {
   throw error;
 }
 
-function readChannels(root: string, phase: ChannelPhase): Channel[] {
+// The ONE name-grade exemption (found in this run's
+// full suite, 2026-12-06 22:04 EST): the heartbeat
+// channel gate (heartbeatChannelId /
+// heartbeatChannelBlocker in heartbeat.ts) is a
+// diagnostic refusal surface built on 2026-12-04 to
+// degrade shape-only around a misshapen stored name -
+// its listing renders a non-string name through
+// heartbeatChannelFailureName, its fold skips
+// non-string names, and the corrupt row stays nameable
+// by exact id - precisely so one corrupt row cannot
+// wedge heartbeat job creation for the well-formed
+// channels. That design rides a registry read that
+// tolerates the name field, so this seam returns the
+// registry with every OTHER grade applied (profile,
+// enabled, owners, token env) and the name grade
+// waived. It is the name grade's only exemption: every
+// operational reader (channels(), getChannel(), and
+// everything riding them, delivery included) grades
+// the name, and the gate itself never runs a channel,
+// it only names one in a refusal or resolves an id.
+export function channelsForNameGate(root: string): Channel[] {
+  return readChannels(root, "read", false);
+}
+
+function readChannels(root: string, phase: ChannelPhase, gradeName = true): Channel[] {
   if (!storeExists(root)) return [];
   let db: Database.Database;
   try { db = openChannelsStore(root); } catch (error) { failChannel(root, phase, error); }
@@ -469,10 +550,11 @@ function readChannels(root: string, phase: ChannelPhase): Channel[] {
   // not a store failure and ledgers no channel-failed
   // line of its own. The enabled grade (see
   // assertChannelEnabled), the owner list grade (see
-  // assertChannelOwners), and the token env grade (see
-  // assertChannelTokenEnv) run in the same place, for
-  // the same reason.
-  for (const channel of items) { assertChannelProfile(channel); assertChannelEnabled(channel); assertChannelOwners(channel); assertChannelTokenEnv(channel); }
+  // assertChannelOwners), the token env grade (see
+  // assertChannelTokenEnv), and the name grade (see
+  // assertChannelName) run in the same place, for the
+  // same reason.
+  for (const channel of items) { assertChannelProfile(channel); assertChannelEnabled(channel); assertChannelOwners(channel); assertChannelTokenEnv(channel); if (gradeName) assertChannelName(channel); }
   return items;
 }
 
@@ -493,10 +575,11 @@ export function getChannel(root: string, id: string): Channel | null {
   // after the store touch closes, exactly as in
   // readChannels: no channel-failed line of its own.
   // The enabled grade (see assertChannelEnabled), the
-  // owner list grade (see assertChannelOwners), and
-  // the token env grade (see assertChannelTokenEnv)
-  // run in the same place, for the same reason.
-  if (found) { assertChannelProfile(found); assertChannelEnabled(found); assertChannelOwners(found); assertChannelTokenEnv(found); }
+  // owner list grade (see assertChannelOwners), the
+  // token env grade (see assertChannelTokenEnv), and
+  // the name grade (see assertChannelName) run in the
+  // same place, for the same reason.
+  if (found) { assertChannelProfile(found); assertChannelEnabled(found); assertChannelOwners(found); assertChannelTokenEnv(found); assertChannelName(found); }
   return found;
 }
 function insertChannelRow(root: string, item: Channel): void {
