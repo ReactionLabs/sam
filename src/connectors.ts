@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
 import { readActivity, recordActivity } from "./activity.js";
-import { getVaultCredentialValue, vaultCredentialBlocker, vaultConnectorUseLedgerSummary } from "./vault.js";
+import { getVaultCredentialValue, vaultCredentialBlocker, vaultConnectorUseLedgerSummary, VAULT_NAME_RE } from "./vault.js";
 import { errorReason } from "./telegram.js";
 
 // A connector's credential comes from exactly one of two places:
@@ -172,6 +172,73 @@ export function assertConnectorEnabled(connector:Connector):void{
  const enabled=(connector as {enabled?:unknown}).enabled;
  if(typeof enabled!=="boolean"){
   const error=new Error("Connector enabled is not a boolean") as Error&{connectorShape?:boolean};
+  error.connectorShape=true;
+  throw error;
+ }
+}
+// The credential-source grade (gap found 2026-12-07,
+// hourly run 01:04 EST): rowToConnector cast each stored
+// row's JSON straight to Connector, so tokenEnv and
+// vaultKey rode the fold ungraded while together they
+// ARE the connector's credential source -
+// resolveConnectorCredential resolves a truthy vaultKey
+// against the vault by name, else reads
+// process.env[tokenEnv] as the credential that goes
+// into the MCP exchange's Authorization header. Proven
+// against the built dist on scratch beside one clean
+// control: a connector stored with tokenEnv "PATH" read
+// back raw and the resolver yielded the PATH value
+// itself as the connector credential (an arbitrary
+// environment variable becomes the credential - the
+// channel tokenEnv class, one store over); a lowercase
+// tokenEnv silently resolved to nothing; tokenEnv 42
+// and tokenEnv "" with no vaultKey read back raw,
+// credential-less and unnamed; vaultKey "Bridge_Key"
+// (a non-slug) read back raw and silently resolved to
+// nothing (the vault reader matches exact slugs only);
+// vaultKey 42 read back raw; and a record carrying BOTH
+// a valid vault slug and a valid env name read back raw
+// with the vault silently winning, the env name dead
+// data no writer ever stores. The writers grade the
+// source by construction (addConnector stores exactly
+// an envPattern tokenEnv and no vaultKey;
+// addConnectorVault stores tokenEnv "" and a vaultKey
+// naming a deposited credential, whose writer-side
+// shape is the vault's own VAULT_NAME_RE slug) - the
+// read fold was the one place the pair rode bare. The
+// readers (connectors(), findConnectorRow -
+// rowToConnector's only consumers) now grade every
+// returned record through assertConnectorCredential
+// beside assertConnectorAllowedTools and
+// assertConnectorEnabled (exactly ONE source, in the
+// writers' shapes: a VAULT_NAME_RE vaultKey paired with
+// an empty-or-absent tokenEnv, or no vaultKey - absent
+// or null - paired with an envPattern tokenEnv;
+// anything else dies on "Connector credential source is
+// not a valid credential source", shape only, never a
+// value - credential names are authorization data and
+// never enter an error), with the grade running after
+// both doors' store-touch try closes so a shape failure
+// ledgers no connector-failed line of its own
+// (failConnector skips the ledger for a shape-tagged
+// error). A vault key naming a credential the vault no
+// longer holds keeps its standing credential-absent
+// read at call time (existence is not shape; the
+// resolver already fails closed on it). updateConnector
+// rides findConnectorRow, so a write against a
+// misshapen record fails at its read instead of
+// patching blind. rowToConnector keeps its torn-JSON
+// contract (an unparseable row still reads as no
+// connector; only a parsed record is graded).
+export function assertConnectorCredential(connector:Connector):void{
+ const vaultKey=(connector as {vaultKey?:unknown}).vaultKey;
+ const tokenEnv=(connector as {tokenEnv?:unknown}).tokenEnv;
+ const vaultOk=typeof vaultKey==="string"&&VAULT_NAME_RE.test(vaultKey);
+ const valid=vaultOk
+  ? tokenEnv===""||tokenEnv===undefined
+  : (vaultKey===undefined||vaultKey===null)&&typeof tokenEnv==="string"&&envPattern.test(tokenEnv);
+ if(!valid){
+  const error=new Error("Connector credential source is not a valid credential source") as Error&{connectorShape?:boolean};
   error.connectorShape=true;
   throw error;
  }
@@ -364,12 +431,13 @@ export function connectors(root:string):Connector[]{
   for(const row of rows){const connector=rowToConnector(row.data);if(connector)items.push(connector);}
  }catch(error){failConnector(root,"read",error);}
  finally{db!.close();}
- // The allowed-tools and enabled grades (see
- // assertConnectorAllowedTools / assertConnectorEnabled)
+ // The allowed-tools, enabled, and credential-source
+ // grades (see assertConnectorAllowedTools /
+ // assertConnectorEnabled / assertConnectorCredential)
  // run after the store touch closes: a shape failure is
  // not a store failure and ledgers no connector-failed
  // line of its own.
- for(const connector of items){assertConnectorAllowedTools(connector);assertConnectorEnabled(connector);}
+ for(const connector of items){assertConnectorAllowedTools(connector);assertConnectorEnabled(connector);assertConnectorCredential(connector);}
  return items;
 }
 // The connector-pin field gate (gap found 2026-11-25,
@@ -427,11 +495,12 @@ function findConnectorRow(root:string,id:string):Connector|null{
   const row=db.prepare("SELECT data FROM connectors WHERE id = ?").get(id) as {data:string}|undefined;
   found=row?rowToConnector(row.data):null;
  }finally{db.close();}
- // The allowed-tools and enabled grades (see
- // assertConnectorAllowedTools / assertConnectorEnabled)
+ // The allowed-tools, enabled, and credential-source
+ // grades (see assertConnectorAllowedTools /
+ // assertConnectorEnabled / assertConnectorCredential)
  // run after the store touch closes, for the same reason
  // as in connectors().
- if(found){assertConnectorAllowedTools(found);assertConnectorEnabled(found);}
+ if(found){assertConnectorAllowedTools(found);assertConnectorEnabled(found);assertConnectorCredential(found);}
  return found;
 }
 function insertConnectorRow(root:string,item:Connector):void{
