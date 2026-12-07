@@ -239,6 +239,55 @@ export function assertMiniName(mini:Mini):void{
 export function assertMiniPerson(mini:Mini):void{
  if(typeof mini.person!=="string"||mini.person!==mini.person.trim()||mini.person.length<1||mini.person.length>80)throw new Error("Mini person is not a valid mini person");
 }
+// Stored id shape grading (gap found 2026-12-07, hourly run
+// 14:04 EST, proven in that run's research): rowToMini casts
+// each stored row's JSON straight to Mini, so id rode the
+// fold ungraded while id IS the mini record's own identity
+// token - findMini resolves a mini by exact id before
+// falling back to name, miniRemoveBlocker lists every mini
+// as name (id), and removeMini's DELETE keys on the
+// record's own id field, NOT the row's storage key, so a
+// record whose stored id diverges from its row key is a
+// mini no id lookup can find and no removal can delete.
+// Beside one clean control, minis stored with id 42, "",
+// " sam", null, true, {}, [], and an absent id all read
+// back raw through minis() (the registry listing prints
+// the phantom id raw), findMini by the mini's real UUID
+// died "Mini not found" while listing the phantom,
+// removeMini returned false with the row still present,
+// and for true / {} / [] removeMini died on raw SQLite
+// bind errors. The writers grade the shape by
+// construction - spawnMini mints crypto.randomUUID(),
+// and the legacy migration imports any record whose id
+// is a non-empty string, keyed by that id (the store
+// suite's migrated fixtures carry ids like "mini-1", so
+// a UUID-only grade would refuse legitimate migrated
+// records; the grade takes the union of the writers'
+// shapes) - the read fold is the one place it rides
+// bare. The readers (minis() and findMiniRow -
+// rowToMini's only consumers) now grade every returned
+// record through assertMiniId beside assertMiniName and
+// assertMiniPerson (a non-empty string that is its own
+// trim passes - the migration's floor and the chatId
+// grade's shape; anything else dies on "Mini id is not
+// a valid mini id", shape only, never the value - the
+// id never enters an error), with the grade running
+// after both doors' store-touch try closes (the name
+// grade's precedent: a shape failure is not a store
+// failure and ledgers no mini-store-failed line of its
+// own), propagating plainly into every caller's
+// standing catch. updateMini and removeMini ride the
+// graded reads, so a write or removal against a
+// misshapen record fails at its read instead of
+// silently missing its row or dying on a raw bind
+// error. rowToMini keeps its torn-JSON contract (an
+// unparseable row still reads as no mini; only a parsed
+// record is graded). A stored id that is a well-shaped
+// string for a different mini keeps its standing read
+// (the grade is shape, not registry membership).
+export function assertMiniId(mini:Mini):void{
+ if(typeof mini.id!=="string"||mini.id!==mini.id.trim()||mini.id.length<1)throw new Error("Mini id is not a valid mini id");
+}
 function storeExists(root:string):boolean{
  return existsSync(minisDbFile(root))||existsSync(minisPath(root));
 }
@@ -251,11 +300,11 @@ export function minis(root:string):Mini[]{
   for(const row of rows){const mini=rowToMini(row.data);if(mini)items.push(mini);}
  }catch(error){failMiniStore(root,"read",error);}
  finally{db.close();}
- // The name and person grades (see assertMiniName /
- // assertMiniPerson) run after the store touch closes: a
- // shape failure is not a store failure and ledgers no
- // mini-store-failed line of its own.
- for(const mini of items){assertMiniName(mini);assertMiniPerson(mini);}
+ // The name, person, and id grades (see assertMiniName /
+ // assertMiniPerson / assertMiniId) run after the store
+ // touch closes: a shape failure is not a store failure
+ // and ledgers no mini-store-failed line of its own.
+ for(const mini of items){assertMiniName(mini);assertMiniPerson(mini);assertMiniId(mini);}
  return items;
 }
 function findMiniRow(root:string,id:string):Mini|null{
@@ -267,11 +316,11 @@ function findMiniRow(root:string,id:string):Mini|null{
   found=row?rowToMini(row.data):null;
  }catch(error){failMiniStore(root,"read",error);}
  finally{db.close();}
- // The name and person grades (see assertMiniName /
- // assertMiniPerson) run after the store touch closes,
- // exactly as in minis(): no mini-store-failed line of
- // their own.
- if(found){assertMiniName(found);assertMiniPerson(found);}
+ // The name, person, and id grades (see assertMiniName /
+ // assertMiniPerson / assertMiniId) run after the store
+ // touch closes, exactly as in minis(): no
+ // mini-store-failed line of their own.
+ if(found){assertMiniName(found);assertMiniPerson(found);assertMiniId(found);}
  return found;
 }
 function insertMiniRow(root:string,item:Mini):void{
