@@ -253,13 +253,59 @@ function failDoor(root:string,phase:DoorPhase,error:unknown):never{
   throw error;
 }
 
+// Stored enabled shape grading (gap found 2026-12-07, hourly run
+// 05:04 EST, proven in that run's research): rowToDoor casts each
+// stored row's JSON straight to Door, so enabled rode the fold
+// ungraded while enabled IS the door's on/off switch for a P10
+// bearer credential, and every consumer reads it by truthiness,
+// not by exact boolean (doorLive gates doorForKey, doorModeForKey,
+// doorHomeLink, and doorEnabled; listDoors prints it raw into the
+// P10 audit; describeDoorState prints it into door-off refusals).
+// Beside one clean control, a door stored with enabled "false"
+// (the string) still resolved its key through doorForKey and read
+// doorEnabled true - a door the operator disabled comes back if
+// the stored flag is a truthy misshape; enabled 42 read the same;
+// enabled null, absent, and 0 read back raw and read as disabled
+// only by falsy accident. The writers grade the shape by
+// construction (issueDoorKey writes enabled: true, a real boolean,
+// and disableDoor writes enabled: false) - the read fold is the
+// one place it rides bare. The central load() fold (the ONE read
+// every door surface rides: readDoorStore, listDoors, doorForKey,
+// doorModeForKey, doorHomeLink, doorEnabled, doorOffBlocker,
+// peekSessionChat, rotateSessionChat) now grades every door it
+// returns through assertDoorEnabled (a real boolean passes, true
+// and false both standing reads; anything else dies on "Door
+// enabled is not a boolean", shape only, never the value - a door
+// record never enters an error, a door key is a P10 bearer
+// credential), with the grade running after load's store touch
+// closes (the channels / connectors enabled precedent: a shape
+// failure is not a store failure and ledgers no door-failed line
+// of its own), propagating plainly into every caller's standing
+// catch. disableDoor grades its own direct rowToDoor read the
+// same way, so a write against a misshapen record fails at its
+// read instead of patching blind. Per-record isolation is
+// impossible by the fold's own logic: load() folds the whole
+// registry into key resolution, so a skipped record would
+// silently drop (or silently keep) a bearer door. rowToDoor
+// keeps its torn-JSON contract (an unparseable row still reads
+// as no door; only a parsed record is graded).
+export function assertDoorEnabled(door:Door):void{
+  if(typeof door.enabled!=="boolean")throw new Error("Door enabled is not a boolean");
+}
+
 function load(root:string,phase:DoorPhase="read"):DoorFile{
   if(!storeExists(root))return {doors:[],sessions:[]};
   let db:Database.Database;
   try{db=openDoorsStore(root);}catch(error){failDoor(root,phase,error);}
-  try{return {doors:readDoors(db!),sessions:readSessions(db!)};}
+  let file:DoorFile={doors:[],sessions:[]};
+  try{file={doors:readDoors(db!),sessions:readSessions(db!)};}
   catch(error){failDoor(root,phase,error);}
   finally{db!.close();}
+  // The enabled grade (see assertDoorEnabled) runs after the
+  // store touch closes: a shape failure is not a store failure
+  // and ledgers no door-failed line of its own.
+  for(const door of file.doors)assertDoorEnabled(door);
+  return file;
 }
 // The store's read door (the readPairingStore precedent): the full
 // door snapshot read through the store's own shape. A pure read on
@@ -350,6 +396,10 @@ export function disableDoor(root:string,miniName:string):boolean{
   try{
     const row=db.prepare("SELECT data FROM mini_doors WHERE mini = ?").get(miniName) as {data:string}|undefined;
     const door=row?rowToDoor(row.data):null;
+    // The enabled grade (see assertDoorEnabled) rides this
+    // door's own direct read too: a write against a misshapen
+    // record fails at its read instead of patching blind.
+    if(door)assertDoorEnabled(door);
     if(!door||!door.enabled)return false;
     door.enabled=false;
     db.prepare("UPDATE mini_doors SET data = ? WHERE mini = ?").run(JSON.stringify(door),miniName);
