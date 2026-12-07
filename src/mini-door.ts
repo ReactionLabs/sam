@@ -293,6 +293,51 @@ export function assertDoorEnabled(door:Door):void{
   if(typeof door.enabled!=="boolean")throw new Error("Door enabled is not a boolean");
 }
 
+// Stored mode shape grading (gap found 2026-12-07, hourly run
+// 06:04 EST, proven in that run's research): rowToDoor casts
+// each stored row's JSON straight to Door, so mode rode the
+// fold ungraded while mode IS the P12 owner/visitor scoping
+// switch, and its one live consumer reads it strictly, not
+// by truthiness or fold: the dashboard tests
+// doorModeForKey(...) === "visitor" to decide that a chat
+// is a visitor chat, marked visitor, with preference
+// capture NEVER run on it - visitor words become neither
+// law nor confirmed fact. Beside one clean control, a
+// visitor door stored with mode "Visitor", "VISITOR",
+// "owners", "visitor " (trailing space), 42, or true read
+// back raw through doorModeForKey, failed the strict
+// visitor check, and so served as an OWNER door - capture
+// would run on a customer's words, the exact breach P12
+// exists to prevent; mode null read "owner" through the
+// ?? fold in doorModeForKey and listDoors; listDoors
+// printed each misshape raw into the P10 audit. The
+// writers grade the shape by construction (issueDoorKey
+// writes exactly "owner" or "visitor" - never null, never
+// absent on a new record) - the read fold is the one
+// place it rides bare. One shape is deliberately NOT a
+// misshape: an absent mode. Records written before modes
+// existed carry none and read as owner doors by design
+// (the P12 note at issueDoorKey), so the grade passes
+// undefined and that legacy read keeps standing. The
+// central load() fold now grades every door it returns
+// through assertDoorMode beside assertDoorEnabled
+// (undefined, "owner", and "visitor" pass; anything else
+// dies on "Door mode is not a valid door mode", shape
+// only, never the value - a door record never enters an
+// error, a door key is a P10 bearer credential), with the
+// grade running after load's store touch closes (the
+// enabled precedent: a shape failure is not a store
+// failure and ledgers no door-failed line of its own).
+// disableDoor grades its own direct rowToDoor read the
+// same way, beside its enabled grade, so a write against
+// a misshapen record fails at its read instead of
+// patching blind. rowToDoor keeps its torn-JSON contract
+// (an unparseable row still reads as no door; only a
+// parsed record is graded).
+export function assertDoorMode(door:Door):void{
+  if(door.mode!==undefined&&door.mode!=="owner"&&door.mode!=="visitor")throw new Error("Door mode is not a valid door mode");
+}
+
 function load(root:string,phase:DoorPhase="read"):DoorFile{
   if(!storeExists(root))return {doors:[],sessions:[]};
   let db:Database.Database;
@@ -301,10 +346,11 @@ function load(root:string,phase:DoorPhase="read"):DoorFile{
   try{file={doors:readDoors(db!),sessions:readSessions(db!)};}
   catch(error){failDoor(root,phase,error);}
   finally{db!.close();}
-  // The enabled grade (see assertDoorEnabled) runs after the
-  // store touch closes: a shape failure is not a store failure
-  // and ledgers no door-failed line of its own.
-  for(const door of file.doors)assertDoorEnabled(door);
+  // The enabled and mode grades (see assertDoorEnabled /
+  // assertDoorMode) run after the store touch closes: a
+  // shape failure is not a store failure and ledgers no
+  // door-failed line of its own.
+  for(const door of file.doors){assertDoorEnabled(door);assertDoorMode(door);}
   return file;
 }
 // The store's read door (the readPairingStore precedent): the full
@@ -396,10 +442,11 @@ export function disableDoor(root:string,miniName:string):boolean{
   try{
     const row=db.prepare("SELECT data FROM mini_doors WHERE mini = ?").get(miniName) as {data:string}|undefined;
     const door=row?rowToDoor(row.data):null;
-    // The enabled grade (see assertDoorEnabled) rides this
-    // door's own direct read too: a write against a misshapen
-    // record fails at its read instead of patching blind.
-    if(door)assertDoorEnabled(door);
+    // The enabled and mode grades (see assertDoorEnabled /
+    // assertDoorMode) ride this door's own direct read too:
+    // a write against a misshapen record fails at its read
+    // instead of patching blind.
+    if(door){assertDoorEnabled(door);assertDoorMode(door);}
     if(!door||!door.enabled)return false;
     door.enabled=false;
     db.prepare("UPDATE mini_doors SET data = ? WHERE mini = ?").run(JSON.stringify(door),miniName);
