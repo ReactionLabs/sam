@@ -103,8 +103,16 @@ test("an abort during the backoff cancels the pending retry and surfaces the ori
     const { provider, reports } = providerFor(stub.endpoint);
     const controller = new AbortController();
     provider.abortSignal = controller.signal;
+    // The abort fires from inside the retry report, which the
+    // provider makes when the retry is scheduled, before the
+    // backoff wait begins - the abort lands inside the backoff
+    // by construction. The old form raced a 50ms wall-clock
+    // timer against the first request: under load the timer
+    // could fire while the first fetch was still in flight
+    // (aborting the fetch itself, a different error than the
+    // 529 path under test) or after the backoff had ended.
+    provider.onProviderRetry = info => { reports.push(info); controller.abort(); };
     const pending = provider.complete(REQUEST);
-    setTimeout(() => controller.abort(), 50);
     await assert.rejects(pending, /Model request failed \(HTTP 529\)/);
     assert.equal(stub.requests(), 1, "the scheduled retry never fired into a closing caller");
     assert.deepEqual(reports, [{ status: 529, retry: 1, limit: 3, delayMs: 500 }], "the retry was scheduled and reported before the abort landed");

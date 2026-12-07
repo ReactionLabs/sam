@@ -169,22 +169,45 @@ test("the named bar: 20 files in one fan-out", async () => {
 test("parallel beats serial on the same job shape", async () => {
   const f = fixture();
   try {
-    // The sleep is the parallelizable component; it must dominate
-    // the fixed per-slice costs (worktree add, npm spawns) or the
-    // ratio measures box load, not parallelism (a 200ms sleep
-    // flaked at 0.78x on a loaded shared VM while still faster).
-    const mk = () => [1, 2, 3, 4, 5, 6].map(n => ({ name: "w" + n, task: "SLEEP 600\nWRITE w" + n + ".txt :: x" }));
+    // The protected behavior is that slices really run
+    // concurrently when the cap allows it - not that this
+    // machine is fast. The old form proved it with a wall-clock
+    // ratio (parallelMs < serialMs * 0.7), which measured box
+    // load as much as parallelism and flaked for weeks on the
+    // shared VM (0.78x under load while still genuinely
+    // parallel). The proof is now structural: a tracking
+    // engine counts how many slice runs are in flight at
+    // once. Serial (cap 1) must never exceed one in flight;
+    // parallel (cap 3) must overlap (at least two in flight)
+    // and must never break its cap. A serialized pool reads
+    // max 1 and goes red; a cap-ignoring pool reads 4+ and
+    // goes red - no stopwatch involved. The 1500ms sleep
+    // makes the overlap window far wider than any per-slice
+    // setup stagger, so the count is a fact, not a race.
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const trackingEngine = (): EngineRunner => {
+      const inner = directiveEngine();
+      return async (...args) => {
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        try { return await inner(...args); } finally { inFlight--; }
+      };
+    };
+    const mk = () => [1, 2, 3, 4].map(n => ({ name: "w" + n, task: "SLEEP 1500\nWRITE w" + n + ".txt :: x" }));
     const serial = queueSpec(f, mk(), { concurrency: 1 });
-    const t0 = Date.now();
-    await drainParallelJobs(f.sam, { runEngine: directiveEngine(), env: f.env });
-    const serialMs = Date.now() - t0;
+    maxInFlight = 0;
+    await drainParallelJobs(f.sam, { runEngine: trackingEngine(), env: f.env });
+    const serialMax = maxInFlight;
     const parallel = queueSpec(f, mk(), { concurrency: 3 });
-    const t1 = Date.now();
-    await drainParallelJobs(f.sam, { runEngine: directiveEngine(), env: f.env });
-    const parallelMs = Date.now() - t1;
+    maxInFlight = 0;
+    await drainParallelJobs(f.sam, { runEngine: trackingEngine(), env: f.env });
+    const parallelMax = maxInFlight;
     assert.equal(getParallelJob(f.sam, serial.id)?.status, "done");
     assert.equal(getParallelJob(f.sam, parallel.id)?.status, "done");
-    assert.ok(parallelMs < serialMs * 0.7, "parallel " + parallelMs + "ms should be well under serial " + serialMs + "ms");
+    assert.equal(serialMax, 1, "a concurrency-1 drain never has two slices in flight");
+    assert.ok(parallelMax >= 2, "a concurrency-3 drain overlaps its slices (max in flight was " + parallelMax + ")");
+    assert.ok(parallelMax <= 3, "a concurrency-3 drain honors its cap (max in flight was " + parallelMax + ")");
   } finally { f.cleanup(); }
 });
 
@@ -195,9 +218,17 @@ test("slice progress persists mid-run: a concurrent read sees the running slice,
     const draining = drainParallelJobs(f.sam, { runEngine: directiveEngine(), reviewDiff: async () => PASS_REVIEW, env: f.env });
     // While the engines sleep, a fresh read of the store must show
     // the slices that have started as running (persisted at slice
-    // start), never a stale all-queued record.
+    // start), never a stale all-queued record. The observation
+    // window is the run itself, not a fixed poll budget: the old
+    // 120x25ms window could expire under load before the drain
+    // had even started its first slice, failing a healthy run.
+    // Poll until the drain settles (the 120s cap is only a hang
+    // guard); if the job finishes without a mid-run read ever
+    // seeing a running slice, the assertion below goes red.
+    let drainSettled = false;
+    void draining.then(() => { drainSettled = true; }, () => { drainSettled = true; });
     let sawRunning = false;
-    for (let i = 0; i < 120 && !sawRunning; i++) {
+    for (let i = 0; i < 4800 && !sawRunning && !drainSettled; i++) {
       const mid = getParallelJob(f.sam, job.id);
       if (mid && mid.slices.some(s => s.status === "running" && s.attempts >= 1)) sawRunning = true;
       else await new Promise(r => setTimeout(r, 25));

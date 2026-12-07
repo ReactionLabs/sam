@@ -282,7 +282,7 @@ function exists(path: string): boolean {
 function waitReady(child: ChildProcess): Promise<void> {
   return new Promise((resolve, reject) => {
     let buf = "";
-    const timer = setTimeout(() => reject(new Error("socket holder did not start")), 3000);
+    const timer = setTimeout(() => reject(new Error("socket holder did not start")), 30000); // hang guard, not a speed claim
     child.stdout?.on("data", (chunk: Buffer) => {
       buf += chunk.toString("utf8");
       if (buf.includes("ready")) { clearTimeout(timer); resolve(); }

@@ -48,7 +48,7 @@ test("stable door: GET /sam redirects to the current dashboard token", async () 
   };
   try {
     const url = await new Promise<string>((resolveUrl, reject) => {
-      const timer = setTimeout(() => reject(new Error("dashboard did not print its URL\n" + log)), 8000);
+      const timer = setTimeout(() => reject(new Error("dashboard did not print its URL\n" + log)), 30000); // hang guard, not a speed claim: a spawned dashboard under load can take far longer than 8s to print
       const watch = () => {
         const match = log.match(/SAM dashboard: (http:\/\/127\.0\.0\.1:\d+\/dashboard\/[0-9a-f]{32})/);
         if (match) { clearTimeout(timer); resolveUrl(match[1]); }

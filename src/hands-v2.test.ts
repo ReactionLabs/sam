@@ -344,7 +344,13 @@ const venv = venvModuleAvailable();
 test("sandbox create uses a real venv when python3 provides one", { skip: venv.ok ? false : venv.reason + "; skipped rather than failed" }, async () => {
   const { base, sam } = fixture();
   try {
-    const created = await createSandbox(sam, "sam", "realbox");
+    // The test's subject is the real-venv integration, not
+    // its speed: a real `python3 -m venv` takes as long as
+    // the box gives it, and under load that overran the
+    // runner's 60s production default (a 60.8s failure on a
+    // loaded shared VM). The test passes the API's maximum
+    // timeout explicitly; the production default is unchanged.
+    const created = await createSandbox(sam, "sam", "realbox", { timeoutMs: 120_000 });
     assert.equal(existsSync(created.python), true);
     assert.deepEqual(listSandboxes(sam).map(s => s.name), ["realbox"]);
     destroySandbox(sam, "sam", "realbox");
@@ -457,12 +463,17 @@ test("python runner: a real interpreter enforces the timeout and the output cap"
     assert.equal(floodLine.summary.includes("Z".repeat(40)), false);
 
     writeFileSync(join(proj, "sleep.py"), "import time\ntime.sleep(30)\nprint('done')\n");
-    const started = Date.now();
     const slept = await runPython(sam, "sam", "sleep.py", { timeoutMs: 1000, env: { PATH: process.env.PATH } });
-    const elapsed = Date.now() - started;
     assert.equal(slept.timedOut, true);
     assert.equal(slept.ok, false);
-    assert.ok(elapsed < 15_000, "sleep was not stopped (" + elapsed + "ms)");
+    // The kill is proven by the output, not a stopwatch: the
+    // script prints "done" only if it survives the full 30s
+    // sleep, so a returned result without it means the runner
+    // stopped the process. (The old elapsed < 15_000 bound
+    // made the verdict depend on box load for no extra proof;
+    // this test's own 20s node:test timeout above remains
+    // the hang guard if the kill ever stops working.)
+    assert.equal(slept.output.includes("done"), false, "the sleep's completion print never appeared - the process was stopped");
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
 
