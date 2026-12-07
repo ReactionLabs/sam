@@ -3,6 +3,7 @@ import { OpenAICompatibleProvider, stripModelMarkup } from "./openai-compatible.
 import { connectorChat } from "./connector-chat.js";
 import { ownToolsChat } from "./own-tools.js";
 import { connectors, connectorCredentialPresent } from "./connectors.js";
+import { profileConnectorPins } from "./profile-pins.js";
 import { PreferenceStore, extractPreferences, lawPromptBlock } from "./preferences.js";
 import { detectCorrection, tryRouteCorrection, withoutCorrectedRules } from "./corrections.js";
 import { readDashboardConfig } from "./dashboard.js";
@@ -664,10 +665,16 @@ async function runChatTurnInner(root:string,chatId:string,content:string,opts?:{
       // (never the content), so the class stays countable even
       // when the redraw saves the turn.
       provider.onMalformedCompletion=(info)=>{try{recordActivity(root,profileName,"malformed-completion",malformedCompletionLedgerSummary(chatId,info.detail,info.attempt,info.limit));}catch{/* the ledger never breaks a turn */}};
-      if(active?.connector_id){
-        const pinned=connectors(root).find(c=>c.id===active.connector_id);
-        if(!pinned||!pinned.enabled||!connectorCredentialPresent(root,pinned))throw Error("Profile connector unavailable");
-        reply=await connectorChat(root,provider,model,messages,active.connector_id,{actor:profileName,runTurn:(cid,content)=>runChatTurn(root,cid,content),chatId,userMessageId:userMessageId??undefined},budget,guard,ceiling,opts?.steer,control);
+      const profilePins=active?profileConnectorPins(root,active.name):[];
+      if(profilePins.length){
+        // Multi-connector pins (#109): the pin set governs -
+        // a stored set when one exists, else the legacy
+        // single connector_id read as a one-element set. At
+        // least one pin must resolve to a live connector or
+        // the turn refuses exactly as the single-pin door did.
+        const anyLive=profilePins.some(p=>p.enabled&&connectors(root).some(c=>c.id===p.connectorId&&c.enabled&&connectorCredentialPresent(root,c)));
+        if(!anyLive)throw Error("Profile connector unavailable");
+        reply=await connectorChat(root,provider,model,messages,undefined,{actor:profileName,runTurn:(cid,content)=>runChatTurn(root,cid,content),chatId,userMessageId:userMessageId??undefined},budget,guard,ceiling,opts?.steer,control,profilePins);
       }else if(chatAgent){
         reply=await ownToolsChat(root,profileName,provider,model,messages,(cid,content)=>runChatTurn(root,cid,content),chatId,budget,userMessageId??undefined,guard,undefined,ceiling,opts?.steer,control);
       }else{
