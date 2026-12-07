@@ -293,6 +293,82 @@ export function assertConnectorName(connector:Connector):void{
   throw error;
  }
 }
+// The url grade (gap found 2026-12-07, hourly run
+// 03:04 EST): rowToConnector cast each stored row's JSON
+// straight to Connector, so url rode the fold ungraded
+// while url IS the connector's endpoint (exchange
+// fetches it with the resolved credential in the
+// Authorization header, and the registry read serves it
+// raw to the status payload, the CLI, self-audit, stack
+// watch's connector pick, and spawn validation). The
+// call seams (getConnector, mcpCall, testConnector)
+// re-run allowedUrl, so a misshapen string died there
+// on named errors - but the registry read never graded,
+// and a non-string or unparseable url died at the call
+// seam on a raw TypeError. Proven against the built
+// dist on scratch beside one clean control: url 42,
+// "", "not a url", null, and an absent url all read
+// back raw through connectors() and getConnector died
+// on a raw "TypeError: Invalid URL" for each; a url
+// carrying embedded credentials and one carrying a
+// query token read back raw through connectors() (a
+// credential spelled into an endpoint is served to
+// every print surface that reads the registry); a
+// non-loopback http url and an https url with an
+// explicit port read back raw the same way. The
+// writers grade the shape by construction (addConnector
+// and addConnectorVault both store only allowedUrl's
+// normalized return) - the read fold was the one place
+// it rode bare. The readers (connectors(),
+// findConnectorRow - rowToConnector's only consumers)
+// now grade every returned record through
+// assertConnectorUrl beside assertConnectorAllowedTools,
+// assertConnectorEnabled, assertConnectorCredential,
+// and assertConnectorName: the writers' STRUCTURAL
+// shape only (a string that parses as a URL, carrying
+// no username, password, hash, or search, and either a
+// loopback host on plain http with an explicit port or
+// any other host on https with no port; anything else
+// dies on "Connector url is not a valid MCP endpoint
+// URL", shape only, never a value - an endpoint can
+// carry a credential in its userinfo or query, so the
+// stored value never enters an error), with the grade
+// running after both doors' store-touch try closes so
+// a shape failure ledgers no connector-failed line of
+// its own (failConnector skips the ledger for a
+// shape-tagged error). The env / pair allowlist
+// membership is NOT graded: it is an environment fact,
+// not a shape (the credential grade's
+// existence-is-not-shape rule) - a host the operator
+// later de-allowlistes keeps its standing call-time
+// refusal, because allowedUrl still runs at
+// getConnector, mcpCall, and testConnector exactly as
+// before. updateConnector rides findConnectorRow, so a
+// write against a misshapen record fails at its read
+// instead of patching blind. rowToConnector keeps its
+// torn-JSON contract (an unparseable row still reads as
+// no connector; only a parsed record is graded). With
+// this grade the connector registry's five stored
+// fields are all graded at the read seams.
+export function assertConnectorUrl(connector:Connector):void{
+ const url=(connector as {url?:unknown}).url;
+ let valid=false;
+ if(typeof url==="string"&&url){
+  try{
+   const u=new URL(url);
+   if(!u.username&&!u.password&&!u.hash&&!u.search){
+    const host=u.hostname.toLowerCase();
+    const loopback=host==="127.0.0.1"||host==="localhost"||host==="::1";
+    valid=loopback?(u.protocol==="http:"&&!!u.port):(u.protocol==="https:"&&!u.port);
+   }
+  }catch{valid=false;}
+ }
+ if(!valid){
+  const error=new Error("Connector url is not a valid MCP endpoint URL") as Error&{connectorShape?:boolean};
+  error.connectorShape=true;
+  throw error;
+ }
+}
 export function isConnectorShapeError(error:unknown):boolean{
  return error!==null&&typeof error==="object"&&(error as {connectorShape?:boolean}).connectorShape===true;
 }
@@ -481,13 +557,15 @@ export function connectors(root:string):Connector[]{
   for(const row of rows){const connector=rowToConnector(row.data);if(connector)items.push(connector);}
  }catch(error){failConnector(root,"read",error);}
  finally{db!.close();}
- // The allowed-tools, enabled, credential-source, and
- // name grades (see assertConnectorAllowedTools /
+ // The allowed-tools, enabled, credential-source,
+ // name, and url grades (see
+ // assertConnectorAllowedTools /
  // assertConnectorEnabled / assertConnectorCredential /
- // assertConnectorName) run after the store touch
- // closes: a shape failure is not a store failure and
- // ledgers no connector-failed line of its own.
- for(const connector of items){assertConnectorAllowedTools(connector);assertConnectorEnabled(connector);assertConnectorCredential(connector);assertConnectorName(connector);}
+ // assertConnectorName / assertConnectorUrl) run after
+ // the store touch closes: a shape failure is not a
+ // store failure and ledgers no connector-failed line
+ // of its own.
+ for(const connector of items){assertConnectorAllowedTools(connector);assertConnectorEnabled(connector);assertConnectorCredential(connector);assertConnectorName(connector);assertConnectorUrl(connector);}
  return items;
 }
 // The connector-pin field gate (gap found 2026-11-25,
@@ -545,12 +623,14 @@ function findConnectorRow(root:string,id:string):Connector|null{
   const row=db.prepare("SELECT data FROM connectors WHERE id = ?").get(id) as {data:string}|undefined;
   found=row?rowToConnector(row.data):null;
  }finally{db.close();}
- // The allowed-tools, enabled, credential-source, and
- // name grades (see assertConnectorAllowedTools /
+ // The allowed-tools, enabled, credential-source,
+ // name, and url grades (see
+ // assertConnectorAllowedTools /
  // assertConnectorEnabled / assertConnectorCredential /
- // assertConnectorName) run after the store touch
- // closes, for the same reason as in connectors().
- if(found){assertConnectorAllowedTools(found);assertConnectorEnabled(found);assertConnectorCredential(found);assertConnectorName(found);}
+ // assertConnectorName / assertConnectorUrl) run after
+ // the store touch closes, for the same reason as in
+ // connectors().
+ if(found){assertConnectorAllowedTools(found);assertConnectorEnabled(found);assertConnectorCredential(found);assertConnectorName(found);assertConnectorUrl(found);}
  return found;
 }
 function insertConnectorRow(root:string,item:Connector):void{
