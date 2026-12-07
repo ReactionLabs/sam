@@ -476,6 +476,52 @@ export function assertDoorKeyVersion(door:Door):void{
   if(door.keyVersion!==undefined&&(!Number.isInteger(door.keyVersion)||(door.keyVersion as number)<1))throw new Error("Door keyVersion is not a valid key version");
 }
 
+// Stored session chatId shape grading (gap found
+// 2026-12-07, hourly run 10:04 EST, proven in that run's
+// research): rowToSession casts each stored row's JSON
+// straight to DoorSession, so chatId rode both session
+// read seams ungraded while chatId IS the session's
+// binding to exactly one chat: peekSessionChat returns
+// it to the dashboard history handler (which hands any
+// truthy value to ChatStore.messages as a chat id),
+// sessionChat returns it to the message handler (which
+// hands it to runChatTurn as the chat the person's
+// words land in), and rotateSessionChat spreads the
+// found record forward into the rotated binding. Beside
+// one clean control, a session stored with chatId 42,
+// "", null, true, {}, or [] read back raw through
+// peekSessionChat and readDoorStore - 42, true, {}, and
+// [] are truthy, so the history handler would query a
+// phantom chat instead of reading no chat, while "" and
+// null read as no chat only by falsy accident - and the
+// sessionChat touch on chatId 42 returned 42 and
+// rewrote updated_at, preserving the misshape as the
+// standing binding. The writers grade the shape by
+// construction (sessionChat and rotateSessionChat store
+// createChat()'s return, the dashboard's maker being
+// ChatStore.create().id, a generated id string) - the
+// read seams are the one place it rides bare. The
+// central load() fold now grades every session it
+// returns through assertDoorSessionChatId (a non-empty
+// string that is its own trim passes - the generated-id
+// writer shape; anything else dies on "Door session
+// chatId is not a valid chat id", shape only, never the
+// value - a session's chat binding never enters an
+// error), with the grade running after load's store
+// touch closes (the door-field grades' precedent: a
+// shape failure is not a store failure and ledgers no
+// door-failed line of its own). sessionChat grades its
+// own direct rowToSession read the same way (the
+// disableDoor precedent), so a touch against a
+// misshapen record fails at its read instead of
+// returning the misshape and preserving it.
+// rowToSession keeps its torn-JSON contract (an
+// unparseable row still reads as no session; only a
+// parsed record is graded).
+export function assertDoorSessionChatId(session:DoorSession):void{
+  if(typeof session.chatId!=="string"||session.chatId.length<1||session.chatId!==session.chatId.trim())throw new Error("Door session chatId is not a valid chat id");
+}
+
 function load(root:string,phase:DoorPhase="read"):DoorFile{
   if(!storeExists(root))return {doors:[],sessions:[]};
   let db:Database.Database;
@@ -491,6 +537,10 @@ function load(root:string,phase:DoorPhase="read"):DoorFile{
   // closes: a shape failure is not a store failure and
   // ledgers no door-failed line of its own.
   for(const door of file.doors){assertDoorEnabled(door);assertDoorMode(door);assertDoorKeyHash(door);assertDoorHomeLink(door);assertDoorKeyVersion(door);}
+  // The session chatId grade (see
+  // assertDoorSessionChatId) runs in the same place,
+  // after the store touch closes, for the same reason.
+  for(const session of file.sessions){assertDoorSessionChatId(session);}
   return file;
 }
 // The store's read door (the readPairingStore precedent): the full
@@ -690,6 +740,12 @@ export function sessionChat(root:string,miniName:string,session:string,createCha
     try{
       const row=db.prepare("SELECT data FROM mini_door_sessions WHERE k = ?").get(sessionKey(miniName,session)) as {data:string}|undefined;
       const found=row?rowToSession(row.data):null;
+      // The session chatId grade (see
+      // assertDoorSessionChatId) rides this session's
+      // own direct read too: a touch against a
+      // misshapen record fails at its read instead of
+      // returning the misshape and preserving it.
+      if(found)assertDoorSessionChatId(found);
       if(found){
         // The touch: exactly this session's row moves, nothing else.
         found.updated_at=new Date().toISOString();
