@@ -623,6 +623,63 @@ export function assertDoorSessionMini(session:DoorSession):void{
   if(typeof session.mini!=="string"||session.mini.length<1||session.mini!==session.mini.trim())throw new Error("Door session mini is not a valid mini name");
 }
 
+// Stored session session shape grading (gap found
+// 2026-12-07, hourly run 13:04 EST, proven in that run's
+// research): rowToSession casts each stored row's JSON
+// straight to DoorSession, so session rode the central
+// load() fold ungraded while session IS the session
+// record's own lookup token: peekSessionChat and
+// rotateSessionChat find a session by matching s.session
+// against the caller's token, sessionChat's row lookup
+// rides the storage key (mini + session) and never
+// consults the record's own session field, and
+// readDoorStore returns the record raw to any consumer
+// of the full door snapshot. Beside one clean control, a
+// session stored with session 42, "", " sam", "short",
+// null, true, {}, [], or absent read back raw through
+// readDoorStore, peekSessionChat returned null for every
+// misshape (the session silently orphaned - its person's
+// next door visit mints a NEW chat and loses the
+// standing binding, with no error anywhere), listDoors
+// still counted the session for the sam door, and the
+// sessionChat touch still returned the chat and rewrote
+// updated_at with the misshapen session preserved. The
+// writers grade the shape by construction (the door
+// page mints crypto.randomUUID() or the "s"+timestamp+
+// hex fallback, and both entry seams enforce exactly
+// /^[A-Za-z0-9-]{16,64}$/ on the token - peekSessionChat
+// returns null for any other shape and sessionChat
+// throws "Invalid session" - so a stored token in any
+// other shape can never be matched by any caller, ever:
+// it is unreachable by construction, not merely
+// unusual). The central load() fold now grades every
+// session it returns through assertDoorSessionSession
+// beside assertDoorSessionChatId,
+// assertDoorSessionUpdatedAt, and assertDoorSessionMini
+// (a string matching /^[A-Za-z0-9-]{16,64}$/ passes -
+// the entry seams' own token shape, the writer shape;
+// anything else dies on "Door session session is not a
+// valid session id", shape only, never a value - the
+// grade polices the shape, never which session a record
+// belongs to, so a well-shaped token for a different
+// session still reads), with the grade running after
+// load's store touch closes (the door-field grades'
+// precedent: a shape failure is not a store failure and
+// ledgers no door-failed line of its own). sessionChat
+// grades its own direct rowToSession read the same way
+// (the chatId / updated_at / mini precedent), so a touch
+// against a misshapen record fails at its read instead
+// of returning the chat and preserving the misshape.
+// rowToSession keeps its torn-JSON contract (an
+// unparseable row still reads as no session; only a
+// parsed record is graded). With this grade the door
+// store's session half is fully graded (chatId,
+// updated_at, mini, session) and the door store grading
+// series is closed.
+export function assertDoorSessionSession(session:DoorSession):void{
+  if(typeof session.session!=="string"||!/^[A-Za-z0-9-]{16,64}$/.test(session.session))throw new Error("Door session session is not a valid session id");
+}
+
 function load(root:string,phase:DoorPhase="read"):DoorFile{
   if(!storeExists(root))return {doors:[],sessions:[]};
   let db:Database.Database;
@@ -638,12 +695,12 @@ function load(root:string,phase:DoorPhase="read"):DoorFile{
   // closes: a shape failure is not a store failure and
   // ledgers no door-failed line of its own.
   for(const door of file.doors){assertDoorEnabled(door);assertDoorMode(door);assertDoorKeyHash(door);assertDoorHomeLink(door);assertDoorKeyVersion(door);}
-  // The session chatId, updated_at, and mini grades
-  // (see assertDoorSessionChatId /
-  // assertDoorSessionUpdatedAt / assertDoorSessionMini)
-  // run in the same place, after the store touch closes,
-  // for the same reason.
-  for(const session of file.sessions){assertDoorSessionChatId(session);assertDoorSessionUpdatedAt(session);assertDoorSessionMini(session);}
+  // The session chatId, updated_at, mini, and session
+  // grades (see assertDoorSessionChatId /
+  // assertDoorSessionUpdatedAt / assertDoorSessionMini /
+  // assertDoorSessionSession) run in the same place,
+  // after the store touch closes, for the same reason.
+  for(const session of file.sessions){assertDoorSessionChatId(session);assertDoorSessionUpdatedAt(session);assertDoorSessionMini(session);assertDoorSessionSession(session);}
   return file;
 }
 // The store's read door (the readPairingStore precedent): the full
@@ -843,15 +900,16 @@ export function sessionChat(root:string,miniName:string,session:string,createCha
     try{
       const row=db.prepare("SELECT data FROM mini_door_sessions WHERE k = ?").get(sessionKey(miniName,session)) as {data:string}|undefined;
       const found=row?rowToSession(row.data):null;
-      // The session chatId, updated_at, and mini grades
-      // (see assertDoorSessionChatId /
+      // The session chatId, updated_at, mini, and
+      // session grades (see assertDoorSessionChatId /
       // assertDoorSessionUpdatedAt /
-      // assertDoorSessionMini) ride this session's own
-      // direct read too: a touch against a misshapen
+      // assertDoorSessionMini /
+      // assertDoorSessionSession) ride this session's
+      // own direct read too: a touch against a misshapen
       // record fails at its read instead of returning
       // the misshape and preserving it, or silently
       // overwriting the stamp's evidence.
-      if(found){assertDoorSessionChatId(found);assertDoorSessionUpdatedAt(found);assertDoorSessionMini(found);}
+      if(found){assertDoorSessionChatId(found);assertDoorSessionUpdatedAt(found);assertDoorSessionMini(found);assertDoorSessionSession(found);}
       if(found){
         // The touch: exactly this session's row moves, nothing else.
         found.updated_at=new Date().toISOString();
