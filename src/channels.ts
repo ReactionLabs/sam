@@ -266,6 +266,64 @@ export function assertChannelOwners(channel: Channel): void {
     throw new Error("Channel owner list is not a valid owner list");
   }
 }
+// Token env shape grading (gap found 2026-12-06, hourly
+// run 21:04 EST, proven in that run's research):
+// rowToChannel cast each stored row's JSON straight to
+// Channel, so tokenEnv rode the fold ungraded while
+// tokenEnv IS the credential lookup key every channel
+// consumer resolves against the process environment
+// (the Telegram door reads process.env[channel.tokenEnv]
+// as the bot token it sends to api.telegram.org, the
+// Discord poster reads it as the webhook URL, and the
+// status payload and config wizard read its presence the
+// same way). Beside one clean control, a channel stored
+// with tokenEnv "OTHER_SECRET" read back raw through
+// channels() and getChannel(), and the env lookup yielded
+// that other secret's value - the bridge would present a
+// credential that was never the channel's as the channel
+// token; tokenEnv "PATH" resolved to the PATH value the
+// same way; a lowercase name silently resolved to
+// nothing (the channel reads as credential-absent for a
+// naming slip, not a missing secret); 42, null, and an
+// absent tokenEnv read back raw, unnamed at the channel
+// seam. The writers grade the shape by construction
+// (addChannel refuses any tokenEnv failing envPattern,
+// the SAM_CHANNEL_ namespace the store's own header
+// promises: a channel stores only an env reference in
+// that namespace, never the secret itself) - the read
+// fold is the one place it rides bare. The readers
+// (channels() via readChannels, getChannel -
+// rowToChannel's only consumers) now grade every
+// returned record through assertChannelTokenEnv beside
+// assertChannelProfile, assertChannelEnabled, and
+// assertChannelOwners (a string matching the writers'
+// own envPattern passes; anything else dies on "Channel
+// token env is not a valid channel token env", shape
+// only, never the value - an env name is a pointer at a
+// secret and never enters an error), with the grade
+// running after both doors' store-touch try closes (the
+// profile / enabled / owners precedent: a shape failure
+// is not a store failure and ledgers no channel-failed
+// line of its own), propagating plainly into every
+// caller's standing catch. updateChannel and
+// setChannelOwners ride getChannel, so a write against
+// a misshapen record fails at its read instead of
+// patching blind. Per-record isolation is impossible by
+// the fold's own logic: channels() folds the whole
+// registry into the bridge's channel pick, the status
+// payload, and heartbeat delivery, so a skipped record
+// would silently drop a channel. rowToChannel keeps its
+// torn-JSON contract (an unparseable row still reads as
+// no channel; only a parsed record is graded). A
+// well-formed token env naming an unset variable keeps
+// its standing read (shape, not presence - the
+// credential-absent state is the consumers' own named
+// refusal).
+export function assertChannelTokenEnv(channel: Channel): void {
+  if (typeof channel.tokenEnv !== "string" || !envPattern.test(channel.tokenEnv)) {
+    throw new Error("Channel token env is not a valid channel token env");
+  }
+}
 function storeExists(root: string): boolean {
   return existsSync(channelsDbFile(root)) || existsSync(channelsFile(root));
 }
@@ -410,10 +468,11 @@ function readChannels(root: string, phase: ChannelPhase): Channel[] {
   // after the store touch closes: a shape failure is
   // not a store failure and ledgers no channel-failed
   // line of its own. The enabled grade (see
-  // assertChannelEnabled) and the owner list grade
-  // (see assertChannelOwners) run in the same place,
-  // for the same reason.
-  for (const channel of items) { assertChannelProfile(channel); assertChannelEnabled(channel); assertChannelOwners(channel); }
+  // assertChannelEnabled), the owner list grade (see
+  // assertChannelOwners), and the token env grade (see
+  // assertChannelTokenEnv) run in the same place, for
+  // the same reason.
+  for (const channel of items) { assertChannelProfile(channel); assertChannelEnabled(channel); assertChannelOwners(channel); assertChannelTokenEnv(channel); }
   return items;
 }
 
@@ -433,10 +492,11 @@ export function getChannel(root: string, id: string): Channel | null {
   // The profile grade (see assertChannelProfile) runs
   // after the store touch closes, exactly as in
   // readChannels: no channel-failed line of its own.
-  // The enabled grade (see assertChannelEnabled) and
-  // the owner list grade (see assertChannelOwners) run
-  // in the same place, for the same reason.
-  if (found) { assertChannelProfile(found); assertChannelEnabled(found); assertChannelOwners(found); }
+  // The enabled grade (see assertChannelEnabled), the
+  // owner list grade (see assertChannelOwners), and
+  // the token env grade (see assertChannelTokenEnv)
+  // run in the same place, for the same reason.
+  if (found) { assertChannelProfile(found); assertChannelEnabled(found); assertChannelOwners(found); assertChannelTokenEnv(found); }
   return found;
 }
 function insertChannelRow(root: string, item: Channel): void {
