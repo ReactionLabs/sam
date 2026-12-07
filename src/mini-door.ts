@@ -522,6 +522,50 @@ export function assertDoorSessionChatId(session:DoorSession):void{
   if(typeof session.chatId!=="string"||session.chatId.length<1||session.chatId!==session.chatId.trim())throw new Error("Door session chatId is not a valid chat id");
 }
 
+// Stored session updated_at shape grading (gap found
+// 2026-12-07, hourly run 11:04 EST, proven in that run's
+// research): rowToSession casts each stored row's JSON
+// straight to DoorSession, so updated_at rode the
+// central load() fold ungraded while updated_at IS the
+// session record's freshness stamp: readDoorStore (the
+// store's own read door) returns it raw to any consumer
+// of the full door snapshot, and every writer stamps it
+// by construction (sessionChat's create and touch, and
+// rotateSessionChat, all write new Date().toISOString()).
+// Beside one clean control, a session stored with
+// updated_at 42, "", null, true, {}, [], "not-a-date",
+// or absent read back raw through readDoorStore, and
+// peekSessionChat still served the session's chat for
+// every misshape - a freshness stamp no writer ever
+// wrote reported as the record's true last-touch time,
+// and any consumer parsing it gets NaN or a coerced
+// phantom date (the delivery queuedAt lesson: Date.parse
+// coerces a stored number 42 to the year 2042). The
+// sessionChat touch overwrites updated_at, so the fold
+// is the seam where the misshape stands unrepaired and
+// is served. The central load() fold now grades every
+// session it returns through assertDoorSessionUpdatedAt
+// beside assertDoorSessionChatId (a string Date.parse
+// reads to a finite time passes - the delivery queuedAt
+// grade's shape: shape plus parseability, never a value
+// ruling, so a parseable string passes even when it is
+// not the writers' ISO shape; anything else dies on
+// "Door session updated_at is not a valid timestamp",
+// shape only, never the value - a session's stamp never
+// enters an error), with the grade running after load's
+// store touch closes (the door-field grades' precedent:
+// a shape failure is not a store failure and ledgers no
+// door-failed line of its own). sessionChat grades its
+// own direct rowToSession read the same way (the
+// chatId precedent), so a touch against a misshapen
+// record fails at its read instead of silently
+// overwriting the evidence. rowToSession keeps its
+// torn-JSON contract (an unparseable row still reads
+// as no session; only a parsed record is graded).
+export function assertDoorSessionUpdatedAt(session:DoorSession):void{
+  if(typeof session.updated_at!=="string"||!Number.isFinite(Date.parse(session.updated_at)))throw new Error("Door session updated_at is not a valid timestamp");
+}
+
 function load(root:string,phase:DoorPhase="read"):DoorFile{
   if(!storeExists(root))return {doors:[],sessions:[]};
   let db:Database.Database;
@@ -537,10 +581,11 @@ function load(root:string,phase:DoorPhase="read"):DoorFile{
   // closes: a shape failure is not a store failure and
   // ledgers no door-failed line of its own.
   for(const door of file.doors){assertDoorEnabled(door);assertDoorMode(door);assertDoorKeyHash(door);assertDoorHomeLink(door);assertDoorKeyVersion(door);}
-  // The session chatId grade (see
-  // assertDoorSessionChatId) runs in the same place,
-  // after the store touch closes, for the same reason.
-  for(const session of file.sessions){assertDoorSessionChatId(session);}
+  // The session chatId and updated_at grades (see
+  // assertDoorSessionChatId / assertDoorSessionUpdatedAt)
+  // run in the same place, after the store touch closes,
+  // for the same reason.
+  for(const session of file.sessions){assertDoorSessionChatId(session);assertDoorSessionUpdatedAt(session);}
   return file;
 }
 // The store's read door (the readPairingStore precedent): the full
@@ -740,12 +785,14 @@ export function sessionChat(root:string,miniName:string,session:string,createCha
     try{
       const row=db.prepare("SELECT data FROM mini_door_sessions WHERE k = ?").get(sessionKey(miniName,session)) as {data:string}|undefined;
       const found=row?rowToSession(row.data):null;
-      // The session chatId grade (see
-      // assertDoorSessionChatId) rides this session's
+      // The session chatId and updated_at grades (see
+      // assertDoorSessionChatId /
+      // assertDoorSessionUpdatedAt) ride this session's
       // own direct read too: a touch against a
       // misshapen record fails at its read instead of
-      // returning the misshape and preserving it.
-      if(found)assertDoorSessionChatId(found);
+      // returning the misshape and preserving it, or
+      // silently overwriting the stamp's evidence.
+      if(found){assertDoorSessionChatId(found);assertDoorSessionUpdatedAt(found);}
       if(found){
         // The touch: exactly this session's row moves, nothing else.
         found.updated_at=new Date().toISOString();
