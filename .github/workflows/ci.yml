@@ -1,8 +1,13 @@
 name: SAM CI
 on:
   push:
-    branches: [main]
+    # main is the release line; dip/mita/sam-engine is where the work
+    # actually happens (588+ commits ahead of main at the v0.4.0 audit).
+    # Until 2026-12-07 this workflow named main only, so the engine
+    # branch had no CI at all. See docs/adr/0009-ci-covers-the-engine-branch.md.
+    branches: [main, dip/mita/sam-engine]
   pull_request:
+  workflow_dispatch:
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -14,7 +19,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      - run: npm install --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
       - run: npm run build
       - run: npm test
   # The control-channel negative tests on Windows. The full suite is
@@ -34,6 +39,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      - run: npm install --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
       - run: npm run build
       - run: node --test dist/daemon.test.js dist/daemon-auth.test.js
