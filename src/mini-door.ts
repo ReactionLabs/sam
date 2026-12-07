@@ -383,6 +383,51 @@ export function assertDoorKeyHash(door:Door):void{
   if(typeof door.keyHash!=="string"||!/^[0-9a-f]{64}$/.test(door.keyHash))throw new Error("Door keyHash is not a valid key hash");
 }
 
+// Stored homeLink shape grading (gap found 2026-12-07, hourly
+// run 08:04 EST, proven in that run's research): rowToDoor
+// casts each stored row's JSON straight to Door, so homeLink
+// rode the fold ungraded while homeLink IS the switch that
+// puts a "Main SAM" link in a door page's header
+// (miniDoorPage's homeAnchor; operator doors only, by the
+// CLI door door's own description), and its consumers read
+// it by truthiness, not by exact boolean: doorHomeLink
+// returns !!door.homeLink for the resolved key, and
+// listDoors prints !!door.homeLink into the P10 audit.
+// Beside one clean control, a door issued WITHOUT the home
+// link (the default) stored with homeLink "false" (the
+// string), "true", 42, 1, {}, or [] read back raw and
+// doorHomeLink resolved TRUE for its real key - a door
+// whose operator never granted the link serves the Main
+// SAM link anyway, and the audit reports it granted;
+// homeLink 0 and null read false only by falsy accident.
+// The writers grade the shape by construction
+// (issueDoorKey writes homeLink: !!opts?.homeLink, a real
+// boolean on every new record) - the read fold is the one
+// place it rides bare. One shape is deliberately NOT a
+// misshape: an absent homeLink. Records written before
+// the flag existed carry none and read as no home link by
+// design (the !! fold), so the grade passes undefined and
+// that legacy read keeps standing (the door mode
+// precedent). The central load() fold now grades every
+// door it returns through assertDoorHomeLink beside
+// assertDoorEnabled, assertDoorMode, and
+// assertDoorKeyHash (undefined and a real boolean pass,
+// true and false both standing reads; anything else dies
+// on "Door homeLink is not a boolean", shape only, never
+// the value - a door record never enters an error), with
+// the grade running after load's store touch closes (the
+// enabled precedent: a shape failure is not a store
+// failure and ledgers no door-failed line of its own).
+// disableDoor grades its own direct rowToDoor read the
+// same way, beside its enabled, mode, and keyHash grades,
+// so a write against a misshapen record fails at its
+// read instead of patching blind. rowToDoor keeps its
+// torn-JSON contract (an unparseable row still reads as
+// no door; only a parsed record is graded).
+export function assertDoorHomeLink(door:Door):void{
+  if(door.homeLink!==undefined&&typeof door.homeLink!=="boolean")throw new Error("Door homeLink is not a boolean");
+}
+
 function load(root:string,phase:DoorPhase="read"):DoorFile{
   if(!storeExists(root))return {doors:[],sessions:[]};
   let db:Database.Database;
@@ -391,12 +436,13 @@ function load(root:string,phase:DoorPhase="read"):DoorFile{
   try{file={doors:readDoors(db!),sessions:readSessions(db!)};}
   catch(error){failDoor(root,phase,error);}
   finally{db!.close();}
-  // The enabled, mode, and keyHash grades (see
+  // The enabled, mode, keyHash, and homeLink grades (see
   // assertDoorEnabled / assertDoorMode /
-  // assertDoorKeyHash) run after the store touch closes:
-  // a shape failure is not a store failure and ledgers no
-  // door-failed line of its own.
-  for(const door of file.doors){assertDoorEnabled(door);assertDoorMode(door);assertDoorKeyHash(door);}
+  // assertDoorKeyHash / assertDoorHomeLink) run after
+  // the store touch closes: a shape failure is not a
+  // store failure and ledgers no door-failed line of
+  // its own.
+  for(const door of file.doors){assertDoorEnabled(door);assertDoorMode(door);assertDoorKeyHash(door);assertDoorHomeLink(door);}
   return file;
 }
 // The store's read door (the readPairingStore precedent): the full
@@ -488,12 +534,13 @@ export function disableDoor(root:string,miniName:string):boolean{
   try{
     const row=db.prepare("SELECT data FROM mini_doors WHERE mini = ?").get(miniName) as {data:string}|undefined;
     const door=row?rowToDoor(row.data):null;
-    // The enabled, mode, and keyHash grades (see
-    // assertDoorEnabled / assertDoorMode /
-    // assertDoorKeyHash) ride this door's own direct read
-    // too: a write against a misshapen record fails at its
-    // read instead of patching blind.
-    if(door){assertDoorEnabled(door);assertDoorMode(door);assertDoorKeyHash(door);}
+    // The enabled, mode, keyHash, and homeLink grades
+    // (see assertDoorEnabled / assertDoorMode /
+    // assertDoorKeyHash / assertDoorHomeLink) ride this
+    // door's own direct read too: a write against a
+    // misshapen record fails at its read instead of
+    // patching blind.
+    if(door){assertDoorEnabled(door);assertDoorMode(door);assertDoorKeyHash(door);assertDoorHomeLink(door);}
     if(!door||!door.enabled)return false;
     door.enabled=false;
     db.prepare("UPDATE mini_doors SET data = ? WHERE mini = ?").run(JSON.stringify(door),miniName);
