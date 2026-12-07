@@ -34,8 +34,18 @@ import { readActivity } from "./activity.js";
 //   connector-chat system prompt and tool descriptions; the
 //   writers confine it to a plain-name pattern, the fold
 //   did not.
-// The readers now grade all three (plus the vaultKey slug
-// shape) beside allowedTools, each dying named, shape only.
+// FOLD-IN (ruling 2026-12-07): the grades this file pins
+// are the ENGINE line's, which reached the same fields on
+// its own line and stand as the registry's law. Enabled
+// dies on "Connector enabled is not a boolean"; tokenEnv
+// and vaultKey grade together as ONE credential source
+// ("Connector credential source is not a valid credential
+// source") with exactly one source allowed, so a record
+// carrying both a valid vault slug and a valid env name is
+// refused, the vault does not silently win; name dies on
+// "Connector name is not a valid connector name". The
+// battery's cases keep their substance; only the expected
+// vocabulary and the both-sources expectation conform.
 //
 // The hostile-server half pins the exchange's standing
 // defenses against a live loopback MCP server: the 128KB
@@ -82,8 +92,8 @@ test("adversarial-connectors: a stored enabled flag that is not a boolean dies n
     const c = cleanConnector(root);
     for (const bad of ["false", "true", 0, 1, null]) {
       rewriteRow(root, { enabled: bad });
-      assert.throws(() => connectors(root), /Connector enabled is not a valid connector enabled flag/, "enabled=" + JSON.stringify(bad));
-      assert.throws(() => getConnector(root, c.id), /Connector enabled is not a valid connector enabled flag/);
+      assert.throws(() => connectors(root), /Connector enabled is not a boolean/, "enabled=" + JSON.stringify(bad));
+      assert.throws(() => getConnector(root, c.id), /Connector enabled is not a boolean/);
     }
     rewriteRow(root, { enabled: false });
     assert.equal(connectors(root)[0]!.enabled, false, "a real boolean false reads as disabled, not as an error");
@@ -101,8 +111,8 @@ test("adversarial-connectors: a stored tokenEnv naming a foreign variable dies n
     process.env.OTHER_SECRET = "the-value-that-must-never-ship";
     const c = cleanConnector(root);
     rewriteRow(root, { tokenEnv: "OTHER_SECRET" });
-    assert.throws(() => connectors(root), /Connector token env is not a valid connector token env/);
-    assert.throws(() => getConnector(root, c.id), /Connector token env is not a valid connector token env/);
+    assert.throws(() => connectors(root), /Connector credential source is not a valid credential source/);
+    assert.throws(() => getConnector(root, c.id), /Connector credential source is not a valid credential source/);
     // The clean record resolves only its own named variable.
     rewriteRow(root, { tokenEnv: "SAM_MCP_TOKEN_BATTERY" });
     process.env.SAM_MCP_TOKEN_BATTERY = "battery-token";
@@ -127,13 +137,22 @@ test("adversarial-connectors: a stored name carrying instruction text dies named
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("adversarial-connectors: a stored vaultKey that is not a slug dies named; a torn row reads as no connector", () => {
+test("adversarial-connectors: a stored vaultKey that is not a slug dies named; both credential sources die named; a torn row reads as no connector", () => {
   const root = scratch();
   try {
     cleanConnector(root);
     rewriteRow(root, { vaultKey: "Not A Slug!" });
-    assert.throws(() => connectors(root), /Connector vault key is not a valid connector vault key/);
+    assert.throws(() => connectors(root), /Connector credential source is not a valid credential source/);
+    // A well-formed slug beside the record's live env
+    // tokenEnv is BOTH credential sources at once: the
+    // engine grade refuses it (exactly one source; the
+    // vault does not silently win over a live env name).
     rewriteRow(root, { vaultKey: "second-shift" });
+    assert.throws(() => connectors(root), /Connector credential source is not a valid credential source/);
+    // The slug alone (env source emptied, the vault
+    // writer's shape) reads fine: existence is the call
+    // seam's business, not the grade's.
+    rewriteRow(root, { vaultKey: "second-shift", tokenEnv: "" });
     assert.equal(connectors(root).length, 1, "a well-formed slug passes (existence is the call seam's business)");
     // A torn row payload keeps rowToConnector's contract: it
     // parses as no connector - the registry fails closed, the
