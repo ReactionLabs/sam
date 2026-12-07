@@ -80,6 +80,61 @@ function rowToConnector(data:string):Connector|null{
  try{const value:unknown=JSON.parse(data);return value&&typeof value==="object"?value as Connector:null;}
  catch{return null;}
 }
+// The allowed-tools grade (gap found 2026-12-06, hourly
+// run 23:04 EST): rowToConnector cast each stored row's
+// JSON straight to Connector, so allowedTools rode the
+// fold ungraded while allowedTools IS the per-connector
+// tool allowlist every MCP call is authorized against
+// (mcpCall and readConnectorTool refuse on
+// !c.allowedTools.includes(tool); testConnector's
+// approved list, stack watch's connector pick, and the
+// status payload ride the same field, and mission-status
+// and self-audit read its .length as the approved-tool
+// count). Proven against the built dist on scratch beside
+// one clean control: a connector stored with allowedTools
+// "stack_healthpaper_setups" (a bare string) read back raw
+// and includes() became SUBSTRING matching -
+// includes("paper_setups") read true off a concatenation
+// that was never a granted list, and .length read 24
+// characters; ["stack_health", 42] read the number raw;
+// 42, null, and an absent allowedTools died as raw
+// TypeErrors at the consumers, unnamed at the connector
+// seam. The writers grade the shape by construction
+// (addConnector and addConnectorVault both store exactly
+// [...readOnlyTools]) - the read fold was the one place
+// it rode bare. The readers (connectors(), findConnectorRow
+// - rowToConnector's only consumers) now grade every
+// returned record through assertConnectorAllowedTools (an
+// array of non-empty strings passes - the empty list is
+// the standing "no tools approved yet" read, duplicates
+// are harmless to every includes/length consumer, and an
+// entry naming no known tool is a dead entry every
+// authorization intersects with readOnlyTools anyway, so
+// set membership is NOT graded; anything else dies on
+// "Connector allowed tools is not a valid tool list",
+// shape only, never a value - allowedTools are
+// authorization data and never enter an error), with the
+// grade running after both doors' store-touch try closes
+// so a shape failure ledgers no connector-failed line of
+// its own (failConnector skips the ledger for a
+// shape-tagged error, so getConnector's lookup catch and
+// updateConnector's write catch pass it through plainly).
+// updateConnector rides findConnectorRow, so a write
+// against a misshapen record fails at its read instead of
+// patching blind. rowToConnector keeps its torn-JSON
+// contract (an unparseable row still reads as no
+// connector; only a parsed record is graded).
+export function assertConnectorAllowedTools(connector:Connector):void{
+ const tools=(connector as {allowedTools?:unknown}).allowedTools;
+ if(!Array.isArray(tools)||tools.some((t)=>typeof t!=="string"||!t)){
+  const error=new Error("Connector allowed tools is not a valid tool list") as Error&{connectorShape?:boolean};
+  error.connectorShape=true;
+  throw error;
+ }
+}
+export function isConnectorShapeError(error:unknown):boolean{
+ return error!==null&&typeof error==="object"&&(error as {connectorShape?:boolean}).connectorShape===true;
+}
 function storeExists(root:string):boolean{
  return existsSync(connectorsDbFile(root))||existsSync(connectorsFile(root));
 }
@@ -200,7 +255,7 @@ export function isConnectorLedgered(error: unknown): boolean {
 }
 
 function failConnector(root: string, phase: ConnectorPhase, error: unknown): never {
-  if (!isConnectorLedgered(error)) recordConnectorFailure(root, phase, error);
+  if (!isConnectorLedgered(error) && !isConnectorShapeError(error)) recordConnectorFailure(root, phase, error);
   tagConnectorLedgered(error);
   throw error;
 }
@@ -259,13 +314,18 @@ export function connectors(root:string):Connector[]{
  if(!storeExists(root))return [];
  let db:Database.Database;
  try{db=openConnectorsStore(root);}catch(error){failConnector(root,"read",error);}
+ let items:Connector[]=[];
  try{
   const rows=db!.prepare("SELECT data FROM connectors ORDER BY rowid").all() as Array<{data:string}>;
-  const items:Connector[]=[];
   for(const row of rows){const connector=rowToConnector(row.data);if(connector)items.push(connector);}
-  return items;
  }catch(error){failConnector(root,"read",error);}
  finally{db!.close();}
+ // The allowed-tools grade (see assertConnectorAllowedTools)
+ // runs after the store touch closes: a shape failure is
+ // not a store failure and ledgers no connector-failed
+ // line of its own.
+ for(const connector of items)assertConnectorAllowedTools(connector);
+ return items;
 }
 // The connector-pin field gate (gap found 2026-11-25,
 // hourly run 17:04 EST): two CLI doors write a connector
@@ -317,10 +377,16 @@ export function connectorPinBlocker(root:string,value:string|null|undefined):str
 function findConnectorRow(root:string,id:string):Connector|null{
  if(!storeExists(root))return null;
  const db=openConnectorsStore(root);
+ let found:Connector|null=null;
  try{
   const row=db.prepare("SELECT data FROM connectors WHERE id = ?").get(id) as {data:string}|undefined;
-  return row?rowToConnector(row.data):null;
+  found=row?rowToConnector(row.data):null;
  }finally{db.close();}
+ // The allowed-tools grade (see assertConnectorAllowedTools)
+ // runs after the store touch closes, for the same reason
+ // as in connectors().
+ if(found)assertConnectorAllowedTools(found);
+ return found;
 }
 function insertConnectorRow(root:string,item:Connector):void{
  const db=openConnectorsStore(root);
