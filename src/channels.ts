@@ -212,6 +212,60 @@ export function assertChannelEnabled(channel: Channel): void {
     throw new Error("Channel enabled is not a boolean");
   }
 }
+// Owner list shape grading (gap found 2026-12-06, hourly
+// run 20:04 EST, proven in that run's research):
+// rowToChannel cast each stored row's JSON straight to
+// Channel, so ownerIds rode the fold ungraded while
+// ownerIds IS the fail-closed allowlist every Telegram
+// message is checked against (the bridge's owner check
+// is channel.ownerIds.includes(fromId); pairing
+// redemption appends through it; mission-status,
+// self-audit, the config wizard, and the CLI read its
+// length to decide paired vs pairing mode). Beside one
+// clean control, a channel stored with ownerIds "111222"
+// (a bare string) read back raw through channels() and
+// getChannel(), and includes() became substring matching
+// - strangers 112 and 222 both read as owners of a
+// channel whose only owner is 111222, a fail-OPEN on the
+// one list whose whole job is to fail closed; ownerIds
+// ["111222"] read the real owner as a stranger; ownerIds
+// 42 and an absent ownerIds died as raw TypeErrors at
+// the consumers, unnamed at the channel seam. The
+// writers grade the shape by construction (addChannel
+// and setChannelOwners both refuse anything but an
+// array of at most 64 positive safe integers) - the read
+// fold is the one place it rides bare. The readers
+// (channels() via readChannels, getChannel -
+// rowToChannel's only consumers) now grade every
+// returned record through assertChannelOwners beside
+// assertChannelProfile and assertChannelEnabled (an
+// array of at most 64 positive safe integers passes -
+// the empty list is the standing pairing-mode read, and
+// duplicates are harmless to every includes/length
+// consumer so they keep their read; anything else dies
+// on "Channel owner list is not a valid owner list",
+// shape only, never a value - owner ids are routing
+// data and never enter an error), with the grade
+// running after both doors' store-touch try closes (the
+// profile / enabled precedent: a shape failure is not a
+// store failure and ledgers no channel-failed line of
+// its own), propagating plainly into every caller's
+// standing catch. updateChannel and setChannelOwners
+// ride getChannel, so a write against a misshapen record
+// fails at its read instead of patching blind.
+// Per-record isolation is impossible by the fold's own
+// logic: channels() folds the whole registry into the
+// bridge's owner check, the status payload, and
+// pairing, so a skipped record would silently drop a
+// channel. rowToChannel keeps its torn-JSON contract
+// (an unparseable row still reads as no channel; only a
+// parsed record is graded).
+export function assertChannelOwners(channel: Channel): void {
+  if (!Array.isArray(channel.ownerIds) || channel.ownerIds.length > 64
+    || channel.ownerIds.some(x => !Number.isSafeInteger(x) || x <= 0)) {
+    throw new Error("Channel owner list is not a valid owner list");
+  }
+}
 function storeExists(root: string): boolean {
   return existsSync(channelsDbFile(root)) || existsSync(channelsFile(root));
 }
@@ -356,9 +410,10 @@ function readChannels(root: string, phase: ChannelPhase): Channel[] {
   // after the store touch closes: a shape failure is
   // not a store failure and ledgers no channel-failed
   // line of its own. The enabled grade (see
-  // assertChannelEnabled) runs in the same place, for
-  // the same reason.
-  for (const channel of items) { assertChannelProfile(channel); assertChannelEnabled(channel); }
+  // assertChannelEnabled) and the owner list grade
+  // (see assertChannelOwners) run in the same place,
+  // for the same reason.
+  for (const channel of items) { assertChannelProfile(channel); assertChannelEnabled(channel); assertChannelOwners(channel); }
   return items;
 }
 
@@ -378,9 +433,10 @@ export function getChannel(root: string, id: string): Channel | null {
   // The profile grade (see assertChannelProfile) runs
   // after the store touch closes, exactly as in
   // readChannels: no channel-failed line of its own.
-  // The enabled grade (see assertChannelEnabled) runs
+  // The enabled grade (see assertChannelEnabled) and
+  // the owner list grade (see assertChannelOwners) run
   // in the same place, for the same reason.
-  if (found) { assertChannelProfile(found); assertChannelEnabled(found); }
+  if (found) { assertChannelProfile(found); assertChannelEnabled(found); assertChannelOwners(found); }
   return found;
 }
 function insertChannelRow(root: string, item: Channel): void {
