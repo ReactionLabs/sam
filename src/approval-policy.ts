@@ -2,6 +2,8 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync } from "node
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
+import { readActivity, recordActivity } from "./activity.js";
+import { errorReason } from "./error-reason.js";
 
 // Approvals engine (Plan Phase D item 1 - lands BEFORE coder hands;
 // the Hermes borrow recorded in the roadmap: named modes plus a
@@ -109,6 +111,143 @@ function rowToPolicy(data: string): ApprovalPolicy {
   try { return parsePolicy(JSON.parse(data)) ?? defaultApprovalPolicy(); } catch { return defaultApprovalPolicy(); }
 }
 
+// Failure visibility (gap found 2026-11-14, hourly run
+// 18:04 EST): the approval policy is the ONE gate's own
+// posture - the mode and smart auto list that decide HOW
+// every proposal is decided - and every touch opened its
+// store raw. loadApprovalPolicy is the one read door
+// (settleAutoApprovals in every process that consults the
+// gate, dashboard /api/status, the self-audit, and the CLI
+// mode view all ride it); saveApprovalPolicy is the
+// operator CLI's write door. A dead approval-policy.db
+// threw into whichever catch happened to wrap the call with
+// the seam unnamed, and no approval-policy failure kind
+// existed, so the class was uncountable - and the only
+// alternative a caller could invent, folding a dead store
+// to the manual default, would silently revert the owner's
+// chosen posture, the exact torn-write defect the SQLite
+// migration above was built to kill. Now the store's
+// touches own their failure (the dashboard-config
+// precedent, this store's closest sibling - a one-row
+// singleton whose torn row payload parses forgiving to the
+// default): a failed touch ledgers ONE approval-policy-
+// failed line (phase read for loadApprovalPolicy, write
+// for saveApprovalPolicy's UPSERT; actor sam; the verbatim
+// reason collapsed and capped; never any policy content -
+// the mode and auto list are the owner's gate posture, not
+// failure data), tags the error, and rethrows exactly, so
+// every caller's handling is unchanged and reads still
+// fail closed (never folded as manual, which would hide a
+// smart/off posture the owner set). saveApprovalPolicy's
+// internal current-policy read rides the read door, so a
+// dead store ledgers its one read line there and gains no
+// second write line for the same touch. Validation errors
+// (invalid mode, the smart-mode consequential-kind
+// refusal) are not store failures and ledger nothing. An
+// absent store still reads as the manual default with no
+// line and creates nothing, a malformed legacy file still
+// imports nothing silently, and a torn row payload still
+// parses forgiving to manual - only the store touch is
+// guarded.
+export type ApprovalPolicyPhase = "read" | "write";
+
+export function approvalPolicyFailureSummary(phase: ApprovalPolicyPhase, reason: string): string {
+  const clean = reason.replace(/\s+/g, " ").trim() || "unknown error";
+  return ("Approval policy " + phase + " failed: " + clean).slice(0, 200);
+}
+
+/**
+ * The reason a approval-policy-failed line carries (census sprint
+ * 2026-11-17): recordApprovalPolicyFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function approvalPolicyFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
+export function recordApprovalPolicyFailure(root: string, phase: ApprovalPolicyPhase, error: unknown): void {
+  const reason = approvalPolicyFailureReason(error);
+  recordActivity(root, "sam", "approval-policy-failed", approvalPolicyFailureSummary(phase, reason));
+}
+
+// The approval policy failed history scorecard (2026-11-23, the
+// measured-proof series): the approval policy store's touches
+// ledger every failure as an "approval-policy-failed" line
+// through the ONE writer above (approvalPolicyFailureSummary,
+// fixed shape "Approval policy <phase> failed: <reason>",
+// phases read / write, ridden by recordApprovalPolicyFailure
+// from the store's read door and the save UPSERT, actor sam) -
+// but the class was never folded, so how often the store that
+// decides HOW every proposal on the ONE gate is decided failed
+// a touch was invisible in aggregate. A dead policy store
+// fails closed to manual by design, which is safe but silent:
+// a torn or locked approval-policy.db could quietly revert an
+// owner's chosen smart/off posture to manual on every read
+// with nothing counting it. Every failure line is by
+// construction a policy touch that did not complete its store
+// work, so the verdict is attention when any failure was ever
+// recorded or any line is unparseable, else clear. The parser
+// learns only the writer's fixed shape: one of the two phases
+// and a non-empty reason, consumed and never printed - the
+// policy content itself (mode, auto list) never enters the
+// writer's line and never enters this fold. A line from any
+// other kind never parses. A pure read: it creates nothing,
+// saves nothing, and decides nothing - the policy seams
+// themselves are untouched.
+export function parseApprovalPolicyFailedSummary(summary: string): { phase: ApprovalPolicyPhase } | null {
+  const m = /^Approval policy (read|write) failed: ([\s\S]+)$/.exec(summary);
+  if (!m) return null;
+  if (!(m[2] ?? "").trim()) return null;
+  return { phase: m[1] as ApprovalPolicyPhase };
+}
+
+export function approvalPolicyFailedHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "approval-policy-failed" });
+  let failed = 0;
+  let unparseable = 0;
+  let read = 0;
+  let write = 0;
+  for (const line of lines) {
+    const parsed = parseApprovalPolicyFailedSummary(line.summary);
+    if (parsed) {
+      failed += 1;
+      if (parsed.phase === "read") read += 1;
+      else write += 1;
+      continue;
+    }
+    unparseable += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Approval policy failed history: " + (failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(failed) + " failed");
+  parts.push(String(read) + " read");
+  parts.push(String(write) + " write");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
+}
+
+function tagApprovalPolicyLedgered(error: unknown): void {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    (error as { approvalPolicyLedgered?: boolean }).approvalPolicyLedgered = true;
+  }
+}
+
+export function isApprovalPolicyLedgered(error: unknown): boolean {
+  return error !== null && (typeof error === "object" || typeof error === "function")
+    && (error as { approvalPolicyLedgered?: boolean }).approvalPolicyLedgered === true;
+}
+
+function failApprovalPolicy(root: string, phase: ApprovalPolicyPhase, error: unknown): never {
+  if (!isApprovalPolicyLedgered(error)) recordApprovalPolicyFailure(root, phase, error);
+  tagApprovalPolicyLedgered(error);
+  throw error;
+}
+
 // The store's read door: the full approval policy through the
 // store's own shape, or the fail-closed default when none has
 // ever been persisted - and a read on an install with no store
@@ -119,15 +258,50 @@ export function readApprovalPolicyStore(root: string): ApprovalPolicy {
 
 export function loadApprovalPolicy(root: string): ApprovalPolicy {
   if (!policyStoreExists(root)) return defaultApprovalPolicy();
-  const db = openPolicyStore(root);
+  let db: Database.Database;
+  try { db = openPolicyStore(root); } catch (error) { failApprovalPolicy(root, "read", error); }
   try {
-    const row = db.prepare("SELECT data FROM approval_policy WHERE id = 1").get() as { data: string } | undefined;
+    const row = db!.prepare("SELECT data FROM approval_policy WHERE id = 1").get() as { data: string } | undefined;
     return row ? rowToPolicy(row.data) : defaultApprovalPolicy();
-  } finally { db.close(); }
+  } catch (error) { failApprovalPolicy(root, "read", error); }
+  finally { db!.close(); }
+}
+
+// The ONE writer for the approval-mode activity line, so
+// the config-acts scorecard's parser can never drift from
+// the seam it counts (the CLI set-mode command). Its shape
+// is byte-identical to what that seam wrote inline before
+// this writer existed.
+export function approvalModeLedgerSummary(mode: string, autoKinds: string[]): string {
+  return "Approval mode set to " + mode + (autoKinds.length ? (" (auto: " + autoKinds.join(", ") + ")") : "");
+}
+
+export function normalizeApprovalModeName(value: string): string {
+  return (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+/** The ONE source carrying the approval-mode refusal text.
+ *  Every door that resolves a mode name rides it
+ *  (saveApprovalPolicy and the CLI `approvals set-mode`
+ *  door, which throws it before recording anything) - an
+ *  exact mode reads no blocker; anything else is refused
+ *  with the modes listed and a fold correction when exactly
+ *  one mode matches folded for case and separators
+ *  ("Manual" or "SMART " -> that mode), keeping the
+ *  "Invalid approval mode" prefix its readers match.
+ *  parsePolicy and the migrated loader stay permissive by
+ *  design (a bad STORED mode fails closed to manual; they
+ *  do not refuse a person). */
+export function approvalModeBlocker(value: unknown): string | null {
+  if (typeof value === "string" && (APPROVAL_MODES as string[]).includes(value)) return null;
+  const target = normalizeApprovalModeName(typeof value === "string" ? value : "");
+  const matches = target ? APPROVAL_MODES.filter(m => normalizeApprovalModeName(m) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Invalid approval mode \"" + String(value) + "\". Modes: " + APPROVAL_MODES.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
 }
 
 export function saveApprovalPolicy(root: string, patch: { mode?: ApprovalMode; autoKinds?: string[] }): ApprovalPolicy {
-  if (patch.mode !== undefined && !APPROVAL_MODES.includes(patch.mode)) throw new Error("Invalid approval mode \"" + patch.mode + "\". Modes: " + APPROVAL_MODES.join(", "));
+  if (patch.mode !== undefined) { const blocker = approvalModeBlocker(patch.mode); if (blocker) throw new Error(blocker); }
   const current = loadApprovalPolicy(root);
   const next: ApprovalPolicy = {
     mode: patch.mode ?? current.mode,
@@ -142,10 +316,12 @@ export function saveApprovalPolicy(root: string, patch: { mode?: ApprovalMode; a
     const bad = next.autoKinds.filter(k => classifyProposal(k, null).risk !== "internal");
     if (bad.length) throw new Error("Smart mode cannot auto-approve consequential kind(s): " + bad.join(", ") + " - they always need the owner's decision. Remove them from the auto list, or use off mode if the owner truly means it.");
   }
-  const db = openPolicyStore(root);
+  let db: Database.Database;
+  try { db = openPolicyStore(root); } catch (error) { failApprovalPolicy(root, "write", error); }
   try {
-    db.prepare("INSERT INTO approval_policy (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data").run(JSON.stringify(next));
-  } finally { db.close(); }
+    db!.prepare("INSERT INTO approval_policy (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data").run(JSON.stringify(next));
+  } catch (error) { failApprovalPolicy(root, "write", error); }
+  finally { db!.close(); }
   return next;
 }
 

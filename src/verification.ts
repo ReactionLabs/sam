@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
+import { errorReason } from "./error-reason.js";
 
 /**
  * Verify-on-stop (Harness Implementation Order item 1, Dip 2026-11-09,
@@ -67,9 +68,79 @@ export function verificationFailureSummary(phase: "read" | "append", eventLabel:
   return ("Verification " + phase + " failed for " + eventLabel + ": " + clean).slice(0, 200);
 }
 
+/**
+ * The reason a verification-failed line carries (census sprint
+ * 2026-11-17): recordVerificationFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function verificationFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
 export function recordVerificationFailure(root: string, phase: "read" | "append", eventLabel: string, error: unknown): void {
-  const reason = error instanceof Error ? error.message : String(error);
+  const reason = verificationFailureReason(error);
   recordActivity(root, "sam", "verification-failed", verificationFailureSummary(phase, eventLabel, reason));
+}
+
+// The verification failed history scorecard (2026-11-23, the
+// measured-proof series): the verify-on-stop ledger ledgers
+// every failed touch of itself as a "verification-failed" line
+// through the ONE writer above (verificationFailureSummary,
+// naming the phase and the event label), ridden by
+// recordVerificationFailure from both seams (the append catch,
+// which never throws, and the read catch, which ledgers and
+// rethrows fail-closed) - but the class was never folded, so
+// how often the ledger that decides "done" itself died was
+// invisible in aggregate; a dead append can lose a landed
+// change or a known verdict with no trace anywhere else, and
+// a dead read fails every gate check closed, indistinguishable
+// from a quiet day on every surface except this ledger line.
+// The parser learns only the writer's fixed shapes: read for
+// the ledger label, append for a change event (the path and
+// the source consumed and never printed) or a verification
+// event (build / test, passed / failed, the run segment
+// consumed and never counted - callers pass run ids from "r1"
+// to full UUIDs, so no fixed-width run shape is assumed), and
+// a non-empty reason, the reason consumed and never printed.
+// A line from any other kind never parses. The fold is counts
+// only: no stamp, no phase name, no event name, no path, no
+// source, no run prefix, no reason, no verbatim summary -
+// distinct events surface as a number only.
+export function parseVerificationFailedSummary(summary: string): { phase: "read" | "append"; event: string } | null {
+  const read = /^Verification read failed for ledger: ([\s\S]+)$/.exec(summary);
+  if (read) return (read[1] ?? "").trim() ? { phase: "read" as const, event: "ledger" } : null;
+  const change = /^Verification append failed for change ([\s\S]+) \(source ([^)]+)\): ([\s\S]+)$/.exec(summary);
+  if (change) return (change[3] ?? "").trim() ? { phase: "append" as const, event: "change" } : null;
+  const verdict = /^Verification append failed for verification (build|test) (passed|failed) \(run ([^)]+)\): ([\s\S]+)$/.exec(summary);
+  if (verdict) return (verdict[4] ?? "").trim() ? { phase: "append" as const, event: "verification " + (verdict[1] ?? "") + " " + (verdict[2] ?? "") } : null;
+  return null;
+}
+
+export function verificationFailedHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "verification-failed" });
+  let failed = 0;
+  let append = 0;
+  let read = 0;
+  let unparseable = 0;
+  const events = new Set<string>();
+  for (const line of lines) {
+    const parsed = parseVerificationFailedSummary(line.summary);
+    if (parsed) { failed += 1; if (parsed.phase === "append") append += 1; else read += 1; events.add(parsed.event); continue; }
+    unparseable += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Verification failed history: " + (failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(failed) + " failed");
+  parts.push(String(append) + " append");
+  parts.push(String(read) + " read");
+  parts.push(String(events.size) + " distinct events");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 
 function eventLabel(event: LedgerEvent): string {
@@ -88,6 +159,49 @@ function append(root: string, event: LedgerEvent): boolean {
   }
 }
 
+// A stored verification verdict's kind and passed ride
+// the fold ungraded (gap found 2026-12-05, hourly run
+// 15:04 EST, proven in that run's research): readEvents
+// admitted a verification event on its type and stamp
+// alone, so kind and passed rode in raw while
+// verificationStatus consumed them by truthiness and by
+// an else branch - a stored passed "false" (a truthy
+// string) beside a passing test read state "verified"
+// with buildPassed true, a stored kind "tes" counted as
+// the test pass, and a stored passed 0 read as a failure
+// by falsiness alone. The gate that decides whether work
+// may close as done was reading shapes it never graded.
+// recordVerification writes kind build/test and a boolean
+// passed by construction, so a stored verdict field that
+// is not one of those exists only from a pre-grade record
+// or a hand edit of the ledger file. The fold now grades
+// every ADMITTED verification event (the admission filter
+// keeps its standing contract: a record whose type is
+// not change/verification or whose stamp is not a string
+// is not admitted, unchanged; change events carry no
+// verdict and are never graded) through this seam: the
+// first misshapen field dies on a named plain Error
+// (the shape only, never the value; kind grades first,
+// then passed, the record's own field order). Any real
+// build/test kind and either boolean passes, however the
+// verdict went: the grade is shape only, never a ruling
+// on whether the run truly passed. A grade failure rides
+// the read seam's standing fail-closed handling exactly
+// (one verification-failed "read" line for "ledger"
+// through recordVerificationFailure and a rethrow):
+// per-record isolation is impossible here by the fold's
+// own logic - an epoch's pass flags are state folded
+// over every event in order, so a skipped verdict would
+// silently resurrect an earlier epoch's passes or erase
+// a recorded failure, and verification exists to fail
+// closed. Torn lines keep their ignore contract (a line
+// that does not parse was never a record).
+export function assertVerificationVerdict(event: LedgerEvent): void {
+  if (event.type !== "verification") return;
+  if (event.kind !== "build" && event.kind !== "test") throw Error("Verification kind is not a known verification kind");
+  if (typeof event.passed !== "boolean") throw Error("Verification passed is not a boolean");
+}
+
 function readEvents(root: string): LedgerEvent[] {
   let raw: string;
   try {
@@ -99,12 +213,19 @@ function readEvents(root: string): LedgerEvent[] {
     throw error;
   }
   const events: LedgerEvent[] = [];
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      const parsed = JSON.parse(line) as LedgerEvent;
-      if (parsed && (parsed.type === "change" || parsed.type === "verification") && typeof parsed.at === "string") events.push(parsed);
-    } catch { /* a torn final line is ignored, never fatal */ }
+  try {
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      let parsed: LedgerEvent | null = null;
+      try { parsed = JSON.parse(line) as LedgerEvent; } catch { /* a torn final line is ignored, never fatal */ }
+      if (parsed && (parsed.type === "change" || parsed.type === "verification") && typeof parsed.at === "string") {
+        assertVerificationVerdict(parsed);
+        events.push(parsed);
+      }
+    }
+  } catch (error) {
+    recordVerificationFailure(root, "read", "ledger", error);
+    throw error;
   }
   return events;
 }

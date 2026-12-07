@@ -3,7 +3,7 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { recordActivity } from "./activity.js";
 import { codeRoot } from "./code.js";
-import { VAULT_CREDENTIAL_ENV, vaultAskpassPath, vaultCredentialForUrl } from "./vault.js";
+import { VAULT_CREDENTIAL_ENV, vaultAskpassPath, vaultCredentialForUrl, vaultPushUseLedgerSummary } from "./vault.js";
 
 /**
  * Git discipline (Phase D item 5, Dip's coder program C4, ordered
@@ -127,6 +127,49 @@ export function listTaskBranches(root: string): { repo: string | null; current: 
   return { repo, current: currentBranch(repo), branches: listed.ok ? listed.out.split("\n").map(s => s.trim()).filter(Boolean) : [] };
 }
 
+/** The ONE writer for the coding-branch ledger line: the
+ *  branch name and the head it was prepared at (the caller
+ *  passes the head already trimmed to 12 chars, exactly as
+ *  the historical inline shape wrote it). The branch name
+ *  and the head are locator data: the coding scorecard
+ *  counts them and never prints either. */
+export function codingBranchLedgerSummary(branch: string, head: string): string {
+  return "Coding branch " + branch + " ready at " + head;
+}
+
+/** The ONE writer for the coding-commit ledger line: the
+ *  staged paths, the task branch, the commit head (the caller
+ *  passes the head already trimmed to 12 chars, exactly as
+ *  the historical inline shape wrote it), and the iteration.
+ *  The paths, the branch, and the head are locator data: the
+ *  coding scorecard counts them and never prints any of them. */
+export function codingCommitLedgerSummary(paths: string[], branch: string, head: string, iteration: number): string {
+  return "Committed " + paths.join(", ") + " on " + branch + " (" + head + ", iteration " + iteration + ")";
+}
+
+/** The git precondition the coding loop enforces at task start,
+ *  read BEFORE anything is queued: the exact refusal reason
+ *  prepareTaskBranch would close a task blocked with, or null
+ *  when a task may start (a non-git code root, or a git root
+ *  with a HEAD and a clean tree). Pure reads only - rev-parse
+ *  and status, never a checkout, never a mutation - so a caller
+ *  deciding whether to queue at all (the self-work work bridge)
+ *  can name the precondition instead of minting a task whose
+ *  only possible outcome is the identical block. This probe is
+ *  the ONE source of the refusal text: prepareTaskBranch rides
+ *  it, so the queue-time note and the task's block reason can
+ *  never drift apart. */
+export function codeRootGitBlocker(root: string): string | null {
+  const repo = gitRepoRoot(root);
+  if (!repo) return null;
+  const head = gitSync(repo, ["rev-parse", "HEAD"]);
+  if (!head.ok) return "The code root is a git repository with no commits yet - make the first commit outside SAM, then re-queue the task.";
+  const status = gitSync(repo, ["status", "--porcelain", "--untracked-files=normal"]);
+  if (!status.ok) return "Could not read the code root's git status: " + status.out.slice(0, 200);
+  if (status.out.trim()) return "The code root's working tree has uncommitted changes that are not this task's - SAM never sweeps the owner's work into its branch. Commit or stash them outside SAM, then re-queue the task.";
+  return null;
+}
+
 /** Prepare the task's branch before its first iteration. Creating
  *  or resuming sam/<task> is the only mutation; a dirty tree or an
  *  unborn HEAD refuses (mode "refused", the reason in `error`), and
@@ -135,18 +178,16 @@ export function prepareTaskBranch(root: string, task: { id: string; title: strin
   const repo = gitRepoRoot(root);
   if (!repo) return { mode: "none", branch: null, baseSha: null, commits: [], pending: [], error: null };
   const branch = taskBranchName(task);
+  const blocker = codeRootGitBlocker(root);
+  if (blocker) return { mode: "refused", branch, baseSha: null, commits: [], pending: [], error: blocker };
   const head = gitSync(repo, ["rev-parse", "HEAD"]);
-  if (!head.ok) return { mode: "refused", branch, baseSha: null, commits: [], pending: [], error: "The code root is a git repository with no commits yet - make the first commit outside SAM, then re-queue the task." };
-  const status = gitSync(repo, ["status", "--porcelain", "--untracked-files=normal"]);
-  if (!status.ok) return { mode: "refused", branch, baseSha: null, commits: [], pending: [], error: "Could not read the code root's git status: " + status.out.slice(0, 200) };
-  if (status.out.trim()) return { mode: "refused", branch, baseSha: null, commits: [], pending: [], error: "The code root's working tree has uncommitted changes that are not this task's - SAM never sweeps the owner's work into its branch. Commit or stash them outside SAM, then re-queue the task." };
   if (currentBranch(repo) !== branch) {
     const step = branchExists(repo, branch)
       ? gitSync(repo, ["checkout", branch])
       : gitSync(repo, ["checkout", "-b", branch]);
     if (!step.ok) return { mode: "refused", branch, baseSha: null, commits: [], pending: [], error: "Could not check out the task branch " + branch + ": " + step.out.slice(0, 200) };
   }
-  recordActivity(root, "sam", "coding-branch", "Coding branch " + branch + " ready at " + head.out.trim().slice(0, 12));
+  recordActivity(root, "sam", "coding-branch", codingBranchLedgerSummary(branch, head.out.trim().slice(0, 12)));
   return { mode: "branch", branch, baseSha: head.out.trim(), commits: [], pending: [], error: null };
 }
 
@@ -177,7 +218,7 @@ export function commitTaskPaths(root: string, state: CodingGitState, paths: stri
     const sha = gitSync(repo, ["rev-parse", "HEAD"]);
     record = { sha: sha.out.trim(), iteration, paths: stagedPaths, at: new Date().toISOString() };
     state.commits.push(record);
-    recordActivity(root, "sam", "coding-commit", "Committed " + stagedPaths.join(", ") + " on " + state.branch + " (" + record.sha.slice(0, 12) + ", iteration " + iteration + ")");
+    recordActivity(root, "sam", "coding-commit", codingCommitLedgerSummary(stagedPaths, state.branch, record.sha.slice(0, 12), iteration));
   }
   const done = new Set([...covered, ...stagedPaths]);
   state.pending = state.pending.filter(p => !done.has(p));
@@ -296,7 +337,7 @@ export async function pushBranch(root: string, branch: string, runner?: GitPushR
     let host = "";
     try { host = new URL(originUrl).hostname; } catch { /* the origin was read from git config */ }
     recordActivity(root, "owner", "vault-use",
-      "Vault credential " + injected.credentialName + " injected for git-push of " + branch + " to " + (host || "origin") + ": " + status);
+      vaultPushUseLedgerSummary(injected.credentialName, branch, host || "origin", status));
   }
   if (result.exitCode !== 0) throw new Error("git push failed (exit " + String(result.exitCode) + "): " + result.output.trim().slice(0, 240));
   recordActivity(root, "owner", "git-push", "Pushed " + branch + " to origin (" + sha.slice(0, 12) + ")" + (injected.credentialName ? " with vault credential " + injected.credentialName : ""));

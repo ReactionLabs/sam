@@ -3,14 +3,16 @@ import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
 import { ChatStore } from "./chats.js";
-import { channels, addChannel, type Channel } from "./channels.js";
+import { channels, addChannel, channelProfileBlocker, type Channel } from "./channels.js";
 import { connectors, connectorCredentialPresent } from "./connectors.js";
 import { parseSamConfig, configReadiness } from "./config.js";
 import { modelRoutingTable } from "./model-routing.js";
-import { connectEngine, engineConnectStatus, engineProviderDef, isEngineProvider, setEngineProvider, ENGINE_PROVIDERS, type EngineAuthRunner, type EngineConnection, type EngineProvider, type EngineProviderStatus } from "./engine-connect.js";
+import { connectEngine, engineConnectStatus, engineProviderBlocker, engineProviderDef, isEngineProvider, setEngineProvider, ENGINE_PROVIDERS, type EngineAuthRunner, type EngineConnection, type EngineProvider, type EngineProviderStatus } from "./engine-connect.js";
 import { sensesStatus } from "./senses.js";
 import { OpenAICompatibleProvider } from "./openai-compatible.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
+import { agentRepinModelLedgerSummary, agentRepinProfileBlocker } from "./agent-repins.js";
+import { errorReason } from "./telegram.js";
 
 // CLI dressing item 1 (Dip, 2026-11-10; OpenClaw borrow, research doc
 // section 6 items 1+2): a guided `sam config` with sections, riding the
@@ -32,6 +34,36 @@ import { recordActivity } from "./activity.js";
 
 export const CONFIG_SECTIONS = ["model", "channels", "keys", "engine"] as const;
 export type ConfigSectionId = (typeof CONFIG_SECTIONS)[number];
+
+function normalizeConfigSectionName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+/** The section-name gate for the config doors (refusal-class
+ *  sweep, 2026-11-26): every other naming door reads its
+ *  registry through a ONE source in its owning module before
+ *  acting, but the config section name was refused by TWO
+ *  doors improvising the identical text independently - the
+ *  CLI sections door (printSections in cli.ts) and the wizard
+ *  door (runConfigWizard below) each threw "Unknown config
+ *  section" from their own inline filter miss, and neither
+ *  offered a fold correction, so a folded name ("Model" for
+ *  "model") dead-ended with nothing beyond the list.
+ *  configSectionBlocker is now the ONE source carrying the
+ *  refusal text (sections listed, fold correction when
+ *  exactly one matches); both doors throw it before showing
+ *  or running anything. The wizard's interactive pick loop
+ *  stays as is - it re-prompts rather than refusing, a
+ *  different shape by design. configSections and detectSetup
+ *  stay permissive by design - only the doors' refusal
+ *  shape changes. */
+export function configSectionBlocker(section: string): string | null {
+  if ((CONFIG_SECTIONS as readonly string[]).includes(section)) return null;
+  const target = normalizeConfigSectionName(section ?? "");
+  const matches = target ? CONFIG_SECTIONS.filter(s => normalizeConfigSectionName(s) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown config section \"" + section + "\". Sections: " + CONFIG_SECTIONS.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
 
 export interface KeyState { name: string; purpose: string; state: "present" | "absent" }
 export interface SetupDetection {
@@ -196,7 +228,21 @@ export async function verifyModel(env: NodeJS.ProcessEnv = process.env, complete
     if (!reply) return { ok: false, model, reason: "The model answered with an empty completion; nothing was saved." };
     return { ok: true, model, reason: "Verified with one real completion.", reply: reply.slice(0, 120) };
   } catch (err) {
-    return { ok: false, model, reason: "Verification failed: " + (err instanceof Error ? err.message : String(err)) };
+    // The failure reason rides errorReason (the 2026-11-16 04:04
+    // bridge seam, cured at the delivery seam at 05:04 and the
+    // probe verdict at 06:04): Node's fetch wraps every transport
+    // failure in the same "fetch failed" with the real reason on
+    // error.cause, so err.message alone reported "Verification
+    // failed: fetch failed" for a DNS failure, a refused
+    // connection, and a TLS failure alike - the first-run setup
+    // and `config verify --live` named nothing at the moment the
+    // owner most needs to know what to fix. errorReason walks
+    // the cause chain (bounded, deduped), appends errno codes,
+    // redacts bot-token segments, and collapses whitespace;
+    // causeless errors compose to exactly their message, so
+    // they read as before. Verify-before-save is untouched: a
+    // failure still saves nothing.
+    return { ok: false, model, reason: "Verification failed: " + errorReason(err) };
   }
 }
 
@@ -235,6 +281,75 @@ function parseSetupRecord(data: unknown): SetupRecord | null {
   const value = data as SetupRecord | null;
   return typeof value?.model === "string" && typeof value?.verifiedAt === "string" ? value : null;
 }
+
+// Setup store failure visibility (hourly run 2026-11-15
+// 15:04 EST): this store is the verified setup baseline -
+// the one row recording that this install's model route was
+// proven with a real completion - and every touch was
+// unguarded. readSetupRecord rides auth status (whose
+// setupVerified header is built from it), the dashboard
+// status payload and CLI overview (status.ts reads it
+// unguarded), and the CLI config views; saveSetupRecord
+// rides verifyAndSaveSetup, where a dead store after a
+// SUCCESSFUL verification would kill the setup flow with an
+// unnamed throw and no record the verification ever passed.
+// Now the store owns its touches (the telegram-state
+// precedent, helpers here because this module already
+// imports the ledger and is its own leaf for this seam): a
+// failed open/read/write ledgers ONE setup-store-failed
+// line (phase read for the read door, phase write for the
+// write door; actor sam; the verbatim reason collapsed and
+// capped; never any record content - the recorded endpoint
+// and the verification reply are the install's data) and
+// rethrows exactly, tagged so a catching caller records
+// nothing more for the same touch. The exists check stays
+// outside the seam: an absent store still reads as no
+// baseline with no line and creates nothing, and a torn row
+// payload still parses forgiving to null - only the store
+// touch is guarded. Verify-before-save is untouched: a
+// failed verification still saves nothing.
+export type SetupStorePhase = "read" | "write";
+
+export function setupStoreFailureSummary(phase: SetupStorePhase, reason: string): string {
+  const clean = reason.replace(/\s+/g, " ").trim() || "unknown error";
+  return ("Setup store " + phase + " failed: " + clean).slice(0, 200);
+}
+
+/**
+ * The reason a setup-store-failed line carries (census sprint
+ * 2026-11-17): recordSetupStoreFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function setupStoreFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
+export function recordSetupStoreFailure(root: string, phase: SetupStorePhase, error: unknown): void {
+  const reason = setupStoreFailureReason(error);
+  recordActivity(root, "sam", "setup-store-failed", setupStoreFailureSummary(phase, reason));
+}
+
+function tagSetupStoreLedgered(error: unknown): void {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    (error as { setupStoreLedgered?: boolean }).setupStoreLedgered = true;
+  }
+}
+
+export function isSetupStoreLedgered(error: unknown): boolean {
+  return error !== null && (typeof error === "object" || typeof error === "function")
+    && (error as { setupStoreLedgered?: boolean }).setupStoreLedgered === true;
+}
+
+function failSetupStore(root: string, phase: SetupStorePhase, error: unknown): never {
+  if (!isSetupStoreLedgered(error)) recordSetupStoreFailure(root, phase, error);
+  tagSetupStoreLedgered(error);
+  throw error;
+}
+
 function openSetupStore(root: string): Database.Database {
   const dir = join(resolve(root), ".sam");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -260,10 +375,12 @@ function setupStoreExists(root: string): boolean {
   return existsSync(setupDbPath(root)) || existsSync(setupPath(root));
 }
 function saveSetupRecord(root: string, record: SetupRecord): void {
-  const db = openSetupStore(root);
+  let db: Database.Database;
+  try { db = openSetupStore(root); } catch (error) { failSetupStore(root, "write", error); }
   try {
-    db.prepare("INSERT INTO setup_record (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data").run(JSON.stringify(record));
-  } finally { db.close(); }
+    db!.prepare("INSERT INTO setup_record (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data").run(JSON.stringify(record));
+  } catch (error) { failSetupStore(root, "write", error); }
+  finally { db!.close(); }
 }
 
 // The store's read door: the verified baseline through the
@@ -272,12 +389,14 @@ function saveSetupRecord(root: string, record: SetupRecord): void {
 // creates nothing.
 export function readSetupRecord(root: string): SetupRecord | null {
   if (!setupStoreExists(root)) return null;
-  const db = openSetupStore(root);
+  let db: Database.Database;
+  try { db = openSetupStore(root); } catch (error) { failSetupStore(root, "read", error); }
   try {
-    const row = db.prepare("SELECT data FROM setup_record WHERE id = 1").get() as { data: string } | undefined;
+    const row = db!.prepare("SELECT data FROM setup_record WHERE id = 1").get() as { data: string } | undefined;
     if (!row) return null;
     try { return parseSetupRecord(JSON.parse(row.data)); } catch { return null; }
-  } finally { db.close(); }
+  } catch (error) { failSetupStore(root, "read", error); }
+  finally { db!.close(); }
 }
 
 export async function verifyAndSaveSetup(root: string, env: NodeJS.ProcessEnv = process.env, complete?: Completer): Promise<{ verify: VerifyResult; saved: SetupRecord | null }> {
@@ -291,8 +410,126 @@ export async function verifyAndSaveSetup(root: string, env: NodeJS.ProcessEnv = 
     reply: verify.reply ?? "",
   };
   saveSetupRecord(root, record);
-  recordActivity(root, "owner", "setup-verified", "Model setup verified: " + record.model + " via " + record.provider + " (one real completion; recorded in the setup store)");
+  recordActivity(root, "owner", "setup-verified", setupVerifiedLedgerSummary(record.model, record.provider));
   return { verify, saved: record };
+}
+
+// The setup verification's ledger shape has ONE writer here
+// (the measured-proof series, 2026-11-21): the verified line
+// lived as inline concatenation at the verifyAndSaveSetup
+// seam, and any drift was invisible. The shape is
+// byte-identical to what that seam wrote inline before this
+// writer existed.
+export function setupVerifiedLedgerSummary(model: string, provider: string): string {
+  return "Model setup verified: " + model + " via " + provider + " (one real completion; recorded in the setup store)";
+}
+
+// Setup history fold (2026-11-21): the setup store is a
+// singleton - every successful verification overwrites the
+// one baseline row - so the ledger is the only place the
+// history of verifications survives. This family has no
+// failure class of its own (setup-store-failed rides the
+// store-failure fold), so the verdict is attention only
+// when a line is unparseable.
+export const SETUP_PROVIDERS = ["minimax", "none"] as const;
+
+export function parseSetupVerifiedSummary(summary: string): { model: string; provider: string } | null {
+  const m = /^Model setup verified: (\S+) via (\S+) \(one real completion; recorded in the setup store\)$/.exec(summary);
+  if (!m) return null;
+  if (!(SETUP_PROVIDERS as readonly string[]).includes(m[2])) return null;
+  return { model: m[1], provider: m[2] };
+}
+
+export function setupHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "setup-verified" });
+  let verified = 0;
+  let unparseable = 0;
+  const modelSet = new Set<string>();
+  const providerSet = new Set<string>();
+  for (const line of lines) {
+    const parsed = parseSetupVerifiedSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    verified += 1;
+    modelSet.add(parsed.model);
+    providerSet.add(parsed.provider);
+  }
+  const parts: string[] = [];
+  parts.push("Setup history: " + (unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(verified) + " verified");
+  parts.push(String(modelSet.size) + " distinct models");
+  parts.push(String(providerSet.size) + " distinct providers");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
+}
+
+// The ONE writer for the config-wizard activity line, so the
+// scorecard's parser below can never drift from the seam it
+// counts. Its shape is byte-identical to what the wizard's
+// channels section wrote inline before this writer existed:
+// "Channel added via config wizard: <name> -> <profile>",
+// where the name passed the channel registry's own name
+// validation in addChannel and the profile its profile
+// validation - a refused add writes nothing.
+export function configWizardChannelLedgerSummary(name: string, profile: string): string {
+  return "Channel added via config wizard: " + name + " -> " + profile;
+}
+
+// The config wizard history scorecard (2026-11-24, the
+// measured-proof series): the wizard ledgers exactly one
+// act - a channel added through the guided flow - as a
+// "config-wizard" line, and the config-acts fold covers the
+// other seven configuration kinds but not this one, so how
+// often the guided first-run door has ever completed its
+// one save was invisible in aggregate. The channel registry
+// witnesses that a channel exists, not that it arrived
+// through the wizard, nor how many distinct channels or
+// profiles that door has bound. Adding a channel through
+// the wizard is the operator working as designed, so the
+// verdict is attention only when a line is unparseable (the
+// config-acts rule), else clear. The parser validates the
+// fixed shape exactly: the channel name against the
+// registry's own name alphabet (consumed, counted as a
+// distinct number only, never printed) and the profile
+// against the registry's profile alphabet (likewise);
+// cross-kind lines never parse. This text folds the kind
+// to counts only, on ONE line: the added count, the
+// distinct-channel and distinct-profile counts as numbers
+// only, and the total - and it names its scope honestly:
+// it counts wizard channel adds only, never all channel
+// adds (CLI channel adds ledger nothing). No stamp, no
+// actor, no channel name, no profile name, and no verbatim
+// summary enters the text. A pure read: it creates nothing,
+// spends no model call, and adds, configures, and verifies
+// nothing - the wizard seam itself is untouched beyond
+// naming its writer.
+export function parseConfigWizardSummary(summary: string): { channel: string; profile: string } | null {
+  const m = /^Channel added via config wizard: (.+) -> ([a-z][a-z0-9._-]*)$/.exec(summary);
+  if (!m) return null;
+  if (!/^[A-Za-z0-9 _.-]{1,64}$/.test(m[1] as string)) return null;
+  return { channel: m[1] as string, profile: m[2] as string };
+}
+export function configWizardHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "config-wizard" });
+  let added = 0;
+  let unparseable = 0;
+  const channelSet = new Set<string>();
+  const profileSet = new Set<string>();
+  for (const line of lines) {
+    const parsed = parseConfigWizardSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    added += 1;
+    channelSet.add(parsed.channel);
+    profileSet.add(parsed.profile);
+  }
+  const parts: string[] = [];
+  parts.push("Config wizard history: " + (unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(added) + " added");
+  parts.push(String(channelSet.size) + " distinct channels");
+  parts.push(String(profileSet.size) + " distinct profiles");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 
 // --- the interactive wizard ---------------------------------------------
@@ -309,7 +546,7 @@ export async function runConfigWizard(root: string, io: WizardIo, opts: { sectio
   const env = opts.env ?? process.env;
   const sections = configSections(root, env);
   const wanted = opts.section ? sections.filter(s => s.id === opts.section) : sections;
-  if (opts.section && !wanted.length) throw new Error("Unknown config section \"" + opts.section + "\". Sections: " + CONFIG_SECTIONS.join(", "));
+  if (opts.section && !wanted.length) throw new Error(configSectionBlocker(opts.section)!);
   const show = (s: ConfigSection) => {
     io.print("");
     io.print("== " + s.title + " (" + s.state + ") ==");
@@ -339,6 +576,17 @@ async function wizardSection(root: string, io: WizardIo, id: ConfigSectionId, en
     io.print("Profiles: " + d.profiles.map(p => p.name).join(", "));
     const name = (await io.ask("Profile to re-pin [Enter to skip]: ")).trim();
     if (!name) return;
+    // The wizard's model section is a re-pin door (it rides
+    // setAgentModel and ledgers an agent-repin line), so its
+    // profile refusal reads the registry through the ONE
+    // source that owns the re-pin refusal text - before the
+    // model is even asked for, so a folded name ("Second
+    // Shift" for "second-shift") gets the correction instead
+    // of dead-ending after the operator typed a model. "sam"
+    // is a valid profile and passes the blocker, then refuses
+    // for its own core reason below, exactly as the CLI doors.
+    const profileBlocker = agentRepinProfileBlocker(root, name);
+    if (profileBlocker) { io.print("Refused: " + profileBlocker); return; }
     if (name === "sam") { io.print("Profile \"sam\" is the core profile and carries no pin row; its model is the SAM_MODEL environment value."); return; }
     const model = (await io.ask("Model for " + name + " ['none' clears the pin]: ")).trim();
     if (!model) return;
@@ -346,8 +594,8 @@ async function wizardSection(root: string, io: WizardIo, id: ConfigSectionId, en
       const db = new ChatStore(root);
       try {
         const updated = db.setAgentModel(name, model === "none" ? null : model);
-        if (!updated) { io.print("Unknown profile \"" + name + "\". Known profiles: " + d.profiles.map(p => p.name).join(", ")); return; }
-        recordActivity(root, name, "agent-repin", "Model pin " + (updated.model ? "set to " + updated.model : "cleared (route tier decides)") + " via config wizard");
+        if (!updated) { io.print("Refused: " + (agentRepinProfileBlocker(root, name) ?? "Unknown profile \"" + name + "\" in agent re-pin detail.")); return; }
+        recordActivity(root, name, "agent-repin", agentRepinModelLedgerSummary(updated.model, true));
         io.print("Saved: " + name + " model pin is now " + (updated.model ?? "(route tier decides)") + ".");
       } finally { db.close(); }
     } catch (err) { io.print("Refused: " + (err instanceof Error ? err.message : String(err))); return; }
@@ -365,9 +613,11 @@ async function wizardSection(root: string, io: WizardIo, id: ConfigSectionId, en
     const profile = (await io.ask("Profile it talks to: ")).trim();
     const tokenEnv = (await io.ask("Env var NAME holding its token (never the token itself): ")).trim();
     if (!name || !profile || !tokenEnv) { io.print("A channel needs a name, a profile, and a token env name; nothing was added."); return; }
+    const profileBlocker = channelProfileBlocker(root, profile);
+    if (profileBlocker) { io.print("Refused: " + profileBlocker); return; }
     try {
       const created: Channel = addChannel(root, "telegram", name, profile, tokenEnv);
-      recordActivity(root, "owner", "config-wizard", "Channel added via config wizard: " + created.name + " -> " + created.profile);
+      recordActivity(root, "owner", "config-wizard", configWizardChannelLedgerSummary(created.name, created.profile));
       io.print("Saved: channel " + created.name + " -> profile " + created.profile + " (credential read from env " + created.tokenEnv + " at runtime).");
     } catch (err) { io.print("Refused: " + (err instanceof Error ? err.message : String(err))); }
     return;
@@ -386,7 +636,7 @@ async function wizardSection(root: string, io: WizardIo, id: ConfigSectionId, en
   // pick rides the same store the CLI's `engine provider` verb uses.
   const pick = (await io.ask("Engine provider [" + ENGINE_PROVIDERS.map(p => p.id).join("/") + ", or Enter to keep " + status.provider + "]: ")).trim().toLowerCase();
   if (pick) {
-    if (!isEngineProvider(pick)) { io.print("Refused: \"" + pick + "\" is not an engine provider (valid: " + ENGINE_PROVIDERS.map(p => p.id).join(", ") + "). The selection is unchanged."); return; }
+    if (!isEngineProvider(pick)) { io.print("Refused: " + (engineProviderBlocker(pick) ?? "Invalid engine provider") + ". The selection is unchanged."); return; }
     try { setEngineProvider(root, pick); } catch (err) { io.print("Refused: " + (err instanceof Error ? err.message : String(err))); return; }
     io.print("Saved: " + engineProviderDef(pick).label + " is now the coding-engine provider (a config choice only - nothing was connected or removed).");
     status = engineConnectStatus(root, env);

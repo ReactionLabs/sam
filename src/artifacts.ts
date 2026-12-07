@@ -3,8 +3,10 @@ import { existsSync, lstatSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
 import type { RunSource, SourceKind } from "./source-citations.js";
+import { errorReason } from "./error-reason.js";
+import { ChatStore } from "./chats.js";
 
 /**
  * Artifacts: durable deliverables Sam hands the owner.
@@ -147,8 +149,21 @@ export function artifactFailureSummary(phase: string, reason: string): string {
   return ("Artifact " + phase + " failed: " + clean).slice(0, 300);
 }
 
+/**
+ * The reason a artifact-failed line carries (census sprint
+ * 2026-11-17): recordArtifactFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function artifactFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
 export function recordArtifactFailure(root: string, actor: string, phase: string, error: unknown): void {
-  const reason = error instanceof Error ? error.message : String(error);
+  const reason = artifactFailureReason(error);
   recordActivity(root, actor, "artifact-failed", artifactFailureSummary(phase, reason));
 }
 
@@ -218,14 +233,145 @@ function validateProfile(profile: string): string {
   return profile;
 }
 
+function normalizeArtifactProfileName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+/** The ONE source for why an artifact cannot be created or
+ *  updated for this profile: the name is not in the profile
+ *  registry ("sam", the implicit core profile, plus every
+ *  registered agent), so an artifact bound to it would be
+ *  owned by no one - the record sits in the store under a
+ *  profile that is no profile, its ledger line carries that
+ *  same phantom profile, and no profile's surface ever lists
+ *  it as its own work (an update under a phantom profile dies
+ *  misleadingly on the ownership check instead). The creation
+ *  doors (CLI `artifacts create --profile` and
+ *  `artifacts update --profile`, and the dashboard artifacts
+ *  API) ride this source and refuse before creating or
+ *  versioning anything. When exactly one valid profile matches
+ *  the bad name folded for case and separators, the refusal
+ *  names it ("Second Shift" -> "second-shift"). Null means the
+ *  profile can be named. createArtifact / updateArtifact
+ *  themselves stay permissive by design: a profile removed
+ *  after an artifact names it leaves the record with its
+ *  stored profile, and callers that name a profile by
+ *  construction (the chat tool's actor) are not gated here, so
+ *  the store functions are NOT gated. */
+function artifactProfileNames(root: string): string[] {
+  const db = new ChatStore(root);
+  try { return ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+}
+
+/** The shared shape of every artifact door's profile
+ *  refusal over the ONE profile registry: the value
+ *  echoed, the registry named, and a fold correction
+ *  when exactly one valid profile matches the bad name
+ *  folded for case and separators. Each door's blocker
+ *  names its own surface in the refusal; the registry
+ *  and the correction are the same for all of them.
+ *  Null means the profile can be named. */
+function artifactProfileRefusal(root: string, profile: string, where: string): string | null {
+  const names = artifactProfileNames(root);
+  if (names.includes(profile)) return null;
+  const target = normalizeArtifactProfileName(profile ?? "");
+  const matches = target ? names.filter(n => normalizeArtifactProfileName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown profile \"" + profile + "\" in " + where + ". Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+export function artifactProfileBlocker(root: string, profile: string): string | null {
+  return artifactProfileRefusal(root, profile, "artifact detail");
+}
+
+/** The ONE source for why an artifacts list cannot be read
+ *  for this profile: the name is not in the profile registry
+ *  (the same registry artifactProfileBlocker reads - "sam",
+ *  the implicit core profile, plus every registered agent),
+ *  so no artifact was ever stored under it, yet the raw
+ *  filter's honest answers were an EMPTY list for a
+ *  shape-valid phantom (byte-identical to a registered
+ *  profile that genuinely owns no artifacts) and the
+ *  shape-only "Invalid artifact profile" for a folded name -
+ *  two different bad answers at one door, neither able to
+ *  tell a phantom from a true empty at the door the owner
+ *  uses to audit what durable deliverables a profile owns
+ *  (live proof 2026-11-30: the live store holds 2 artifacts,
+ *  both under sam; --profile nosuchprofile printed [] exit
+ *  0, exactly like the registered second-shift, while SAM
+ *  and "Second Shift" died on the bare shape error). The
+ *  store's writer set IS the profile registry alone: every
+ *  creation door (CLI create/update, the dashboard artifacts
+ *  API) rides artifactProfileBlocker, the chat tool names
+ *  its actor (a registered profile) by construction, and
+ *  profiles are never deleted (no agent-removal path
+ *  exists), so no stored profile can be phantomed out by
+ *  this gate. When exactly one valid profile matches the
+ *  bad name folded for case and separators, the refusal
+ *  names it. Null means the profile can be named.
+ *  listArtifacts itself keeps its permissive contract for
+ *  internal callers (the dashboard list route, the
+ *  own-tools list, and the status counts name their profile
+ *  by construction, or not at all) - it is NOT gated here. */
+export function artifactListBlocker(root: string, profile: string): string | null {
+  return artifactProfileRefusal(root, profile, "artifacts list filter");
+}
+
+/** The CLI artifacts list door's gated read: the door's
+ *  --profile (which always carries a value - the CLI
+ *  default is "sam") resolves through artifactListBlocker
+ *  FIRST and only a resolved name is read, so its empty
+ *  list then truly means that profile owns no artifacts.
+ *  The resolution runs BEFORE listArtifacts on purpose: a
+ *  refused list reads no artifact and creates no artifacts
+ *  store. */
+export function findArtifactsForList(root: string, profile: string): ArtifactSummary[] {
+  const blocker = artifactListBlocker(root, profile);
+  if (blocker) throw new Error(blocker);
+  return listArtifacts(root, profile);
+}
+
 function validateTitle(title: string): string {
   const clean = (title ?? "").trim();
   if (!clean || clean.length > ARTIFACT_TITLE_MAX_CHARS) throw new Error("Artifact title must be 1 to " + String(ARTIFACT_TITLE_MAX_CHARS) + " characters");
   return clean;
 }
 
+function foldArtifactKindName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+/** The ONE source for why an artifact kind name cannot be
+ *  used: the name is not one of the two kinds in this
+ *  module's ARTIFACT_KINDS registry, so the record would be
+ *  stored under a kind no reading surface knows how to
+ *  render. An exact kind reads no blocker. Anything else is
+ *  refused with the two kinds named as the registry and,
+ *  when exactly one kind matches the bad name folded for
+ *  case and separators ("HTML" -> "html"; "MarkDown",
+ *  "mark-down", "mark down" -> "markdown"), that kind named
+ *  as the correction. validateKind throws this text, and
+ *  validateKind is the seam every creation route rides
+ *  (the CLI `artifacts create --kind` door, the dashboard
+ *  artifacts API, and the chat artifact tool all reach
+ *  createArtifact), so every route refuses in the ONE
+ *  source's words before anything is created. The
+ *  "Invalid artifact kind" prefix is kept: its readers
+ *  match on it. Stored-kind readers stay permissive by
+ *  design - rowToArtifact casts the stored kind, so a kind
+ *  removed after an artifact names it leaves the record
+ *  readable. */
+export function artifactKindBlocker(kind: unknown): string | null {
+  if (typeof kind === "string" && ARTIFACT_KINDS.includes(kind as ArtifactKind)) return null;
+  const target = typeof kind === "string" ? foldArtifactKindName(kind) : "";
+  const matches = target ? ARTIFACT_KINDS.filter(k => foldArtifactKindName(k) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Invalid artifact kind \"" + String(kind) + "\". Kinds: " + ARTIFACT_KINDS.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
 function validateKind(kind: string): ArtifactKind {
-  if (!ARTIFACT_KINDS.includes(kind as ArtifactKind)) throw new Error("Invalid artifact kind: " + String(kind) + " (html or markdown)");
+  const blocker = artifactKindBlocker(kind);
+  if (blocker) throw new Error(blocker);
   return kind as ArtifactKind;
 }
 
@@ -301,7 +447,7 @@ export function createArtifact(root: string, input: CreateArtifactInput): Artifa
   } catch (error) {
     failArtifact(root, profile, "create", error);
   } finally { db?.close(); }
-  recordActivity(root, profile, "artifact", "Created artifact '" + title + "' (" + kind + ", v1) " + id.slice(0, 8));
+  recordActivity(root, profile, "artifact", artifactCreatedLedgerSummary(title, kind, id));
   return { id, title, kind, profile, version: 1, createdAt: now, updatedAt: now, createdBy: by, content };
 }
 
@@ -338,8 +484,150 @@ export function updateArtifact(root: string, id: string, input: UpdateArtifactIn
   } finally { db?.close(); }
   const done = result as Artifact | null;
   if (!done) throw new Error("Artifact not found: " + id);
-  recordActivity(root, profile, "artifact", "Updated artifact '" + done.title + "' (" + done.kind + ", v" + String(done.version) + ") " + id.slice(0, 8));
+  recordActivity(root, profile, "artifact", artifactUpdatedLedgerSummary(done.title, done.kind, done.version, id));
   return done;
+}
+
+// The ONE writers for the artifact lifecycle's success activity
+// lines, so the scorecard's parsers below can never drift from
+// the seams they count. Each shape is byte-identical to what the
+// seams wrote inline before these writers existed. (The failure
+// seam already rides its ONE writer, artifactFailureSummary
+// above.)
+export function artifactCreatedLedgerSummary(title: string, kind: string, id: string): string {
+  return "Created artifact '" + title + "' (" + kind + ", v1) " + id.slice(0, 8);
+}
+
+export function artifactUpdatedLedgerSummary(title: string, kind: string, version: number, id: string): string {
+  return "Updated artifact '" + title + "' (" + kind + ", v" + String(version) + ") " + id.slice(0, 8);
+}
+
+// The artifact lifecycle scorecard (2026-11-19, the
+// measured-proof series): the artifact store's ledger classes
+// (artifact / artifact-failed) have ledgered in fixed shapes
+// since the store landed, but the classes were never folded, so
+// how many deliverables SAM has created, how many were ever
+// revised in place, and whether any artifact operation ever
+// failed were invisible in aggregate (the library surfaces list
+// per profile; they do not trend the lifecycle). Creates and
+// updates are operator acts, so the verdict is attention only
+// when an artifact operation failed or a line is unparseable,
+// else clear - a failed store operation is the news. This text
+// folds the two classes to counts only, on ONE line: created /
+// updated / failed, the distinct-artifact count as a number
+// only, and the total. No stamp, no actor, no title, no kind,
+// no version, no id, no failure reason, and no verbatim summary
+// enters the text - a title is owner content and never surfaces.
+// A pure read: it creates nothing, updates nothing, and reads
+// no artifact content - the artifact seams themselves are
+// untouched.
+export function parseArtifactCreatedSummary(summary: string): { id: string } | null {
+  const m = /^Created artifact '.+' \((?:html|markdown), v1\) ([0-9a-f]{8})$/.exec(summary);
+  if (!m) return null;
+  return { id: m[1] };
+}
+
+export function parseArtifactUpdatedSummary(summary: string): { id: string; version: number } | null {
+  const m = /^Updated artifact '.+' \((?:html|markdown), v(\d+)\) ([0-9a-f]{8})$/.exec(summary);
+  if (!m || Number(m[1]) < 2) return null;
+  return { id: m[2], version: Number(m[1]) };
+}
+
+export function parseArtifactFailedSummary(summary: string): Record<string, never> | null {
+  if (!/^Artifact .+ failed: .+$/.test(summary)) return null;
+  return {};
+}
+
+export function artifactScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "artifact" });
+  const failedLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "artifact-failed" });
+  let created = 0;
+  let updated = 0;
+  let failed = 0;
+  let unparseable = 0;
+  const distinct = new Set<string>();
+  for (const line of lines) {
+    const createdParsed = parseArtifactCreatedSummary(line.summary);
+    if (createdParsed) { created += 1; distinct.add(createdParsed.id); continue; }
+    const updatedParsed = parseArtifactUpdatedSummary(line.summary);
+    if (updatedParsed) { updated += 1; distinct.add(updatedParsed.id); continue; }
+    unparseable += 1;
+  }
+  for (const line of failedLines) {
+    if (!parseArtifactFailedSummary(line.summary)) { unparseable += 1; continue; }
+    failed += 1;
+  }
+  const total = lines.length + failedLines.length;
+  const parts: string[] = [];
+  parts.push("Artifacts: " + (failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(created) + " created");
+  parts.push(String(updated) + " updated");
+  parts.push(String(failed) + " failed");
+  parts.push(String(distinct.size) + " distinct artifacts");
+  parts.push(String(total) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
+}
+
+// The artifact failed history scorecard (2026-11-23, the
+// measured-proof series): the artifact store's touches ledger
+// every failure as an "artifact-failed" line through the ONE
+// writer above (artifactFailureSummary, fixed shape "Artifact
+// <phase> failed: <reason>", capped 300; phases create / update
+// / read, ridden by failArtifact from the store's create, update,
+// and read doors, the actor the owning profile) - and while the
+// lifecycle scorecard above folds those lines into its failed
+// count, it parses them loosely (any phase word) and never splits
+// them, so which door of the store that holds SAM's durable
+// deliverables failed, and whether a line even carries a phase
+// the store can write, was invisible in aggregate. Every failure
+// line is by construction an artifact touch that did not
+// complete its store work, so the verdict is attention when any
+// failure was ever recorded or any line is unparseable, else
+// clear. This parser is strict where the lifecycle parser is
+// loose by design: only the three phases the store's doors
+// write parse, and a non-empty reason is required and consumed,
+// never printed - artifact titles and content never enter the
+// writer's line and never enter this fold. A line from any
+// other kind never parses. A pure read: it creates nothing,
+// updates nothing, and reads no artifact content - the artifact
+// seams themselves are untouched.
+export type ArtifactPhase = "create" | "update" | "read";
+
+export function parseArtifactFailedHistorySummary(summary: string): { phase: ArtifactPhase } | null {
+  const m = /^Artifact (create|update|read) failed: ([\s\S]+)$/.exec(summary);
+  if (!m) return null;
+  if (!(m[2] ?? "").trim()) return null;
+  return { phase: m[1] as ArtifactPhase };
+}
+
+export function artifactFailedHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "artifact-failed" });
+  let failed = 0;
+  let unparseable = 0;
+  let create = 0;
+  let update = 0;
+  let read = 0;
+  for (const line of lines) {
+    const parsed = parseArtifactFailedHistorySummary(line.summary);
+    if (parsed) {
+      failed += 1;
+      if (parsed.phase === "create") create += 1;
+      else if (parsed.phase === "update") update += 1;
+      else read += 1;
+      continue;
+    }
+    unparseable += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Artifact failed history: " + (failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(failed) + " failed");
+  parts.push(String(create) + " create");
+  parts.push(String(update) + " update");
+  parts.push(String(read) + " read");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 
 /** Summaries for one profile (or every profile when none is named -
@@ -375,6 +663,259 @@ export function getArtifact(root: string, id: string, profile?: string): Artifac
     failArtifact(root, profile ?? "sam", "read", error);
   } finally { db?.close(); }
   return null;
+}
+
+function normalizeArtifactId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+function describeArtifact(a: Pick<ArtifactSummary, "id" | "kind" | "version">): string {
+  return a.id + " (kind \"" + a.kind + "\", version " + a.version + ")";
+}
+
+/** The artifact gate for the artifact show door
+ *  (refusal-class sweep, 2026-11-29): CLI `artifacts show
+ *  <id>` rode getArtifact with a raw id in the CLI door
+ *  itself, so an unknown id - or a real artifact id typed
+ *  folded (upper-case, or without its hyphens) - died on
+ *  the bare "Artifact not found for profile X: <id>",
+ *  naming the profile but no registry and offering no
+ *  fold correction, at the door the owner uses to read
+ *  back one durable deliverable with its content.
+ *  artifactShowBlocker is the ONE source over the named
+ *  profile's artifact registry for this door (the blocker
+ *  takes the registry list, the approvalInspectBlocker
+ *  shape for function stores): an exact id under the
+ *  named profile reads no blocker - show is a pure read;
+ *  anything else refuses with the value echoed and the
+ *  profile's artifacts named as the registry, each
+ *  described ONLY by id, kind, and version via
+ *  describeArtifact - an artifact's title and content
+ *  never enter a refusal - plus a fold correction when
+ *  exactly one artifact id matches folded for case and
+ *  separators via normalizeArtifactId. The registry is
+ *  the NAMED profile's artifacts only: artifacts are
+ *  visible only to their owning profile, so an artifact
+ *  living under another profile is not in this door's
+ *  registry and its existence never leaks into a refusal
+ *  here. findArtifactForShow resolves through the blocker
+ *  before anything is read back; the gate is resolution
+ *  only, so an --at-version read on a resolved id still
+ *  rides getArtifactVersion, whose own null (a version
+ *  that does not exist on a real artifact) keeps its
+ *  existing line. (The CLI option is --at-version, never
+ *  --version: commander's program version flag eats
+ *  --version on subcommands, so the door's old --version
+ *  spelling printed the program version and read nothing
+ *  - found in this run's hand QA.) getArtifact /
+ *  getArtifactVersion keep their null
+ *  contracts for internal callers (the dashboard and the
+ *  chat tool ride them) - the seam stays as it is by
+ *  design. */
+/** The ONE source for an artifact door's unknown-id
+ *  refusal text, shared by every CLI door that resolves
+ *  an artifact id against the named profile's registry
+ *  (show, versions, update): the value echoed, the
+ *  profile's artifacts named as the registry, each
+ *  described ONLY by id, kind, and version via
+ *  describeArtifact - an artifact's title and content
+ *  never enter a refusal - plus a fold correction when
+ *  exactly one artifact id matches folded for case and
+ *  separators via normalizeArtifactId. Returns null
+ *  when the value IS an exact id in the registry. */
+function artifactRegistryRefusal(artifacts: readonly Pick<ArtifactSummary, "id" | "kind" | "version">[], value: unknown, profile: string): string | null {
+  if (typeof value === "string" && artifacts.some(a => a.id === value)) return null;
+  const registry = artifacts.length ? artifacts.map(describeArtifact).join(", ") : "none";
+  const target = typeof value === "string" ? normalizeArtifactId(value) : "";
+  const matches = target ? artifacts.filter(a => normalizeArtifactId(a.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown artifact \"" + String(value) + "\" for profile \"" + profile + "\". Artifacts for profile \"" + profile + "\": " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+
+export function artifactShowBlocker(artifacts: readonly Pick<ArtifactSummary, "id" | "kind" | "version">[], value: unknown, profile: string): string | null {
+  return artifactRegistryRefusal(artifacts, value, profile);
+}
+
+/** The ONE source for why an artifact cannot be shown
+ *  for this profile: the name is not in the profile
+ *  registry (the same registry artifactProfileBlocker
+ *  and artifactListBlocker read), so the profile is no
+ *  profile and nothing was ever stored under it - yet
+ *  the show door passed the raw name into its registry
+ *  read, so a REAL artifact id under a phantom profile
+ *  refused as "Unknown artifact" with the phantom's
+ *  registry reading "none" (the refusal blamed the id
+ *  for a profile that is no profile, and was
+ *  byte-identical in shape to a registered profile that
+ *  genuinely owns no such artifact), and a folded name
+ *  died on the shape-only "Invalid artifact profile",
+ *  naming no registry and offering no correction - two
+ *  bad answers at the door the owner uses to read back
+ *  one durable deliverable with its content, while
+ *  create / update / list on the same command group
+ *  already resolved the same value through the registry
+ *  (live proof 2026-11-30: the live store's real id
+ *  c1238b3a under --profile nosuchprofile printed
+ *  "Unknown artifact ... Artifacts for profile
+ *  \"nosuchprofile\": none", exactly the registered
+ *  second-shift's answer for that id, while SAM and
+ *  "Second Shift" died on the bare shape error). The
+ *  store's writer set IS the profile registry alone
+ *  (every creation door rides artifactProfileBlocker;
+ *  the chat tool names its actor by construction), and
+ *  profiles are never deleted, so no stored profile can
+ *  be phantomed out by this gate. When exactly one
+ *  valid profile matches the bad name folded for case
+ *  and separators, the refusal names it. Null means
+ *  the profile can be named. getArtifact itself keeps
+ *  its permissive contract for internal callers (the
+ *  dashboard and the chat tool ride it) - it is NOT
+ *  gated here. */
+export function artifactShowProfileBlocker(root: string, profile: string): string | null {
+  return artifactProfileRefusal(root, profile, "artifacts show filter");
+}
+
+/** The CLI artifacts show door's gated read: the
+ *  door's --profile resolves through
+ *  artifactShowProfileBlocker FIRST, before the id is
+ *  looked up at all, and only a resolved profile's
+ *  registry is read for the id - so a refusal for a bad
+ *  profile names the profile registry, and the id
+ *  refusal that follows it is then the true answer for
+ *  a real profile. The resolution runs BEFORE
+ *  getArtifact on purpose: a refused show reads no
+ *  artifact and creates no artifacts store. The gate
+ *  is resolution only, so an --at-version read on a
+ *  resolved id still rides getArtifactVersion, whose
+ *  own null keeps its existing line. */
+export function findArtifactForShow(root: string, id: string, profile: string): Artifact {
+  const profileBlocker = artifactShowProfileBlocker(root, profile);
+  if (profileBlocker) throw new Error(profileBlocker);
+  const found = getArtifact(root, id, profile);
+  if (found) return found;
+  throw new Error(artifactShowBlocker(listArtifacts(root, profile), id, profile) ?? "Unknown artifact \"" + id + "\" for profile \"" + profile + "\"");
+}
+
+/** The artifact gates for the artifact versions and
+ *  update doors (refusal-class sweep, 2026-11-29): CLI
+ *  `artifacts versions <id>` rode listArtifactVersions
+ *  with a raw id in the CLI door itself, so an unknown
+ *  id - or a real artifact id typed folded - printed an
+ *  empty list and exited 0, a silent empty read at the
+ *  door the owner uses to read back one deliverable's
+ *  version history (every artifact carries at least
+ *  version 1, so an empty list is always a wrong id,
+ *  never a true answer); and CLI `artifacts update
+ *  <id>` rode updateArtifact with a raw id, so the same
+ *  wrong id died on the bare "Artifact not found: <id>"
+ *  naming no profile and no registry and offering no
+ *  fold correction - and the refusal landed INSIDE the
+ *  store seam, so a typo at the door wrote an
+ *  artifact-failed ledger line and moved the
+ *  failed-history scorecard, recording a store failure
+ *  that never happened. artifactVersionsBlocker /
+ *  artifactUpdateBlocker are the ONE source over the
+ *  named profile's artifact registry for their doors
+ *  (the blocker takes the registry list, the
+ *  artifactShowBlocker shape; the refusal text itself
+ *  rides the one shared artifactRegistryRefusal across
+ *  all three artifact doors): an exact id under the
+ *  named profile reads no blocker; anything else
+ *  refuses with the shared text. The registry is the
+ *  NAMED profile's artifacts only, so an artifact
+ *  living under another profile is not in these doors'
+ *  registry and its existence never leaks into a
+ *  refusal here. findArtifactForVersions /
+ *  findArtifactForUpdate resolve through their blocker
+ *  before anything is listed or versioned and return
+ *  the registry summary, so the doors ride the resolved
+ *  canonical id; the gates are resolution only, so
+ *  versions then lists through listArtifactVersions
+ *  and update then rides updateArtifact, whose own
+ *  contracts (including the belongs-to refusal for an
+ *  internal caller passing a cross-profile id
+ *  directly) stay exactly as they are - and a refused
+ *  update writes NO artifact-failed line, because the
+ *  refusal happens at the door before the store seam
+ *  is reached. listArtifactVersions / updateArtifact
+ *  keep their contracts for internal callers (the
+ *  dashboard and the chat tool ride them) - the seams
+ *  stay as they are by design. */
+export function artifactVersionsBlocker(artifacts: readonly Pick<ArtifactSummary, "id" | "kind" | "version">[], value: unknown, profile: string): string | null {
+  return artifactRegistryRefusal(artifacts, value, profile);
+}
+
+/** The ONE source for why an artifact's versions cannot
+ *  be listed for this profile: the name is not in the
+ *  profile registry (the same registry
+ *  artifactProfileBlocker, artifactListBlocker, and
+ *  artifactShowProfileBlocker read), so the profile is
+ *  no profile and nothing was ever stored under it - yet
+ *  the versions door passed the raw name into its
+ *  registry read, so a REAL artifact id under a phantom
+ *  profile refused as "Unknown artifact" with the
+ *  phantom's registry reading "none" (the refusal blamed
+ *  the id for a profile that is no profile, and was
+ *  byte-identical in shape to a registered profile that
+ *  genuinely owns no such artifact), and a folded name
+ *  died on the shape-only "Invalid artifact profile",
+ *  naming no registry and offering no correction - two
+ *  bad answers at the door the owner uses to read back
+ *  one durable deliverable's version history, while
+ *  create / update / list / show on the same command
+ *  group already resolved the same value through the
+ *  registry (live proof 2026-11-30: the live store's
+ *  real id c1238b3a under --profile nosuchprofile printed
+ *  "Unknown artifact ... Artifacts for profile
+ *  \"nosuchprofile\": none", exactly the registered
+ *  second-shift's answer for that id, while SAM and
+ *  "Second Shift" died on the bare shape error). The
+ *  store's writer set IS the profile registry alone
+ *  (every creation door rides artifactProfileBlocker;
+ *  the chat tool names its actor by construction), and
+ *  profiles are never deleted, so no stored profile can
+ *  be phantomed out by this gate. When exactly one
+ *  valid profile matches the bad name folded for case
+ *  and separators, the refusal names it. Null means
+ *  the profile can be named. listArtifactVersions
+ *  itself keeps its permissive contract for internal
+ *  callers (the dashboard and the chat tool ride it) -
+ *  it is NOT gated here. */
+export function artifactVersionsProfileBlocker(root: string, profile: string): string | null {
+  return artifactProfileRefusal(root, profile, "artifacts versions filter");
+}
+
+/** The CLI artifacts versions door's gated read: the
+ *  door's --profile resolves through
+ *  artifactVersionsProfileBlocker FIRST, before the id
+ *  is looked up at all, and only a resolved profile's
+ *  registry is read for the id - so a refusal for a bad
+ *  profile names the profile registry, and the id
+ *  refusal that follows it is then the true answer for
+ *  a real profile. The resolution runs BEFORE
+ *  listArtifacts on purpose: a refused versions reads
+ *  no artifact and creates no artifacts store. The gate
+ *  is resolution only, so the door then lists through
+ *  listArtifactVersions, whose own contract stays
+ *  exactly as it is. */
+export function findArtifactForVersions(root: string, id: string, profile: string): ArtifactSummary {
+  const profileBlocker = artifactVersionsProfileBlocker(root, profile);
+  if (profileBlocker) throw new Error(profileBlocker);
+  const registry = listArtifacts(root, profile);
+  const blocker = artifactVersionsBlocker(registry, id, profile);
+  if (blocker) throw new Error(blocker);
+  return registry.find(a => a.id === id) as ArtifactSummary;
+}
+
+export function artifactUpdateBlocker(artifacts: readonly Pick<ArtifactSummary, "id" | "kind" | "version">[], value: unknown, profile: string): string | null {
+  return artifactRegistryRefusal(artifacts, value, profile);
+}
+
+export function findArtifactForUpdate(root: string, id: string, profile: string): ArtifactSummary {
+  const registry = listArtifacts(root, profile);
+  const blocker = artifactUpdateBlocker(registry, id, profile);
+  if (blocker) throw new Error(blocker);
+  return registry.find(a => a.id === id) as ArtifactSummary;
 }
 
 /** One historical version of an artifact, or null. Versions are

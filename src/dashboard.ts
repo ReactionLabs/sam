@@ -6,22 +6,27 @@ import { buildStatusPayload, dashboardBuildId } from "./status.js";
 import { runInspectorForChat, panelMemory, panelFiles } from "./run-inspector.js";
 import { runChatTurn } from "./agent-turn.js";
 import { sourceFromApiBody } from "./message-provenance.js";
-import { PreferenceStore } from "./preferences.js";
+import { PreferenceStore, lawRevokedLedgerSummary } from "./preferences.js";
 import { minis } from "./minis.js";
 import { doorForKey, doorHomeLink, doorModeForKey, miniDoorPage, peekSessionChat, sessionChat, rotateSessionChat, RateLimiter } from "./mini-door.js";
-import { DoorAbuseGuard, screenDoorMessage } from "./door-guard.js";
+import { DoorAbuseGuard, doorBlockedLedgerSummary, doorLockoutLedgerSummary, screenDoorMessage } from "./door-guard.js";
 import { connectors, addConnector, getConnector, removeConnector, testConnector, readConnectorTool } from "./connectors.js";
 import { listActions, decideAction } from "./actions.js";
 import { recordActivity } from "./activity.js";
 import type { Preference } from "./preferences.js";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { readDashboardConfig, writeDashboardConfig, type DashboardConfig } from "./dashboard-config.js";
 import { citationViewForMessage, citationViewsForChat, type ResolvedCitation } from "./chat-citations.js";
 import { autotitleChat } from "./chat-title.js";
 import { sourcesForMessage, sourceViewsForChat, type RunSource } from "./source-citations.js";
-import { ARTIFACT_CONTENT_CSP, ARTIFACT_CONTENT_MAX_BYTES, artifactReadingHtml, artifactsForChat, createArtifact, getArtifact, getArtifactVersion, listArtifactVersions, listArtifacts, renderMarkdownArtifact, updateArtifact, type ArtifactSummary } from "./artifacts.js";
-import { awaitChatQueue, chatTurnActive, enqueueChatMessage, listChatQueue, resumeChatQueues } from "./chat-queue.js";
+import { ARTIFACT_CONTENT_CSP, ARTIFACT_CONTENT_MAX_BYTES, artifactProfileBlocker, artifactReadingHtml, artifactsForChat, createArtifact, getArtifact, getArtifactVersion, listArtifactVersions, listArtifacts, renderMarkdownArtifact, updateArtifact, type ArtifactSummary } from "./artifacts.js";
+import { awaitChatQueue, chatTurnActive, enqueueChatMessage, listChatQueue, mergeQueueIntoMessages, resendFailedMessage, resetChatTurn, resumeChatQueues, type QueueItem } from "./chat-queue.js";
+import { CHAT_LIVE_HEARTBEAT_MS, CHAT_LIVE_POLL_MS, CHAT_LIVE_RETRY_MS, chatThreadSignature, sseThreadEvent } from "./dashboard-live.js";
+import { grooveEnabled, makeTheme } from "./theme.js";
+import { errorReason } from "./error-reason.js";
+import { runDoctor, type DoctorReport } from "./doctor.js";
 
 export { readDashboardConfig } from "./dashboard-config.js";
 export type { DashboardConfig } from "./dashboard-config.js";
@@ -29,13 +34,46 @@ export type { DashboardConfig } from "./dashboard-config.js";
 // store) lives in dashboard-config.ts: readDashboardConfig is
 // the one read door every surface rides, and a save is a
 // single-row UPSERT through writeDashboardConfig. The
-// validation below is unchanged from the file era - key set,
-// types, the agent-name regex, and the unknown-agent refusal
-// all still stand before any store is touched.
+// key-set and type validation below still stands before any
+// store is touched, and the agent name now rides the ONE
+// source beside it.
+function normalizeDashboardAgentName(name:string):string{
+ return name.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"");
+}
+/** The ONE source for why a dashboard config save cannot
+ *  name this default agent: the name is not in the agent
+ *  registry ("sam", the implicit core profile, plus every
+ *  registered agent), so the saved config would route every
+ *  unbound chat, turn, and heartbeat tick to a profile that
+ *  does not exist. Before this source, saveDashboardConfig
+ *  refused in two improvised pieces (a name failing the
+ *  shape regex died on the bare "Invalid dashboard
+ *  configuration", the same text covering extra keys and
+ *  bad types; a well-shaped unknown name died on the bare
+ *  "Unknown agent", echoing no value and naming no agent)
+ *  and the config POST handler swallowed both into a third
+ *  generic text. When exactly one valid agent matches the
+ *  bad name folded for case and separators, the refusal
+ *  names it ("Second Shift" -> "second-shift", "Dip" ->
+ *  "dip"). Null means the name can be saved. The stored
+ *  config readers stay permissive by design:
+ *  readDashboardConfig parses forgiving to the defaults, so
+ *  a config naming an agent removed later still reads. */
+export function dashboardAgentBlocker(root:string,value:unknown):string|null{
+ const db=new ChatStore(root);
+ let names:string[];
+ try{names=["sam",...db.agents().map(a=>a.name).filter(n=>n!=="sam")];}finally{db.close();}
+ if(typeof value==="string"&&names.includes(value))return null;
+ const target=typeof value==="string"?normalizeDashboardAgentName(value):"";
+ const matches=target?names.filter(n=>normalizeDashboardAgentName(n)===target):[];
+ const fix=matches.length===1?matches[0]:null;
+ return "Unknown agent \""+String(value)+"\" in dashboard configuration. Valid agents: "+names.join(", ")+(fix?". Did you mean \""+fix+"\"?":"");
+}
 export function saveDashboardConfig(root:string,data:Record<string,unknown>):DashboardConfig{
- if(Object.keys(data).some(k=>!["defaultAgent","showTeamEvents"].includes(k))||typeof data.defaultAgent!=="string"||typeof data.showTeamEvents!=="boolean"||!(/^[a-z][a-z0-9._-]{0,63}$/.test(data.defaultAgent)))throw Error("Invalid dashboard configuration");
+ if(Object.keys(data).some(k=>!["defaultAgent","showTeamEvents"].includes(k))||typeof data.defaultAgent!=="string"||typeof data.showTeamEvents!=="boolean")throw Error("Invalid dashboard configuration");
+ const blocker=dashboardAgentBlocker(root,data.defaultAgent);
+ if(blocker)throw Error(blocker);
  const config={defaultAgent:data.defaultAgent,showTeamEvents:data.showTeamEvents};
- const db=new ChatStore(root);try{if(config.defaultAgent!=="sam"&&!db.agents().some(a=>a.name===config.defaultAgent))throw Error("Unknown agent");}finally{db.close();}
  writeDashboardConfig(root,config);return config;
 }
 export type Schedule={id:string;name:string;minutes:number;enabled:boolean;lastRun:string|null};
@@ -69,7 +107,7 @@ export function revokeLaw(root:string,id:string):Preference|null{
     const pref=store.get(id);
     if(!pref||pref.status==="revoked")return null;
     if(!store.revoke(id))return null;
-    recordActivity(root,"owner","law-revoked",pref.profile+": "+pref.statement);
+    recordActivity(root,"owner","law-revoked",lawRevokedLedgerSummary(pref.profile,pref.statement));
     return store.get(id)??null;
   }finally{store.close();}
 }
@@ -84,12 +122,45 @@ function chatStoreAgents(workspace:string){const db=new ChatStore(workspace);try
 // payload is identical on every door; this server stamps it into the
 // served page, whose poll compares the two.
 
+// The thread document the chat GET and the live stream both serve.
+// Garnish stores (citations, sources, artifacts, the queue) never
+// take the thread down; a missing chat still throws from messages().
+function loadChatThread(workspace:string,chatId:string){
+  const db=new ChatStore(workspace);
+  try{
+    let citations:Record<string,ResolvedCitation>={};try{citations=citationViewsForChat(workspace,chatId);}catch{/* citations are garnish: a dead citation store never takes the thread down */}
+    let sources:Record<string,RunSource[]>={};try{sources=sourceViewsForChat(workspace,chatId);}catch{/* sources are garnish the same way */}
+    let artifacts:ArtifactSummary[]=[];try{artifacts=artifactsForChat(workspace,chatId);}catch{/* artifacts are garnish the same way */}
+    let queue:QueueItem[]=[];let turnActive=false;try{queue=listChatQueue(workspace,chatId);turnActive=chatTurnActive(workspace,chatId);}catch{/* the queue view is garnish the same way */}
+    // One send, one bubble (chat trust sprint, Item 1): the
+    // queue state decorates the message it belongs to before
+    // the payload ships; only sends with no transcript row
+    // remain in the queue list, so no surface can render a
+    // send twice by reading both lists.
+    const merged=mergeQueueIntoMessages(db.messages(chatId),queue);
+    return {messages:merged.messages,events:db.events(chatId),actions:listActions(workspace).filter(a=>a.chatId===chatId),citations,sources,artifacts,queue:merged.queue,turnActive};
+  }finally{db.close();}
+}
+
+const DASHBOARD_FONT_DIR=join(dirname(fileURLToPath(import.meta.url)),"..","fonts");
+const DASHBOARD_FONT_FILES=new Set(["lilita-one-400.woff2","libre-franklin-400.woff2","libre-franklin-500.woff2","libre-franklin-600.woff2","libre-franklin-800.woff2","ibm-plex-mono-400.woff2","ibm-plex-mono-500.woff2","ibm-plex-mono-600.woff2","vt323-400.woff2"]);
 export async function serveDashboard(root:string,port=4317):Promise<void>{
   if(!Number.isInteger(port)||port<1024||port>65535)throw new Error("Invalid dashboard port");
   const workspace=resolve(root);
   const token=randomBytes(16).toString("hex");
   const doorLimiter=new RateLimiter(30,3600000,2000);
   const doorGuard=new DoorAbuseGuard();
+  // The Mission Status wall's doctor light is the real diagnosis
+  // (Claudia ruling 2026-11-19), cached for a minute: the page
+  // polls status every 10 seconds and doctor integrity-checks
+  // every store, so an uncached run per poll would be waste; a
+  // failed run leaves the light amber (no report), never green.
+  let doctorCache:{at:number;report:DoctorReport|null}={at:0,report:null};
+  const doctorForStatus=async():Promise<DoctorReport|null>=>{
+    if(Date.now()-doctorCache.at<60000)return doctorCache.report;
+    try{const report=await runDoctor(workspace,{env:process.env});doctorCache={at:Date.now(),report};return report;}
+    catch{doctorCache={at:Date.now(),report:null};return null;}
+  };
   const server:Server=createServer(async(req,res)=>{
     res.setHeader("Cache-Control","no-store");
     res.setHeader("X-Content-Type-Options","nosniff");
@@ -123,7 +194,7 @@ export async function serveDashboard(root:string,port=4317):Promise<void>{
         const db=new ChatStore(workspace);try{json(201,db.createAgent(body.name,body.instructions,{model,connectorId}));}finally{db.close();}}catch{json(400,{error:"Unable to create agent"});}return;
     }
     if(req.method==="POST"&&req.url===route+"/config"){
-      try{json(200,saveDashboardConfig(workspace,await post()));}catch{json(400,{error:"Invalid configuration"});}return;
+      try{json(200,saveDashboardConfig(workspace,await post()));}catch(e){json(400,{error:e instanceof Error?e.message:"Invalid configuration"});}return;
     }
     const actionRoute=req.url?.match(new RegExp("^"+route+"/actions/([0-9a-f-]{36})/decide$"));
     if(actionRoute&&req.method==="POST"){
@@ -171,6 +242,23 @@ export async function serveDashboard(root:string,port=4317):Promise<void>{
         if(!ok){json(404,{error:"Chat not found or invalid input"});}else{json(200,{ok:true});}
       }finally{db.close();}}catch{json(400,{error:"Unable to update chat"});}return;
     }
+    const resetMatch=req.url?.match(new RegExp("^/api/"+token+"/chats/([0-9a-f-]{36})/reset$"));
+    if(req.method==="POST"&&resetMatch){
+      // The Reset button (Dip, 2026-11-14): stops the chat's
+      // running turn cold - aborts its in-flight model request,
+      // releases the claim on the press, cancels its queued
+      // messages. Rides the same dashboard auth + X-SAM-Request
+      // header as every POST here (the post() reader enforces it).
+      try{await post();json(200,resetChatTurn(workspace,resetMatch[1]));}catch{json(400,{error:"Unable to reset chat"});}return;
+    }
+    const resendMatch=req.url?.match(new RegExp("^/api/"+token+"/chats/([0-9a-f-]{36})/queue/([0-9a-f-]{36})/resend$"));
+    if(req.method==="POST"&&resendMatch){
+      // Resend (chat trust sprint, Item 3): the failed bubble's
+      // own control - re-queues the SAME saved message over its
+      // original row, no retyping and no duplicate row. Same
+      // dashboard auth + X-SAM-Request discipline as every POST.
+      try{await post();json(200,resendFailedMessage(workspace,resendMatch[1],resendMatch[2]));}catch(e){json(400,{error:e instanceof Error?e.message:"Unable to resend message"});}return;
+    }
     const runMatch=req.url?.match(new RegExp("^/api/"+token+"/chats/([0-9a-f-]{36})/run$"));
     if(runMatch && req.method==="GET"){
       try{json(200,runInspectorForChat(workspace,runMatch[1]));}catch{json(404,{error:"Chat not found"});}return;
@@ -183,9 +271,54 @@ export async function serveDashboard(root:string,port=4317):Promise<void>{
         else json(200,panelFiles(workspace,profile));
       }catch{json(500,{error:"Panel unavailable"});}return;
     }
+    // Live chat (Sprint 4 item 1). One Server-Sent Events stream for
+    // the open chat. The payload is the same document as GET. It is
+    // written when the thread signature changes, plus a comment
+    // heartbeat so a quiet chat does not look disconnected. The
+    // check runs only while a browser is listening.
+    const liveMatch=req.url?.match(new RegExp("^/api/"+token+"/chats/([0-9a-f-]{36})/live$"));
+    if(liveMatch && req.method==="GET"){
+      const chatId=liveMatch[1];
+      let snapshot:ReturnType<typeof loadChatThread>;
+      try{snapshot=loadChatThread(workspace,chatId);}catch{json(404,{error:"Chat not found"});return;}
+      res.writeHead(200,{
+        "Content-Type":"text/event-stream; charset=utf-8",
+        "Cache-Control":"no-cache, no-transform",
+        "Connection":"keep-alive",
+        "X-Accel-Buffering":"no",
+      });
+      req.socket?.setNoDelay(true);
+      let closed=false;
+      res.on("close",()=>{closed=true;});
+      const write=(chunk:string)=>{
+        if(closed||res.writableEnded||res.destroyed)return false;
+        try{res.write(chunk);return true;}catch{closed=true;return false;}
+      };
+      let lastSig="";
+      let lastBeat=Date.now();
+      const publish=(next:ReturnType<typeof loadChatThread>)=>{
+        const sig=chatThreadSignature(next);
+        const now=Date.now();
+        if(sig!==lastSig){lastSig=sig;lastBeat=now;return write(sseThreadEvent(next));}
+        if(now-lastBeat>=CHAT_LIVE_HEARTBEAT_MS){lastBeat=now;return write(": ping\n\n");}
+        return true;
+      };
+      if(!write("retry: "+CHAT_LIVE_RETRY_MS+"\n\n")||!publish(snapshot)){if(!res.writableEnded)res.end();return;}
+      void (async()=>{
+        try{
+          while(!closed){
+            await new Promise(r=>setTimeout(r,CHAT_LIVE_POLL_MS));
+            if(closed)break;
+            try{snapshot=loadChatThread(workspace,chatId);}catch{break;}
+            if(!publish(snapshot))break;
+          }
+        }finally{if(!res.writableEnded){try{res.end();}catch{/* the client already left */}}}
+      })();
+      return;
+    }
     const match=req.url?.match(new RegExp("^/api/"+token+"/chats/([0-9a-f-]{36})(/messages)?$"));
     if(match && req.method==="GET" && !match[2]){
-      const db=new ChatStore(workspace);try{let citations:Record<string,ResolvedCitation>={};try{citations=citationViewsForChat(workspace,match[1]);}catch{/* citations are garnish: a dead citation store never takes the thread down */}let sources:Record<string,RunSource[]>={};try{sources=sourceViewsForChat(workspace,match[1]);}catch{/* sources are garnish the same way */}let artifacts:ArtifactSummary[]=[];try{artifacts=artifactsForChat(workspace,match[1]);}catch{/* artifacts are garnish the same way */}let queue:unknown[]=[];let turnActive=false;try{queue=listChatQueue(workspace,match[1]);turnActive=chatTurnActive(workspace,match[1]);}catch{/* the queue view is garnish the same way */}json(200,{messages:db.messages(match[1]),events:db.events(match[1]),actions:listActions(workspace).filter(a=>a.chatId===match[1]),citations,sources,artifacts,queue,turnActive});}catch{json(404,{error:"Chat not found"});}finally{db.close();}return;
+      try{json(200,loadChatThread(workspace,match[1]));}catch{json(404,{error:"Chat not found"});}return;
     }
     if(match && req.method==="POST" && match[2]){
       // Message bursts (Defect 2): a message is accepted at any time,
@@ -201,17 +334,17 @@ export async function serveDashboard(root:string,port=4317):Promise<void>{
         const source=sourceFromApiBody(body.source);
         const turnStart=new Date().toISOString();
         const receipt=enqueueChatMessage(workspace,{chatId:id,content:body.content,source});
-        if(body.wait!==true){json(202,{status:receipt.status,id:receipt.id,...(receipt.effect?{effect:receipt.effect}:{})});return;}
+        if(body.wait!==true){json(202,{status:receipt.status,id:receipt.id,...(receipt.effect?{effect:receipt.effect}:{}),...(receipt.reply?{reply:receipt.reply}:{})});return;}
         let timedOut=false;
         try{await awaitChatQueue(workspace,id,10*60*1000);}catch{timedOut=true;}
         if(timedOut){json(202,{status:"queued",id:receipt.id});return;}
         const settled=listChatQueue(workspace,id,20).find(q=>q.id===receipt.id);
         if(settled?.status==="failed"){json(400,{error:"Message failed. Check model configuration and server logs."});return;}
-        if(receipt.status==="consumed"){json(200,{reply:{role:"assistant",content:"",id:null,citation:null,sources:null},userReaction:null,actions:[]});return;}
+        if(receipt.status==="consumed"){json(200,{reply:{role:"assistant",content:receipt.reply??"",id:null,citation:null,sources:null},userReaction:null,actions:[]});return;}
         let userReaction:string|null=null;let replyId:string|null=null;let replyText="";let replyCitation:ResolvedCitation|null=null;let replySources:RunSource[]|null=null;try{const db2=new ChatStore(workspace);try{const msgs=db2.messages(id);for(let i=msgs.length-1;i>=0;i--){if(msgs[i].role==="user"&&userReaction===null){userReaction=msgs[i].reaction;}if(msgs[i].role==="assistant"&&replyId===null){replyId=msgs[i].id;replyText=msgs[i].content;}}}finally{db2.close();}if(replyId){replyCitation=citationViewForMessage(workspace,replyId);const storedSources=sourcesForMessage(workspace,replyId);replySources=storedSources&&storedSources.cited.length?storedSources.cited:null;}}catch{/* the badge is garnish */}
         let turnArtifacts:ArtifactSummary[]=[];try{turnArtifacts=artifactsForChat(workspace,id).filter(a=>a.updatedAt>=turnStart);}catch{/* the artifact card is garnish: a dead artifact store never takes the reply down */}
         json(200,{reply:{role:"assistant",content:replyText,id:replyId,citation:replyCitation,sources:replySources},userReaction,actions:listActions(workspace).filter(a=>a.chatId===id&&a.createdAt>=turnStart),artifacts:turnArtifacts});
-      }catch(error){const message=error instanceof Error?error.message:"Unknown model error";const known=["Model not configured","Chat history limit reached","Remote model requires an API key","Model request timed out","Model network request failed","Invalid model response content","Model returned no safe visible content","Model returned unterminated reasoning content","Invalid model JSON response","Model response too large","Empty model response","Unsafe model output","Profile connector unavailable"];const http=/^Model request failed \(HTTP (\d{3})\)$/.exec(message);const safe=known.includes(message)?message:http?message:"Message failed. Check model configuration and server logs.";console.error("[SAM dashboard chat]",safe,"| cause:",message);json(400,{error:safe});}return;
+      }catch(error){const message=error instanceof Error?error.message:"Unknown model error";const known=["Model not configured","Chat history limit reached","Remote model requires an API key","Model request timed out","Model network request failed","Invalid model response content","Model returned no safe visible content","Model returned unterminated reasoning content","Invalid model JSON response","Model response too large","Empty model response","Unsafe model output","Profile connector unavailable"];const http=/^Model request failed \(HTTP (\d{3})\)$/.exec(message);const safe=known.includes(message)?message:http?message:"Message failed. Check model configuration and server logs.";console.error("[SAM dashboard chat]",safe,"| cause:",errorReason(error));json(400,{error:safe});}return;
     }
     // Artifacts API (owner door, under the dashboard token like every
     // other /api route): list/get/create/update plus version history.
@@ -227,7 +360,9 @@ export async function serveDashboard(root:string,port=4317):Promise<void>{
         if(req.method==="GET"&&!artifactApi[1]){json(200,{artifacts:listArtifacts(workspace,profile)});return;}
         if(req.method==="POST"&&!artifactApi[1]){
           const body=await postArtifact();
-          const made=createArtifact(workspace,{profile:typeof body.profile==="string"?body.profile:profile,title:typeof body.title==="string"?body.title:"",kind:typeof body.kind==="string"?body.kind:"",content:typeof body.content==="string"?body.content:"",chatId:typeof body.chatId==="string"?body.chatId:null,jobId:typeof body.jobId==="string"?body.jobId:null});
+          const ownerProfile=typeof body.profile==="string"?body.profile:profile;
+          const profileBlocker=artifactProfileBlocker(workspace,ownerProfile);if(profileBlocker)throw Error(profileBlocker);
+          const made=createArtifact(workspace,{profile:ownerProfile,title:typeof body.title==="string"?body.title:"",kind:typeof body.kind==="string"?body.kind:"",content:typeof body.content==="string"?body.content:"",chatId:typeof body.chatId==="string"?body.chatId:null,jobId:typeof body.jobId==="string"?body.jobId:null});
           json(201,made);return;
         }
         const artifactId=artifactApi[1];
@@ -244,7 +379,9 @@ export async function serveDashboard(root:string,port=4317):Promise<void>{
         }
         if(req.method==="PUT"||req.method==="POST"){
           const body=await postArtifact();
-          const updated=updateArtifact(workspace,artifactId,{profile:typeof body.profile==="string"?body.profile:profile,content:typeof body.content==="string"?body.content:"",title:typeof body.title==="string"?body.title:undefined,chatId:typeof body.chatId==="string"?body.chatId:null,jobId:typeof body.jobId==="string"?body.jobId:null});
+          const ownerProfile=typeof body.profile==="string"?body.profile:profile;
+          const profileBlocker=artifactProfileBlocker(workspace,ownerProfile);if(profileBlocker)throw Error(profileBlocker);
+          const updated=updateArtifact(workspace,artifactId,{profile:ownerProfile,content:typeof body.content==="string"?body.content:"",title:typeof body.title==="string"?body.title:undefined,chatId:typeof body.chatId==="string"?body.chatId:null,jobId:typeof body.jobId==="string"?body.jobId:null});
           json(200,updated);return;
         }
         res.writeHead(405);res.end();return;
@@ -257,7 +394,7 @@ export async function serveDashboard(root:string,port=4317):Promise<void>{
       // the legitimate person's retry a few minutes later simply works.
       if(doorGuard.probeLocked()){json(429,{error:"Doors are paused briefly after too many invalid keys. Try again in a few minutes."});return;}
       const miniName=doorForKey(workspace,doorMatch[1]);
-      if(!miniName){const probe=doorGuard.noteProbe();if(probe.justLocked)recordActivity(workspace,"sam","door-lockout","Invalid door keys locked the doors for 5 minutes");res.writeHead(404);res.end();return;}
+      if(!miniName){const probe=doorGuard.noteProbe();if(probe.justLocked)recordActivity(workspace,"sam","door-lockout",doorLockoutLedgerSummary());res.writeHead(404);res.end();return;}
       const miniRecord=minis(workspace).find(m=>m.name===miniName);
       if(req.method==="GET"&&!doorMatch[2]){res.setHeader("Content-Type","text/html; charset=utf-8");res.end(miniDoorPage(miniRecord?.person??miniName,miniName,doorHomeLink(workspace,doorMatch[1])));return;}
       if(req.method==="GET"&&doorMatch[2]==="/history"){
@@ -278,7 +415,7 @@ export async function serveDashboard(root:string,port=4317):Promise<void>{
           // it can reach preference capture, law proposals, or SAM's tools,
           // and the refusal itself lands in the owner's ledger.
           const screen=screenDoorMessage(content);
-          if(screen.blocked){doorGuard.noteBlocked();recordActivity(workspace,miniName,"door-blocked","Refused a "+screen.category+" message at the door");json(400,{error:"That message can't be sent through this door."});return;}
+          if(screen.blocked){doorGuard.noteBlocked();recordActivity(workspace,miniName,"door-blocked",doorBlockedLedgerSummary(screen.category as string));json(400,{error:"That message can't be sent through this door."});return;}
           if(!doorLimiter.allow(miniName+":"+session)) {json(429,{error:"Slow down a little. Try again in a moment."});return;}
           if(!doorGuard.allowMini(miniName)) {json(429,{error:"This SAM has had a lot of messages in the last hour. Try again later."});return;}
           const visitorDoor=doorModeForKey(workspace,doorMatch[1])==="visitor";
@@ -291,7 +428,7 @@ export async function serveDashboard(root:string,port=4317):Promise<void>{
               const reply=await runChatTurn(workspace,fresh,content.trim(),{surface:"scoped"});json(200,{reply:{role:"assistant",content:reply}});
             }else throw error;
           }
-        }catch(error){const message=error instanceof Error?error.message:"Door error";const safe=["Model not configured","Profile connector unavailable","Invalid door message","Invalid session"].includes(message)?message:"Message failed.";console.error("[SAM door chat]",safe,"| cause:",message);json(400,{error:safe});}
+        }catch(error){const message=error instanceof Error?error.message:"Door error";const safe=["Model not configured","Profile connector unavailable","Invalid door message","Invalid session"].includes(message)?message:"Message failed.";console.error("[SAM door chat]",safe,"| cause:",errorReason(error));json(400,{error:safe});}
         return;
       }
       res.writeHead(405);res.end();return;
@@ -301,6 +438,17 @@ export async function serveDashboard(root:string,port=4317):Promise<void>{
     // bookmark /sam (the Rust CLI, a reloaded page) get the current token URL.
     if(req.url==="/sam"||req.url==="/sam/"){res.writeHead(302,{Location:"/dashboard/"+token});res.end();return;}
     if(req.url===`/dashboard/${token}`){res.setHeader("Content-Type","text/html; charset=utf-8");res.end(dashboardHtml.replaceAll("__SAM_BUILD_ID__",dashboardBuildId));return;}
+    // Design Bible typefaces (self-hosted, OFL): the page's
+    // @font-face URLs resolve to /dashboard/fonts/<file>. The
+    // allowlist is the nine shipped files and nothing else - no
+    // path ever leaves the fonts folder, and a font file carries
+    // no data, so this route needs no token.
+    if(req.url&&req.url.startsWith("/dashboard/fonts/")){
+      const name=req.url.slice("/dashboard/fonts/".length);
+      if(!DASHBOARD_FONT_FILES.has(name)){res.writeHead(404);res.end();return;}
+      try{const data=readFileSync(join(DASHBOARD_FONT_DIR,name));res.setHeader("Content-Type","font/woff2");res.setHeader("Cache-Control","public, max-age=31536000, immutable");res.end(data);}catch{res.writeHead(404);res.end();}
+      return;
+    }
     // Artifact reading view at the stable, token-free path
     // /artifact/<uuid>: the link survives dashboard token rotation the
     // same way /sam does, and the unguessable id is the capability, as
@@ -336,8 +484,9 @@ export async function serveDashboard(root:string,port=4317):Promise<void>{
       const statusParams=new URLSearchParams(statusParts[1]??"");
       const activityFilter={actor:statusParams.get("actor")||undefined,kind:statusParams.get("kind")||undefined};
       try{
+        const doctor=await doctorForStatus();
         res.setHeader("Content-Type","application/json");
-        res.end(JSON.stringify(buildStatusPayload(workspace,{activity:activityFilter,doorGuard:doorGuard.stats()})));
+        res.end(JSON.stringify(buildStatusPayload(workspace,{activity:activityFilter,doorGuard:doorGuard.stats(),doctor:doctor?{checks:doctor.checks.map(c=>({id:c.id,status:c.status}))}:null})));
       }catch{res.writeHead(500);res.end(JSON.stringify({error:"Dashboard data unavailable"}));}
       return;
     }
@@ -345,8 +494,13 @@ export async function serveDashboard(root:string,port=4317):Promise<void>{
   });
   await new Promise<void>((done,fail)=>{server.once("error",fail);server.listen(port,"127.0.0.1",()=>{server.off("error",fail);done();});});
   // Bursts that outlived a restart resume draining on their own.
-  try{const resumed=resumeChatQueues(workspace);if(resumed.length)console.log("SAM dashboard: resumed message queues for "+resumed.length+" chat(s)");}catch{/* a dead queue store never blocks the dashboard */}
-  console.log(`SAM dashboard: http://127.0.0.1:${port}/dashboard/${token}`);
-  console.log("Read-only local dashboard. Press Ctrl+C to stop.");
+  // Terminal startup lines are CLI surface and take the poster theme;
+  // the served page is the owner's own design canvas and is untouched.
+  // Under a service manager stdout is not a TTY, so the theme is off
+  // and these lines stay plain in the logs.
+  const theme=makeTheme(grooveEnabled());
+  try{const resumed=resumeChatQueues(workspace);if(resumed.length)console.log(theme.ok("SAM dashboard: resumed message queues for "+resumed.length+" chat(s)"));}catch{/* a dead queue store never blocks the dashboard */}
+  console.log(theme.lead(`SAM dashboard: http://127.0.0.1:${port}/dashboard/${token}`));
+  console.log(theme.dim("Read-only local dashboard. Press Ctrl+C to stop."));
   await new Promise<void>(done=>{const stop=()=>server.close(()=>done());process.once("SIGINT",stop);process.once("SIGTERM",stop);});
 }

@@ -3,8 +3,9 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync } from "node
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
 import { ChatStore } from "./chats.js";
+import { errorReason } from "./error-reason.js";
 
 // Links: the only bridge between profiles. Profiles are isolated by default -
 // each has its own private memory scope and cannot see another's. A link group
@@ -111,9 +112,74 @@ export function linkFailureSummary(phase: LinkPhase, actor: string, reason: stri
   return ("Link read failed: " + clean).slice(0, 200);
 }
 
+/**
+ * The reason a link-failed line carries (census sprint
+ * 2026-11-17): recordLinkFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function linkFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
 export function recordLinkFailure(root: string, phase: LinkPhase, actor: string, error: unknown): void {
-  const reason = error instanceof Error ? error.message : String(error);
+  const reason = linkFailureReason(error);
   recordActivity(root, phase === "resolve" ? actor : "sam", "link-failed", linkFailureSummary(phase, actor, reason));
+}
+
+// The link failed history scorecard (2026-11-23, the
+// measured-proof series): the link registry ledgers every
+// failed read door touch as a "link-failed" line through the
+// ONE writer above (linkFailureSummary, two fixed shapes:
+// read, whose ledger actor is sam by the writer's own rule,
+// and resolve, naming the requesting actor) - but the class
+// was never folded, so how often the scope decision itself
+// died was invisible in aggregate; visibleScopes rides this
+// door on every memory read, so a dead resolve degrades
+// recall and memory surfaces while their own failure lines
+// never name the links seam. The parser learns only the
+// writer's fixed shapes: a read line with a non-empty reason,
+// and a resolve line with a single-token actor and a
+// non-empty reason, the actor and the reason consumed and
+// never printed. A line from any other kind never parses.
+// The fold is counts only: no stamp, no actor, no reason, no
+// verbatim summary - distinct actors surface as a number only
+// (a read line's actor is sam, exactly as the writer ledgers it).
+export function parseLinkFailedSummary(summary: string): { phase: LinkPhase; actor: string } | null {
+  const read = /^Link read failed: ([\s\S]+)$/.exec(summary);
+  if (read) return (read[1] ?? "").trim() ? { phase: "read" as const, actor: "sam" } : null;
+  const m = /^Link resolve failed for (\S+): ([\s\S]+)$/.exec(summary);
+  if (!m) return null;
+  const actor = (m[1] ?? "").trim();
+  const reason = m[2] ?? "";
+  if (!actor || !reason.trim()) return null;
+  return { phase: "resolve" as const, actor };
+}
+
+export function linkFailedHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "link-failed" });
+  let failed = 0;
+  let read = 0;
+  let resolve = 0;
+  let unparseable = 0;
+  const actors = new Set<string>();
+  for (const line of lines) {
+    const parsed = parseLinkFailedSummary(line.summary);
+    if (parsed) { failed += 1; if (parsed.phase === "read") read += 1; else resolve += 1; actors.add(parsed.actor); continue; }
+    unparseable += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Link failed history: " + (failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(failed) + " failed");
+  parts.push(String(read) + " read");
+  parts.push(String(resolve) + " resolve");
+  parts.push(String(actors.size) + " distinct actors");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 
 function tagLinkLedgered(error: unknown): void {
@@ -178,21 +244,43 @@ export function updateLinkGroup(root:string,id:string,patch:Partial<LinkGroup>):
  updateLinkRow(root,next);
  return next;
 }
-function validMember(root:string,name:string):boolean{
- if(name==="sam")return true;
- if(!/^[a-z][a-z0-9._-]{0,63}$/.test(name))return false;
- const db=new ChatStore(root);try{return db.agents().some(a=>a.name===name);}finally{db.close();}
+function normalizeLinkProfileName(name:string):string{
+ return name.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"");
+}
+/** The ONE source carrying the link door's profile refusal
+ *  text (per-field audit, 2026-11-25): createLink and
+ *  addLinkMember checked members through a boolean helper
+ *  and refused with the bare "Unknown profile: X" - it
+ *  named no registry and offered no fold correction, while
+ *  every sibling profile door names both. linkProfileBlocker
+ *  carries the refusal text (valid profiles listed, fold
+ *  correction when exactly one matches); both member checks
+ *  throw it, so the operator CLI links doors and the ONE
+ *  gate executor's spawn-link path (which rides createLink)
+ *  all refuse in the same words before anything is linked.
+ *  The gate already lived at this store (both checks threw
+ *  here, and createLink's callers rely on that), so nothing
+ *  about permissiveness changes - only the refusal's shape. */
+export function linkProfileBlocker(root:string,profile:string):string|null{
+ const db=new ChatStore(root);
+ let names:string[];
+ try{names=["sam",...db.agents().map(a=>a.name).filter(n=>n!=="sam")];}finally{db.close();}
+ if(names.includes(profile))return null;
+ const target=normalizeLinkProfileName(profile??"");
+ const matches=target?names.filter(n=>normalizeLinkProfileName(n)===target):[];
+ const fix=matches.length===1?matches[0]:null;
+ return "Unknown profile \""+profile+"\" in link detail. Valid profiles: "+names.join(", ")+(fix?". Did you mean \""+fix+"\"?":"");
 }
 export function createLink(root:string,name:string,members:string[]):LinkGroup{
  if(!name.trim()||name.length>80)throw new Error("Invalid link name");
  const unique=[...new Set(members)];
  if(unique.length<2)throw new Error("A link needs at least two members");
- for(const member of unique)if(!validMember(root,member))throw new Error("Unknown profile: "+member);
+ for(const member of unique){const blocker=linkProfileBlocker(root,member);if(blocker)throw new Error(blocker);}
  const group:LinkGroup={id:randomUUID(),name:name.trim(),members:unique,created_at:new Date().toISOString()};
  insertLinkRow(root,group);return group;
 }
 export function addLinkMember(root:string,id:string,member:string):LinkGroup{
- if(!validMember(root,member))throw new Error("Unknown profile: "+member);
+ const blocker=linkProfileBlocker(root,member);if(blocker)throw new Error(blocker);
  const group=findLinkRow(root,id);
  if(!group)throw new Error("Link not found");
  if(!group.members.includes(member)){group.members.push(member);updateLinkRow(root,group);}
@@ -211,6 +299,158 @@ export function deleteLink(root:string,id:string):boolean{
   const result=db.prepare("DELETE FROM link_groups WHERE id = ?").run(id);
   return result.changes>0;
  }finally{db.close();}
+}
+function normalizeLinkId(id:string):string{
+ return id.toLowerCase().replace(/[^a-z0-9]+/g,"");
+}
+function describeLinkGroup(g:LinkGroup):string{
+ return g.id+" (name \""+g.name+"\", "+g.members.length+" members)";
+}
+/** The link gate for the links delete door
+ *  (refusal-class sweep, 2026-11-28): every registry's
+ *  remove and revoke door now reads its registry through
+ *  a fold-corrected ONE source, but CLI `links delete
+ *  <id>` rode deleteLink alone and carried no
+ *  description, so an unknown id - or a real id typed
+ *  folded (upper-case, or without its hyphens, the two
+ *  ways a UUID gets copied out of a `links list`) -
+ *  silently returned {deleted:false}, naming nothing, at
+ *  the door that removes the ONLY bridge between
+ *  profiles: a delete the owner believes landed leaves
+ *  the link in force (two profiles keep sharing one
+ *  memory level the owner thinks is closed), and one
+ *  that never existed read exactly the same. One shape
+ *  differs from the revoke doors gated before it: a
+ *  delete REMOVES the row, so an already-deleted id
+ *  leaves no record and cannot be distinguished from
+ *  never-existed - the refusal names the current
+ *  registry either way, and a repeat delete is loud
+ *  instead of a silent false. Links carry no human name
+ *  of their own beyond the group's label: the id IS the
+ *  key, so the registry this door names is the link
+ *  groups themselves, each described ONLY by id, name,
+ *  and member COUNT - a group's member list is scoping
+ *  data and never enters a refusal, this module's own
+ *  failure discipline. linkDeleteBlocker is now the ONE
+ *  source over the link registry alone for this door
+ *  (an exact live id reads no blocker; anything else
+ *  refuses with the value echoed, the link groups named
+ *  as the registry, and a fold correction when exactly
+ *  one link id matches folded for case and separators
+ *  via normalizeLinkId); findLink resolves a live exact
+ *  id or throws it, and the CLI delete door resolves
+ *  through findLink before anything is deleted.
+ *  deleteLink keeps its boolean contract for internal
+ *  callers - the store seam stays permissive by design. */
+export function linkDeleteBlocker(root:string,id:string):string|null{
+ const items=links(root);
+ const exact=items.find(g=>g.id===id);
+ if(exact)return null;
+ const registry=items.length?items.map(describeLinkGroup).join(", "):"none recorded";
+ const target=normalizeLinkId(id??"");
+ const matches=target?items.filter(g=>normalizeLinkId(g.id)===target):[];
+ const fix=matches.length===1?matches[0]:null;
+ return "Link not found: \""+id+"\". Link groups: "+registry+(fix?". Did you mean \""+fix.id+"\"?":"");
+}
+export function findLink(root:string,id:string):LinkGroup{
+ const blocker=linkDeleteBlocker(root,id);
+ if(blocker)throw new Error(blocker);
+ const found=links(root).find(g=>g.id===id);
+ if(!found)throw new Error(linkDeleteBlocker(root,id)??"Link not found: \""+id+"\"");
+ return found;
+}
+/** The link gate for the links member doors
+ *  (refusal-class sweep, 2026-11-28): the delete door on
+ *  this registry reads the registry through findLink, but
+ *  CLI `links add <id> <member>` and `links remove <id>
+ *  <member>` rode addLinkMember / removeLinkMember
+ *  directly with a raw id, so an unknown or folded id died
+ *  on the bare "Link not found" - no registry, no fold
+ *  correction - at the doors that change WHO shares the
+ *  one memory level. The remove door was worse: it never
+ *  validated the member at all, so removing a profile that
+ *  is not in the group (an unknown name, or a real member
+ *  typed folded) silently returned the group unchanged -
+ *  a removal the owner believes landed leaves that
+ *  profile still linked, and a folded real member read
+ *  exactly the same as a removed one. Both CLI doors now
+ *  resolve the id through findLink (linkDeleteBlocker,
+ *  the ONE source over the link registry) before anything
+ *  changes, and the remove door additionally resolves the
+ *  member through linkMemberRemoveBlocker, the ONE source
+ *  over THIS group's membership for this door: an exact
+ *  member reads no blocker; anything else refuses with
+ *  the value echoed and the group described ONLY by id,
+ *  name, and member count (describeLinkGroup - the delete
+ *  door's discipline: a group's member list is scoping
+ *  data and never enters a refusal beyond the one fold
+ *  correction, when exactly one member matches folded for
+ *  case and separators via normalizeLinkProfileName).
+ *  findLinkMemberToRemove resolves the group and member
+ *  or throws. addLinkMember / removeLinkMember keep their
+ *  contracts for internal callers (their store tests pin
+ *  the bare "Link not found" throw) - the store seam
+ *  stays permissive by design. */
+export function linkMemberRemoveBlocker(root:string,id:string,member:string):string|null{
+ const group=links(root).find(g=>g.id===id);
+ if(!group)return linkDeleteBlocker(root,id);
+ if(group.members.includes(member))return null;
+ const target=normalizeLinkProfileName(member??"");
+ const matches=target?group.members.filter(m=>normalizeLinkProfileName(m)===target):[];
+ const fix=matches.length===1?matches[0]:null;
+ return "Profile \""+member+"\" is not a member of link "+describeLinkGroup(group)+(fix?". Did you mean \""+fix+"\"?":"");
+}
+export function findLinkMemberToRemove(root:string,id:string,member:string):{group:LinkGroup;member:string}{
+ const group=findLink(root,id);
+ const blocker=linkMemberRemoveBlocker(root,group.id,member);
+ if(blocker)throw new Error(blocker);
+ return {group,member};
+}
+/** The link gate for the links talk door
+ *  (refusal-class sweep, 2026-11-30): the add, remove,
+ *  and delete doors on this registry all read it
+ *  through a fold-corrected ONE source, but CLI
+ *  `links talk <id> <from> <to> <message>` rode
+ *  linkExchange in collab.ts with a raw id and raw
+ *  speaker names, so an unknown or folded id died on
+ *  the bare "Link not found" - the value not even
+ *  echoed, no registry named, no fold correction -
+ *  and a speaker who is not a member, or a real
+ *  member typed folded, died on the bare "Both
+ *  profiles must belong to the link", which cannot
+ *  tell an unknown name from a folded member. Talk
+ *  is the consequential door of the family: it runs
+ *  a real model turn as the responder and creates
+ *  the link chat when none exists, so a miss the
+ *  owner cannot diagnose is a turn that never ran.
+ *  The door now resolves FIRST through
+ *  linkTalkBlocker: the id through linkDeleteBlocker
+ *  (the registry's ONE source) and each speaker,
+ *  from before to, through linkMemberRemoveBlocker
+ *  (the ONE source over a group's membership - the
+ *  refusal describes the group only by id, name, and
+ *  member count, with the fold correction when
+ *  exactly one member matches). findLinkForTalk
+ *  resolves the group and both speakers or throws.
+ *  linkExchange keeps its bare contract for internal
+ *  callers (the sam_ask_linked own tool rides it with
+ *  ids and names from its own turn); its
+ *  self-exchange and message-shape refusals are
+ *  informative and stay its own answers. */
+export function linkTalkBlocker(root:string,id:string,from:string,to:string):string|null{
+ const group=links(root).find(g=>g.id===id);
+ if(!group)return linkDeleteBlocker(root,id);
+ for(const who of [from,to]){
+  const memberBlocker=linkMemberRemoveBlocker(root,group.id,who);
+  if(memberBlocker)return memberBlocker;
+ }
+ return null;
+}
+export function findLinkForTalk(root:string,id:string,from:string,to:string):{group:LinkGroup;from:string;to:string}{
+ const group=findLink(root,id);
+ const blocker=linkTalkBlocker(root,group.id,from,to);
+ if(blocker)throw new Error(blocker);
+ return {group,from,to};
 }
 // The scopes one actor may read: its own level plus every link it belongs to.
 // The core actor "sam" owns the core level. A named profile NEVER sees the

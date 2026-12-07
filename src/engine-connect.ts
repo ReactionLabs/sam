@@ -6,6 +6,8 @@ import { openDatabase } from "./sqlite.js";
 import { engineBinary } from "./engine.js";
 import { commandCandidates, namedExecutable, probeDelimiter, probePlatform, type BinaryProbe } from "./bin-path.js";
 import { recordActivity } from "./activity.js";
+import { failEngineConnectionStore } from "./engine-connection-failure.js";
+import { errorReason } from "./error-reason.js";
 
 // CLI dressing item 3 (Dip, 2026-11-10; OpenClaw borrow, research doc
 // section 6 item 4): "Connect Claude Code" the CLI-reuse way. Before
@@ -72,6 +74,35 @@ export function engineProviderDef(provider: EngineProvider): EngineProviderDef {
 
 export function isEngineProvider(value: unknown): value is EngineProvider {
   return value === "claude-code" || value === "codex";
+}
+
+export function normalizeEngineProviderName(value: string): string {
+  return (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+/** The ONE source for why an engine provider door cannot
+ *  name this provider: the value names no provider in
+ *  ENGINE_PROVIDERS, so the doors that resolve it (the CLI
+ *  `engine provider` door, setEngineProvider itself, and
+ *  the config wizard's engine section) each improvised
+ *  the identical "Invalid engine provider: X (valid: ...)"
+ *  text - the wizard in its own variant wording - with no
+ *  fold correction, while every sibling naming door reads
+ *  its registry through a ONE source. A value reads no
+ *  blocker when it is an exact provider id. Anything else
+ *  is refused with the valid ids listed and, when exactly
+ *  one provider id matches the bad value folded for case
+ *  and separators, that correction ("Claude Code" or
+ *  "claude_code" -> "claude-code"). The "Invalid engine
+ *  provider" prefix is kept: existing readers match it.
+ *  isEngineProvider and engineProviderDef stay permissive
+ *  by design (store readers fall back through them).
+ *  Null means the provider can be named. */
+export function engineProviderBlocker(value: unknown): string | null {
+  if (isEngineProvider(value)) return null;
+  const target = normalizeEngineProviderName(typeof value === "string" ? value : "");
+  const matches = target ? ENGINE_PROVIDERS.filter(p => normalizeEngineProviderName(p.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Invalid engine provider: \"" + String(value) + "\" (valid: " + ENGINE_PROVIDERS.map(p => p.id).join(", ") + ")" + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
 }
 
 /** The binary for one provider: Claude Code rides the existing
@@ -215,7 +246,7 @@ export async function probeEngineAuthFor(provider: EngineProvider, env: NodeJS.P
   try {
     result = await run(binary, [...def.authArgv], AUTH_TIMEOUT_MS);
   } catch (err) {
-    return { provider, state: "unknown", binary, method: null, reason: "The auth probe could not run: " + (err instanceof Error ? err.message : String(err)), exitCode: null };
+    return { provider, state: "unknown", binary, method: null, reason: "The auth probe could not run: " + errorReason(err), exitCode: null };
   }
   if (result.timedOut) {
     return { provider, state: "unknown", binary, method: null, reason: "`" + def.command + " " + def.authArgv.join(" ") + "` timed out, so the login state is unknown; SAM will not claim a connection.", exitCode: null };
@@ -299,19 +330,34 @@ function migrateLegacyConnection(db: Database.Database, root: string): void {
 function connectionStoreExists(root: string): boolean {
   return existsSync(connectionDbPath(root)) || existsSync(connectionPath(root));
 }
+// Failure visibility (hourly run 2026-11-15): the touches
+// below own their failure through the shared seam in
+// engine-connection-failure.ts - readEngineConnection /
+// readEngineProviderRecord at phase read, saveEngineConnection
+// / deleteEngineConnection / setEngineProvider at phase
+// write, one engine-connection-store-failed line per failed
+// touch, tagged and rethrown exactly. An absent store still
+// reads as no connection / the default provider creating
+// nothing, torn rows still parse forgiving, and
+// setEngineProvider's invalid-provider refusal runs before
+// any touch and ledgers nothing.
 function saveEngineConnection(root: string, record: EngineConnection): void {
-  const db = openConnectionStore(root);
+  let db: Database.Database;
+  try { db = openConnectionStore(root); } catch (error) { failEngineConnectionStore(root, "write", error); }
   try {
-    db.prepare("INSERT INTO engine_connection (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data").run(JSON.stringify(record));
-  } finally { db.close(); }
+    db!.prepare("INSERT INTO engine_connection (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data").run(JSON.stringify(record));
+  } catch (error) { failEngineConnectionStore(root, "write", error); }
+  finally { db!.close(); }
 }
 function deleteEngineConnection(root: string): boolean {
   if (!connectionStoreExists(root)) return false;
-  const db = openConnectionStore(root);
+  let db: Database.Database;
+  try { db = openConnectionStore(root); } catch (error) { failEngineConnectionStore(root, "write", error); }
   try {
-    const result = db.prepare("DELETE FROM engine_connection WHERE id = 1").run();
+    const result = db!.prepare("DELETE FROM engine_connection WHERE id = 1").run();
     return result.changes > 0;
-  } finally { db.close(); }
+  } catch (error) { failEngineConnectionStore(root, "write", error); }
+  finally { db!.close(); }
 }
 
 // The store's read door: the recorded route marker through
@@ -320,12 +366,14 @@ function deleteEngineConnection(root: string): boolean {
 // all creates nothing.
 export function readEngineConnection(root: string): EngineConnection | null {
   if (!connectionStoreExists(root)) return null;
-  const db = openConnectionStore(root);
+  let db: Database.Database;
+  try { db = openConnectionStore(root); } catch (error) { failEngineConnectionStore(root, "read", error); }
   try {
-    const row = db.prepare("SELECT data FROM engine_connection WHERE id = 1").get() as { data: string } | undefined;
+    const row = db!.prepare("SELECT data FROM engine_connection WHERE id = 1").get() as { data: string } | undefined;
     if (!row) return null;
     try { return parseEngineConnection(JSON.parse(row.data)); } catch { return null; }
-  } finally { db.close(); }
+  } catch (error) { failEngineConnectionStore(root, "read", error); }
+  finally { db!.close(); }
 }
 
 // --- the provider choice --------------------------------------------------
@@ -338,15 +386,17 @@ export interface EngineProviderRecord { provider: EngineProvider; updatedAt: str
  *  nothing. */
 export function readEngineProviderRecord(root: string): EngineProviderRecord | null {
   if (!connectionStoreExists(root)) return null;
-  const db = openConnectionStore(root);
+  let db: Database.Database;
+  try { db = openConnectionStore(root); } catch (error) { failEngineConnectionStore(root, "read", error); }
   try {
-    const row = db.prepare("SELECT data FROM engine_provider WHERE id = 1").get() as { data: string } | undefined;
+    const row = db!.prepare("SELECT data FROM engine_provider WHERE id = 1").get() as { data: string } | undefined;
     if (!row) return null;
     try {
       const value = JSON.parse(row.data) as EngineProviderRecord;
       return isEngineProvider(value?.provider) && typeof value?.updatedAt === "string" ? { provider: value.provider, updatedAt: value.updatedAt } : null;
     } catch { return null; }
-  } finally { db.close(); }
+  } catch (error) { failEngineConnectionStore(root, "read", error); }
+  finally { db!.close(); }
 }
 
 /** The provider this install's engine route is set to. */
@@ -358,14 +408,32 @@ export function engineProvider(root: string): EngineProvider {
  *  records the CHOICE only - no connection is made or removed by it;
  *  a marker recorded for the other provider simply reads stale until
  *  the new provider is connected. */
+// The ONE writers for the engine route activity lines, so
+// the config-acts scorecard's parser can never drift from
+// the seams it counts. Their shapes are byte-identical to
+// what setEngineProvider / connectEngine / disconnectEngine
+// wrote inline before these writers existed.
+export function engineProviderLedgerSummary(label: string): string {
+  return label + " selected as the coding-engine provider (config choice; no connection was recorded or removed by this act)";
+}
+export function engineConnectedLedgerSummary(def: EngineProviderDef): string {
+  return def.label + " connected as the coding-engine route via CLI reuse (auth verified by `" + def.command + " " + def.authArgv.join(" ") + "`; SAM stored only a route marker in the engine connection store, no credentials)";
+}
+export function engineDisconnectedLedgerSummary(label: string): string {
+  return label + " engine connection marker removed (CLI reuse route disconnected; the CLI's own login was not touched)";
+}
+
 export function setEngineProvider(root: string, provider: EngineProvider): EngineProviderRecord {
-  if (!isEngineProvider(provider)) throw new Error("Invalid engine provider: " + String(provider) + " (valid: " + ENGINE_PROVIDERS.map(p => p.id).join(", ") + ")");
+  const providerBlocker = engineProviderBlocker(provider);
+  if (providerBlocker) throw new Error(providerBlocker);
   const record: EngineProviderRecord = { provider, updatedAt: new Date().toISOString() };
-  const db = openConnectionStore(root);
+  let db: Database.Database;
+  try { db = openConnectionStore(root); } catch (error) { failEngineConnectionStore(root, "write", error); }
   try {
-    db.prepare("INSERT INTO engine_provider (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data").run(JSON.stringify(record));
-  } finally { db.close(); }
-  recordActivity(root, "owner", "engine-provider", engineProviderDef(provider).label + " selected as the coding-engine provider (config choice; no connection was recorded or removed by this act)");
+    db!.prepare("INSERT INTO engine_provider (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data").run(JSON.stringify(record));
+  } catch (error) { failEngineConnectionStore(root, "write", error); }
+  finally { db!.close(); }
+  recordActivity(root, "owner", "engine-provider", engineProviderLedgerSummary(engineProviderDef(provider).label));
   return record;
 }
 
@@ -398,7 +466,7 @@ export async function connectEngine(root: string, env: NodeJS.ProcessEnv = proce
   const def = engineProviderDef(selected);
   const saved: EngineConnection = { route: "cli-reuse", provider: selected, binary: probe.binary, connectedAt: new Date().toISOString(), authState: "signed-in", authMethod: probe.method };
   saveEngineConnection(root, saved);
-  recordActivity(root, "owner", "engine-connected", def.label + " connected as the coding-engine route via CLI reuse (auth verified by `" + def.command + " " + def.authArgv.join(" ") + "`; SAM stored only a route marker in the engine connection store, no credentials)");
+  recordActivity(root, "owner", "engine-connected", engineConnectedLedgerSummary(def));
   return { connected: true, probe, saved };
 }
 
@@ -408,7 +476,7 @@ export function disconnectEngine(root: string): { disconnected: boolean; note: s
   const existing = readEngineConnection(root);
   if (!deleteEngineConnection(root)) return { disconnected: false, note: "No engine connection is recorded on this install; nothing was removed." };
   const label = existing ? engineProviderDef(existing.provider).label : "Engine";
-  recordActivity(root, "owner", "engine-disconnected", label + " engine connection marker removed (CLI reuse route disconnected; the CLI's own login was not touched)");
+  recordActivity(root, "owner", "engine-disconnected", engineDisconnectedLedgerSummary(label));
   return { disconnected: true, note: "SAM's route marker is removed. The provider CLI's own login on this machine is untouched - SAM never held it." };
 }
 

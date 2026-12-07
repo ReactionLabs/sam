@@ -55,7 +55,10 @@ import { readPromptAudit } from "./prompt-audit.js";
 import { readContextAudit } from "./context-audit.js";
 import { readLoopAudit } from "./loop-audit.js";
 import { readEvalBattery } from "./eval-battery.js";
+import { answerJudgeSummary, type AnswerJudgeSummary } from "./answer-judge.js";
 import { vaultStatus } from "./vault.js";
+import { listBackups } from "./backup.js";
+import { missionStatusFromPayload, type MissionDoctorInput } from "./mission-status.js";
 import { readSelfWork, selfWorkFixViews } from "./self-work.js";
 
 // One status payload (fix-list item 3). The dashboard route /api/status
@@ -76,6 +79,11 @@ const EMPTY_DOOR_GUARD: DoorGuardStats = { probes: 0, blockedMessages: 0, rateLi
 export const dashboardBuildId = createHash("sha256").update(dashboardHtml).digest("hex").slice(0, 12);
 
 export interface StatusBuildOptions {
+  /** The live dashboard process passes a recent doctor report so
+   *  the Mission Status wall's doctor light is the real diagnosis;
+   *  a surface with no report (the CLI overview) leaves the light
+   *  amber - not run here - instead of inventing a green. */
+  doctor?: MissionDoctorInput | null;
   activity?: { actor?: string; kind?: string };
   activityLimit?: number;
   /** The live dashboard process passes its abuse-guard counters.
@@ -120,7 +128,18 @@ export function buildStatusPayload(root: string, opts: StatusBuildOptions = {}) 
   const jobs = heartbeatJobs(root);
   const people = minis(root);
   const activityLimit = opts.activityLimit ?? 30;
-  return {
+  // The open-loop counts ride the status payload for the
+  // dashboard loops panel. A misshapen stored loop dies
+  // named at the reader (loops.ts, 2026-12-04 hourly run
+  // 15:04 EST), so a corrupt row degrades the counts to zero
+  // here instead of taking the whole status payload down
+  // with it - the artifacts precedent above; the shape
+  // failure is ledgered where the read is acted on (the
+  // heartbeat tick's stage guard, recall's section guard),
+  // not by this reporting read.
+  let loops = { open: 0, due: 0 };
+  try { loops = { open: openLoopCount(root), due: dueLoops(root).length }; } catch { /* graded at the reader, ledgered by the tick / recall guards */ }
+  const payload = {
     ok: true,
     buildId: dashboardBuildId,
     at: new Date().toISOString(),
@@ -161,6 +180,30 @@ export function buildStatusPayload(root: string, opts: StatusBuildOptions = {}) 
     models: modelRoutingTable(),
     usage: usageSummary(root),
     usageToday: usageToday(root),
+    // Security & readiness (Dip ruling 2026-11-15): the controls
+    // Sam already has, stated from the stores themselves - vault
+    // metadata only (names and purposes, never a value) and the
+    // backup shelf (the workspace's backup folder, or one beside
+    // it). A dead
+    // store degrades its row to absent instead of taking the
+    // payload down; the panel reads "not found" as itself.
+    readiness: (() => {
+      let vault: { held: number; names: string[] } = { held: 0, names: [] };
+      try { const vs = vaultStatus(root); vault = { held: vs.credentials.length, names: vs.credentials.map(c => c.name) }; } catch { /* ledgered in the vault */ }
+      let backups: { count: number; newest: { archive: string; created_at: string; bytes: number } | null } = { count: 0, newest: null };
+      try {
+        // The shelf the operator actually keeps: the workspace's own
+        // backup folder first, then a backups folder beside the
+        // workspace (the box layout: home and backups as siblings
+        // under one root). An empty first shelf never masks real
+        // archives sitting in the second.
+        let shelf = listBackups(join(root, "backups"));
+        if (!shelf.length) { try { shelf = listBackups(join(root, "..", "backups")); } catch { /* no sibling shelf */ } }
+        const newest = shelf.length ? shelf[shelf.length - 1] : null;
+        backups = { count: shelf.length, newest: newest ? { archive: newest.archive, created_at: newest.created_at, bytes: newest.bytes } : null };
+      } catch { /* no shelf readable: the row says so */ }
+      return { vault, backups };
+    })(),
     drafts: listDrafts(root).slice(-20),
     artifacts,
     contacts: listContacts(root),
@@ -183,6 +226,13 @@ export function buildStatusPayload(root: string, opts: StatusBuildOptions = {}) 
     contextAudit: readContextAudit(root),
     loopAudit: readLoopAudit(root),
     evalBattery: readEvalBattery(root),
+    // The Q2 judge summary rides the status payload for the
+    // dashboard Activity surface. The store ledgers its own
+    // answer-judge-failed line before throwing, so a dead
+    // ledger degrades this key to the empty summary instead of
+    // taking the whole status payload down (the artifacts
+    // precedent above).
+    answerJudge: (() => { try { return answerJudgeSummary(root); } catch { const empty: AnswerJudgeSummary = { judged: 0, malformed: 0, meanOverall: null, byDimension: { answered: null, grounded: null, noInventedFacts: null, rightLength: null }, weakestDimension: null, verdicts: { strong: 0, mixed: 0, weak: 0 }, lastAt: null, latest: null }; return empty; } })(),
     vault: vaultStatus(root),
     selfWork: readSelfWork(root),
     selfWorkFixes: selfWorkFixViews(root),
@@ -202,7 +252,16 @@ export function buildStatusPayload(root: string, opts: StatusBuildOptions = {}) 
     goldfish: (() => { const g = goldfishStatus(root); return { state: g.state, verdict: g.latest?.verdict ?? null, uncoveredChanges: g.uncoveredChanges }; })(),
     sessionCaps: (() => { const caps = sessionCaps(); return { maxTurns: caps.maxTurns, maxTokens: caps.maxTokens, cappedToday: sessionUsageToday(root).filter(s => s.capped).map(s => s.chatId) }; })(),
     rateLimit: rateLimitStatus(root),
-    loops: { open: openLoopCount(root), due: dueLoops(root).length },
+    loops,
     deliveries: (() => { const recent = readDeliveryLedger(root, 500); return { delivered: recent.filter(e => e.deliver).length, suppressed: recent.filter(e => !e.deliver).length }; })(),
   };
+  // The Claudia Mission Status wall (Dip ruling 2026-11-19):
+  // derived in mission-status.ts from this same payload, so the
+  // wall can never disagree with the panels below it. The doctor
+  // light rides opts.doctor - the dashboard passes its cached
+  // real report, the CLI overview passes none and reads amber.
+  const chatModel = (payload.auth?.routes ?? []).find(r => r.route === "chat")?.model ?? null;
+  const modelUsage = chatModel ? (() => { const u = usageSummary(root, { model: chatModel }); return { calls: u.calls, lastAt: u.lastAt }; })() : null;
+  const missionStatus = missionStatusFromPayload({ ...(payload as Parameters<typeof missionStatusFromPayload>[0]), modelUsage }, { doctor: opts.doctor ?? null });
+  return { ...payload, missionStatus };
 }

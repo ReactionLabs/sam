@@ -1,6 +1,7 @@
 import { MemoryStore } from "./memory.js";
 import type { Message } from "./model-conversation.js";
 import { executeWorkspaceTool } from "./workspace-tools.js";
+import { errorReason } from "./error-reason.js";
 
 export interface ToolCall {
   id: string;
@@ -25,25 +26,82 @@ export const MEMORY_SEARCH_TOOL = {
   }
 } as const;
 
+/** The error text a failed memory-tool dispatch returns
+ * (census sprint 2026-11-17): the dispatch catch took
+ * error.message alone, discarding error.cause, so the model
+ * saw a wrapper with no diagnosis. Now it composes through
+ * errorReason (the 04:04 bridge seam): causeless errors keep
+ * their plain message, a non-Error keeps the "Tool failed"
+ * label, bot-token segments are redacted, and no record
+ * content ever enters the text. */
+export function memoryToolFailureError(error: unknown): string {
+  return error instanceof Error ? errorReason(error) : "Tool failed";
+}
+
+/** A tool completion arrived but failed validation - the
+ * tool path's sibling of the connector path's
+ * MalformedToolCallError (openai-compatible.ts). The class
+ * lives here, beside the validator that throws it, because
+ * openai-compatible already imports this module and the
+ * reverse would cycle. The message stays the historical
+ * plain text; `detail` names WHICH check failed and the
+ * sizes involved - never any argument or response
+ * content - so the rejection is ledgerable through
+ * onMalformedCompletion and the class is countable
+ * instead of a bare line in a turn-failed entry. Before
+ * this class existed (gap found 2026-12-02, hourly run
+ * 18:04 EST) every rejection below was a plain Error, so
+ * completeToolTurn's malformed retry class could not see
+ * them and one misshapen completion killed a team run or
+ * a memory-tool turn on the first attempt. Since the
+ * 2026-12-02 21:04 run, toolTurnOnce's unparseable-body
+ * rejection in openai-compatible.ts throws this class
+ * too (the parse sits one step before this validator,
+ * in the module that already imports this one), so every
+ * payload-shape rejection on the tool path speaks the
+ * one typed vocabulary. */
+export class MalformedToolTurnError extends Error {
+  readonly detail: string;
+  constructor(message: string, detail: string) {
+    super(message);
+    this.name = "MalformedToolTurnError";
+    this.detail = detail;
+  }
+}
+
 export function validateToolTurn(value: unknown, workspaceTools = false): ToolTurn {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid model tool response");
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new MalformedToolTurnError("Invalid model tool response", "the completion message was " + (Array.isArray(value) ? "an array" : value === null ? "null" : typeof value));
   const item = value as Record<string, unknown>;
   const content = item.content;
-  if (content !== null && content !== undefined && typeof content !== "string") throw new Error("Invalid tool response content");
-  if (typeof content === "string" && content.length > 100_000) throw new Error("Tool response content too long");
+  if (content !== null && content !== undefined && typeof content !== "string")
+    throw new MalformedToolTurnError("Invalid tool response content", "content was " + (Array.isArray(content) ? "an array" : typeof content) + ", not a string");
+  if (typeof content === "string" && content.length > 100_000)
+    throw new MalformedToolTurnError("Tool response content too long", "content ran " + content.length + " chars, over the cap of 100000");
   if (item.tool_calls === undefined || (Array.isArray(item.tool_calls) && item.tool_calls.length === 0)) {
     if (typeof content !== "string" || !content.trim()) throw new Error("Empty model response");
     return { content };
   }
-  if (!Array.isArray(item.tool_calls) || item.tool_calls.length > 3) throw new Error("At most three read-only tool calls are permitted");
+  if (!Array.isArray(item.tool_calls) || item.tool_calls.length > 3)
+    throw new MalformedToolTurnError("At most three read-only tool calls are permitted",
+      Array.isArray(item.tool_calls) ? item.tool_calls.length + " tool calls in one completion, over the cap of 3" : "tool_calls was not an array");
   const calls = item.tool_calls as ToolCall[];
   const ids = new Set<string>();
   for (const call of calls) {
-    if (!call || call.type !== "function" || typeof call.id !== "string" ||
-        !/^[a-zA-Z0-9_-]{1,100}$/.test(call.id) || ids.has(call.id) ||
-        !(call.function?.name === "memory_search" || (workspaceTools && ["list_directory","read_file","search_files","list_skills","read_skill"].includes(call.function?.name))) ||
-        typeof call.function.arguments !== "string" || call.function.arguments.length > 1000)
-      throw new Error("Unsupported or malformed tool call");
+    if (!call || typeof call !== "object")
+      throw new MalformedToolTurnError("Unsupported or malformed tool call", "a tool call was not an object");
+    if (call.type !== "function")
+      throw new MalformedToolTurnError("Unsupported or malformed tool call", "a tool call type was not \"function\"");
+    if (typeof call.id !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(call.id))
+      throw new MalformedToolTurnError("Unsupported or malformed tool call", "a tool call id was not a 1-100 char identifier");
+    if (ids.has(call.id))
+      throw new MalformedToolTurnError("Unsupported or malformed tool call", "tool call id " + call.id + " appeared twice in one completion");
+    if (!(call.function?.name === "memory_search" || (workspaceTools && ["list_directory","read_file","search_files","list_skills","read_skill"].includes(call.function?.name))))
+      throw new MalformedToolTurnError("Unsupported or malformed tool call", "tool call " + call.id + " named a tool this turn does not offer");
+    if (typeof call.function.arguments !== "string")
+      throw new MalformedToolTurnError("Unsupported or malformed tool call", "tool call " + call.id + " arguments were not a string");
+    if (call.function.arguments.length > 1000)
+      throw new MalformedToolTurnError("Unsupported or malformed tool call", "tool call " + call.id + " arguments ran " + call.function.arguments.length + " chars, over the cap of 1000");
     ids.add(call.id);
   }
   return { content: typeof content === "string" ? content : null, tool_calls: calls };
@@ -110,7 +168,7 @@ export async function runMemoryToolTurn(
         onAudit?.({ tool: call.function.name, status: "completed", detail: call.id });
       } catch (error) {
         onAudit?.({ tool: call.function.name, status: "failed", detail: call.id });
-        result = JSON.stringify({ error: error instanceof Error ? error.message : "Tool failed" });
+        result = JSON.stringify({ error: memoryToolFailureError(error) });
       }
       conversation.push({ role: "tool", tool_call_id: call.id, content: result });
     }

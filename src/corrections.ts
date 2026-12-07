@@ -1,6 +1,8 @@
 import { listActions, proposeAction, type ActionProposal } from "./actions.js";
+import { ChatStore } from "./chats.js";
 import { PreferenceStore, type PreferenceKind } from "./preferences.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
+import { errorReason } from "./error-reason.js";
 
 // Corrections (program P6): when the owner corrects SAM - "don't call it a
 // mini", "stop doing Y", "use X instead of Y" - the correction must not wash
@@ -76,6 +78,33 @@ export function detectCorrection(text: string): Correction | null {
   return null;
 }
 function normStatement(s: string): string { return s.trim().toLowerCase().replace(/[.!]+$/, "").replace(/\s+/g, " "); }
+function normalizeCorrectionProfileName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+// The ONE source carrying the profile refusal for the
+// correction door: a correction binds by profile name, and
+// on approval the executor saves standing law at that
+// profile's scope - law injection only ever consults "sam"
+// and real profile scopes, so a correction proposed under
+// a name that is no profile becomes law for nobody and
+// governs nothing, silently. The CLI corrections check
+// door throws this text before detecting or proposing
+// anything. proposeCorrection itself stays permissive by
+// design (a profile removed after a correction names it
+// keeps its stored actor, and the live turn, consolidation,
+// and the eval battery name their actor by construction
+// from the speaking chat or the job's profile), so it is
+// NOT gated here.
+export function correctionProfileBlocker(root: string, profile: string): string | null {
+  const db = new ChatStore(root);
+  let names: string[];
+  try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+  if (names.includes(profile)) return null;
+  const target = normalizeCorrectionProfileName(profile ?? "");
+  const matches = target ? names.filter(n => normalizeCorrectionProfileName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown profile \"" + profile + "\" in correction detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
 // Route one detected correction into the P1 gate. Deduped twice over: an
 // identical pending law proposal for the same profile is returned as-is
 // (created:false), and a correction that is already standing law proposes
@@ -95,8 +124,63 @@ export function proposeCorrection(root: string, input: { actor: string; chatId?:
     title: ("Correction: " + found.statement).slice(0, 200),
     detail: found.statement, chatId: input.chatId ?? null,
   });
-  recordActivity(root, input.actor, "correction", "Correction proposed as law: " + found.statement);
+  recordActivity(root, input.actor, "correction", correctionLedgerSummary(found.statement));
   return { proposal, created: true };
+}
+// The ONE writer for the correction ledger line: the
+// proposeCorrection seam above ledgers exactly this shape
+// when a detected correction is proposed as law through the
+// P1 gate, so the writer and the scorecard's parser below can
+// never drift.
+export function correctionLedgerSummary(statement: string): string {
+  return "Correction proposed as law: " + statement;
+}
+// The correction scorecard (2026-11-19, the measured-proof
+// series): owner corrections have ledgered as "correction"
+// lines in the one fixed shape above since P6 landed, but the
+// class was never folded, so how often the owner has had to
+// correct SAM - and whether the same rule needed proposing
+// twice - was invisible in aggregate. Every correction line
+// is by construction a behaviour the owner had to correct, so
+// the verdict is attention when any line exists or any line
+// is unparseable, else clear. This text folds the whole
+// ledger's correction lines to counts only, on ONE line: the
+// proposed count, the distinct-rule count, and the total. The
+// distinct count rides each line's statement internally
+// (normalized exactly as the gate dedupes) and surfaces as a
+// number only: no stamp, no actor, and never the statement
+// itself enters the text - the statement is the owner's own
+// words as law-to-be. A summary matching no fixed shape
+// counts toward the total and the unparseable count only,
+// and is never printed. A pure read: it creates nothing,
+// spends no model call, and proposes nothing - the ledger
+// and the gate seam are untouched. (Statements are capped at
+// 200 chars by the detector, so a written line never reaches
+// the ledger's 300-char summary cap and no capped shape
+// exists for this class.)
+export function parseCorrectionSummary(summary: string): { statement: string } | null {
+  const m = /^Correction proposed as law: (\S.*)$/.exec(summary);
+  if (!m) return null;
+  const statement = m[1].trim();
+  if (!statement) return null;
+  return { statement };
+}
+export function correctionScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "correction" });
+  const distinct = new Set<string>();
+  let unparseable = 0;
+  for (const line of lines) {
+    const parsed = parseCorrectionSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    distinct.add(normStatement(parsed.statement));
+  }
+  const parts: string[] = [];
+  parts.push("Corrections: " + (lines.length > 0 ? "attention" : "clear"));
+  parts.push(String(lines.length - unparseable) + " proposed");
+  parts.push(String(distinct.size) + " distinct rules");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 // Correction routing failure visibility (hourly run 2026-11-14):
 // the LIVE TURN's correction catch was bare - proposeCorrection
@@ -123,9 +207,72 @@ export function correctionFailureSummary(actor: string, reason: string): string 
   const clean = reason.replace(/\s+/g, " ").trim() || "unknown error";
   return ("Correction propose failed for " + actor + ": " + clean).slice(0, 200);
 }
+/**
+ * The reason a correction-failed line carries (census sprint
+ * 2026-11-17): recordCorrectionFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function correctionFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
 export function recordCorrectionFailure(root: string, actor: string, error: unknown): void {
-  const reason = error instanceof Error ? error.message : String(error);
+  const reason = correctionFailureReason(error);
   recordActivity(root, actor, "correction-failed", correctionFailureSummary(actor, reason));
+}
+// The correction failed history scorecard (2026-11-23, the
+// measured-proof series): the live turn's correction routing
+// ledgers every failed routing as a "correction-failed" line
+// through the ONE writer above (correctionFailureSummary, one
+// fixed shape: "Correction propose failed for <actor>:
+// <reason>", the one fixed phase propose, capped 200), ridden
+// by recordCorrectionFailure from the ONE seam
+// tryRouteCorrection - but the class was never folded, so how
+// often an owner's correction died at the routing (the turn
+// continued without following it and without acknowledging a
+// proposal, the P6 contract failing in the turn where it
+// mattered) was invisible in aggregate. The correction
+// scorecard folds only the successful proposed-law lines,
+// never these failure lines. The parser learns only the
+// writer's fixed shape: the fixed propose head, a single-token
+// actor, and a non-empty reason; the actor is consumed for the
+// distinct count and never printed, and the reason is consumed
+// and never printed. A line from any other kind never parses.
+// The fold is counts only: no stamp, no actor, no reason, no
+// verbatim summary, and never the owner's message text or the
+// correction statement (neither ever enters the writer's line
+// either). A pure read: it creates nothing, spends no model
+// call, and routes nothing - the routing seam is untouched.
+export function parseCorrectionFailedSummary(summary: string): { actor: string } | null {
+  const m = /^Correction propose failed for (\S+): ([\s\S]+)$/.exec(summary);
+  if (!m) return null;
+  const actor = m[1] ?? "";
+  const reason = m[2] ?? "";
+  if (!actor || !reason.trim()) return null;
+  return { actor };
+}
+
+export function correctionFailedHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "correction-failed" });
+  let failed = 0;
+  let unparseable = 0;
+  const actors = new Set<string>();
+  for (const line of lines) {
+    const parsed = parseCorrectionFailedSummary(line.summary);
+    if (parsed) { failed += 1; actors.add(parsed.actor); continue; }
+    unparseable += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Correction failed history: " + (failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(failed) + " failed");
+  parts.push(String(actors.size) + " distinct actors");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 export function tryRouteCorrection(root: string, input: { actor: string; chatId?: string | null; text: string }): { proposal: ActionProposal; created: boolean } | null {
   try { return proposeCorrection(root, input); }

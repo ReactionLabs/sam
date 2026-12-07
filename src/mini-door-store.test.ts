@@ -25,10 +25,15 @@ test("mini-doors store: a legacy mini-doors.json imports in order, fields intact
   try {
     mkdirSync(join(root, ".sam"), { recursive: true });
     const keyA = "a".repeat(64), keyB = "b".repeat(64);
+    // The expiry stamps must stay ahead of the REAL clock:
+    // doorForKey resolves live (no injected now), so the
+    // original 2026-12-01/02 stamps time-bombed the moment
+    // the calendar passed them (first red run 2026-12-01
+    // 00:12 UTC, hourly run 19:04 EST).
     const legacy = {
       doors: [
-        { mini: "alex", keyHash: hashOf(keyA), enabled: true, created_at: "2026-11-01T00:00:00.000Z", expires_at: "2026-12-01T00:00:00.000Z", keyVersion: 2, homeLink: false, mode: "owner" },
-        { mini: "dip", keyHash: hashOf(keyB), enabled: true, created_at: "2026-11-02T00:00:00.000Z", expires_at: "2026-12-02T00:00:00.000Z", keyVersion: 2, mode: "visitor" },
+        { mini: "alex", keyHash: hashOf(keyA), enabled: true, created_at: "2026-11-01T00:00:00.000Z", expires_at: "2027-12-01T00:00:00.000Z", keyVersion: 2, homeLink: false, mode: "owner" },
+        { mini: "dip", keyHash: hashOf(keyB), enabled: true, created_at: "2026-11-02T00:00:00.000Z", expires_at: "2027-12-02T00:00:00.000Z", keyVersion: 2, mode: "visitor" },
       ],
       sessions: [
         { mini: "alex", session: "session-1234567890", chatId: "chat-1", updated_at: "2026-11-03T00:00:00.000Z" },

@@ -5,7 +5,8 @@ import { openDatabase } from "./sqlite.js";
 import { channels, type Channel } from "./channels.js";
 import { pairingAttemptCode, redeemPairingCode } from "./pairing.js";
 import { resolveBindingProfile } from "./bindings.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
+import { errorReason } from "./error-reason.js";
 import type { MessageSource } from "./message-provenance.js";
 
 // Telegram bridge: long-polls the bot API (no public webhook needed, so it works
@@ -94,22 +95,93 @@ function rowToBridgeState(data:string):BridgeState|null{
 function bridgeStoreExists(root:string):boolean{
  return existsSync(stateDbFile(root))||existsSync(statePath(root));
 }
+// Telegram state store failure visibility (hourly run
+// 2026-11-15 14:04 EST): this store is the bridge's one row -
+// the poll offset, the telegram-chat -> SAM-chat map, and the
+// pairing candidate - and every touch was unguarded.
+// loadBridgeState rides runTelegramBridge's first load
+// (uncaught: a dead store kills the bridge at its first line
+// on start), the heartbeat tick's deliverToChannel
+// (unguarded), and channelForChat, which folds every failure
+// to null by design - so a dead store silently stripped a
+// heartbeat proposal's inherited delivery channel and every
+// loop's channel leg, dressed as a chat that lives on no
+// channel. Now the store owns its touches (the code-store
+// precedent, helpers here because this module already imports
+// the ledger and is its own leaf for this seam): a failed
+// open/read/write ledgers ONE telegram-state-failed line
+// (phase read for the read door, phase write for the write
+// door; actor sam; the verbatim reason collapsed and capped;
+// never any state content - chat ids and the pairing
+// candidate's identity are the owner's data) and rethrows
+// exactly, tagged so a catching caller records nothing more
+// for the same touch. channelForChat still folds to null
+// exactly as before, now countable. An absent store still
+// reads as the empty bridge state with no line and creates
+// nothing, and a torn row payload still parses forgiving to
+// the empty state - only the store touch is guarded.
+export type TelegramStateStorePhase = "read" | "write";
+
+export function telegramStateStoreFailureSummary(phase: TelegramStateStorePhase, reason: string): string {
+  const clean = reason.replace(/\s+/g, " ").trim() || "unknown error";
+  return ("Telegram state store " + phase + " failed: " + clean).slice(0, 200);
+}
+
+/**
+ * The reason a telegram-state-failed line carries (census sprint
+ * 2026-11-17): recordTelegramStateStoreFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function telegramStateStoreFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
+export function recordTelegramStateStoreFailure(root: string, phase: TelegramStateStorePhase, error: unknown): void {
+  const reason = telegramStateStoreFailureReason(error);
+  recordActivity(root, "sam", "telegram-state-failed", telegramStateStoreFailureSummary(phase, reason));
+}
+
+function tagTelegramStateStoreLedgered(error: unknown): void {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    (error as { telegramStateStoreLedgered?: boolean }).telegramStateStoreLedgered = true;
+  }
+}
+
+export function isTelegramStateStoreLedgered(error: unknown): boolean {
+  return error !== null && (typeof error === "object" || typeof error === "function")
+    && (error as { telegramStateStoreLedgered?: boolean }).telegramStateStoreLedgered === true;
+}
+
+function failTelegramStateStore(root: string, phase: TelegramStateStorePhase, error: unknown): never {
+  if (!isTelegramStateStoreLedgered(error)) recordTelegramStateStoreFailure(root, phase, error);
+  tagTelegramStateStoreLedgered(error);
+  throw error;
+}
+
 // The store's read door: the full bridge state through the store's
 // own shape, or the empty state when none has ever been persisted -
 // and a read on an install with no store at all creates nothing.
 export function loadBridgeState(root:string):BridgeState{
  if(!bridgeStoreExists(root))return {offset:0,chats:{}};
- const db=openBridgeStore(root);
+ let db:Database.Database;
+ try{db=openBridgeStore(root);}catch(error){failTelegramStateStore(root,"read",error);}
  try{
-  const row=db.prepare("SELECT data FROM telegram_state WHERE id = 1").get() as {data:string}|undefined;
+  const row=db!.prepare("SELECT data FROM telegram_state WHERE id = 1").get() as {data:string}|undefined;
   return row?(rowToBridgeState(row.data)??{offset:0,chats:{}}):{offset:0,chats:{}};
- }finally{db.close();}
+ }catch(error){failTelegramStateStore(root,"read",error);}
+ finally{db!.close();}
 }
 export function saveBridgeState(root:string,state:BridgeState){
- const db=openBridgeStore(root);
+ let db:Database.Database;
+ try{db=openBridgeStore(root);}catch(error){failTelegramStateStore(root,"write",error);}
  try{
-  db.prepare("INSERT INTO telegram_state (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data").run(JSON.stringify(state));
- }finally{db.close();}
+  db!.prepare("INSERT INTO telegram_state (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data").run(JSON.stringify(state));
+ }catch(error){failTelegramStateStore(root,"write",error);}
+ finally{db!.close();}
 }
 // The channel a SAM chat lives on, if any: a chat id found in the
 // Telegram bridge state belongs to that bridge's telegram channel.
@@ -177,20 +249,98 @@ export async function handleTelegramUpdate(deps:{channel:Channel;sam:SamClient;s
  if(!reply.trim())return;
  for(const part of chunkText(reply))await deps.send(msg.chat.id,part);
 }
+/** One getUpdates entry graded on the fields the bridge keys
+ *  on (see getUpdates): a plain object whose update_id is a
+ *  non-negative safe integer, and whose message, when present
+ *  and non-null, is a plain object with a plain-object chat
+ *  carrying a safe-integer id, a plain-object from (when
+ *  present and non-null) whose id / username / first_name are
+ *  graded when present and non-null, and a string text when
+ *  present and non-null. Fields the bridge never keys on are
+ *  ungraded by design. */
+function validTelegramUpdate(u:Record<string,unknown>):boolean{
+ const plain=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==="object"&&!Array.isArray(v);
+ if(!Number.isSafeInteger(u.update_id)||(u.update_id as number)<0)return false;
+ const msg=u.message;
+ if(msg===undefined||msg===null)return true;
+ if(!plain(msg))return false;
+ if(!plain(msg.chat)||!Number.isSafeInteger(msg.chat.id))return false;
+ const from=msg.from;
+ if(from!==undefined&&from!==null){
+  if(!plain(from))return false;
+  if(from.id!==undefined&&from.id!==null&&!Number.isSafeInteger(from.id))return false;
+  if(from.username!==undefined&&from.username!==null&&typeof from.username!=="string")return false;
+  if(from.first_name!==undefined&&from.first_name!==null&&typeof from.first_name!=="string")return false;
+ }
+ if(msg.text!==undefined&&msg.text!==null&&typeof msg.text!=="string")return false;
+ return true;
+}
 export class TelegramApi {
  constructor(private token:string,private fetchFn:typeof fetch=fetch){}
  private async call(method:string,params:Record<string,unknown>):Promise<unknown>{
   const response=await this.fetchFn("https://api.telegram.org/bot"+this.token+"/"+method,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(params)});
   if(!response.ok)throw Error("Telegram request failed (HTTP "+response.status+")");
-  const data:unknown=await response.json();
-  if(!data||typeof data!=="object"||!(data as {ok?:unknown}).ok)throw Error("Telegram API error");
+  // Grade what the parse hands back (hourly run 2026-12-03 11:04 EST):
+  // response.json() threw a raw SyntaxError echoing the body bytes on a
+  // non-JSON body, and an ok:true body with no result resolved as a
+  // successful call - an undelivered sendMessage read as sent. A genuine
+  // ok:false payload keeps the standing "Telegram API error".
+  let data:unknown;
+  try{data=await response.json();}catch{throw Error("Telegram returned a response that was not valid JSON");}
+  if(!data||typeof data!=="object"||Array.isArray(data))throw Error("Telegram returned an invalid response");
+  // The ok flag itself is graded too (hourly run 2026-12-04
+  // 06:04 EST): the 11:04 grading stopped at result presence
+  // and the verdict below read ok by truthiness alone, so an
+  // ok carried as the string "false" resolved getUpdates as
+  // an honest empty poll and sendMessage as a delivered send,
+  // and a numeric or object ok resolved both doors as
+  // success - a payload Telegram never boolean-marked read
+  // as its success verdict. A present, non-null ok must be
+  // a boolean under the standing named error (no payload
+  // bytes), checked before the API-error line so a boolean
+  // false keeps that line; absent or null ok keep their
+  // standing read (falsy, the API error below).
+  const okValue=(data as {ok?:unknown}).ok;
+  if(okValue!==undefined&&okValue!==null&&typeof okValue!=="boolean")throw Error("Telegram returned an invalid response");
+  if(!okValue)throw Error("Telegram API error");
+  if(!("result" in data))throw Error("Telegram returned an invalid response");
   return (data as {result:unknown}).result;
  }
  async getUpdates(offset:number,timeoutSec:number):Promise<TelegramUpdate[]>{
   const result=await this.call("getUpdates",{offset,timeout:timeoutSec,allowed_updates:["message"]});
-  return Array.isArray(result)?result as TelegramUpdate[]:[];
+  // A non-array result is a failed poll, never an honest empty one.
+  if(!Array.isArray(result)||result.some(u=>!u||typeof u!=="object"||Array.isArray(u)))throw Error("Telegram returned an invalid response");
+  // Grade the entry fields the bridge keys on (hourly run
+  // 2026-12-04 01:04 EST): the envelope grading above stopped
+  // at plain-object entries, while handleTelegramUpdate and
+  // the poll loop key verdicts on the fields inside - the
+  // offset advances by update_id + 1 (a string "7" advanced
+  // it to "71" by concatenation, a missing one poisoned it
+  // to NaN, a fractional one set 8.9), the owner check
+  // compares from.id against the numeric ownerIds (a string
+  // "111" read the owner as a stranger), and the chat map
+  // and every reply key on chat.id (a string id keyed both).
+  // Every field the bridge keys on is graded here under the
+  // standing named error, no payload bytes: update_id a
+  // non-negative safe integer; a present message a plain
+  // object whose chat is a plain object with a safe-integer
+  // id (negative allowed - group chats); a present from a
+  // plain object whose id, when present, is a safe integer
+  // and whose username / first_name, when present, are
+  // strings; a present text a string. Absent message / from
+  // / from.id / text keep their standing reads (a
+  // message-less update only advances the offset; an absent
+  // sender is the standing stranger / pairing shape). A
+  // misshapen poll dies named and the poll loop ledgers it
+  // as a bridge poll failure with backoff, instead of
+  // folding the bad fields into the bridge state.
+  if(result.some(u=>!validTelegramUpdate(u)))throw Error("Telegram returned an invalid response");
+  return result as TelegramUpdate[];
  }
- async sendMessage(chatId:number,text:string):Promise<void>{await this.call("sendMessage",{chat_id:chatId,text});}
+ async sendMessage(chatId:number,text:string):Promise<void>{
+  const result=await this.call("sendMessage",{chat_id:chatId,text});
+  if(!result||typeof result!=="object"||Array.isArray(result))throw Error("Telegram returned an invalid response");
+ }
 }
 // SAM dashboard client for the bridge. The dashboard token rotates on every
 // dashboard restart, so the bridge discovers it through a provider: an explicit
@@ -199,23 +349,82 @@ export class TelegramApi {
 // owner-only; a stable service credential is the future replacement for this seam.
 export class DashboardSamClient implements SamClient {
  constructor(private baseUrl:string,private token:()=>string,private fetchFn:typeof fetch=fetch,private source:MessageSource="api"){}
- private async api(path:string,init?:RequestInit):Promise<unknown>{
+ private async api(path:string,init?:RequestInit):Promise<Record<string,unknown>>{
   const response=await this.fetchFn(this.baseUrl+"/api/"+this.token()+path,{...init,headers:{"Content-Type":"application/json","X-SAM-Request":"dashboard",...(init?.headers??{})}});
   if(!response.ok)throw Error("SAM dashboard request failed (HTTP "+response.status+")");
-  return response.json();
+  // Grade what the parse hands back (hourly run 2026-12-03 11:04 EST):
+  // a non-JSON body threw a raw SyntaxError echoing the body, a JSON
+  // null body threw a raw TypeError in the callers, and a JSON array
+  // body resolved in postMessage as "No response." - a misshapen
+  // payload read as a SAM that said nothing.
+  let data:unknown;
+  try{data=await response.json();}catch{throw Error("SAM dashboard returned a response that was not valid JSON");}
+  if(!data||typeof data!=="object"||Array.isArray(data))throw Error("SAM dashboard returned an invalid response");
+  return data as Record<string,unknown>;
  }
  async ensureChat(title:string,profile:string):Promise<string>{
   // Reuse an existing chat with this title + profile when one exists (e.g. after
   // bridge state loss), instead of piling up duplicate SAM chats.
+  // Grade the status payload (hourly run 2026-12-03 13:04 EST): the
+  // reuse read rode an Array.isArray guard behind a catch-all, so a
+  // non-JSON, null, or array status body, a non-array chats field,
+  // and a status with no chats field all folded to an empty list and
+  // resolved by creating a duplicate - a misshapen status read as
+  // "no existing chat", the pile-up this method exists to prevent -
+  // and a matching entry with a missing, numeric, or empty id
+  // resolved that phantom value as the chat id. An OK status now
+  // grades under this client's standing named errors and no create
+  // is attempted for a misshapen shape; the fallthrough to create
+  // remains for availability only (the fetch throws, or the status
+  // answers not-OK), never for payload shape.
+  let status:unknown;let haveStatus=false;let invalidJson=false;
   try{
    const response=await this.fetchFn(this.baseUrl+"/api/status/"+this.token());
    if(response.ok){
-    const status=await response.json() as {chats?:Array<{id:string;title:string;agent_name?:string|null}>};
-    const found=(status.chats??[]).find(c=>c.title===title&&(c.agent_name??null)===(profile==="sam"?null:profile));
-    if(found)return found.id;
+    try{status=await response.json();haveStatus=true;}catch{invalidJson=true;}
    }
   }catch{/* fall through to create */}
-  const created=await this.api("/chats",{method:"POST",body:JSON.stringify({title,agent:profile==="sam"?undefined:profile})}) as {id:string};
+  if(invalidJson)throw Error("SAM dashboard returned a response that was not valid JSON");
+  if(haveStatus){
+   if(!status||typeof status!=="object"||Array.isArray(status))throw Error("SAM dashboard returned an invalid response");
+   const chats=(status as {chats?:unknown}).chats;
+   if(!Array.isArray(chats)||chats.some(c=>!c||typeof c!=="object"||Array.isArray(c)))throw Error("SAM dashboard returned an invalid response");
+   // Grade the entry fields the reuse verdict keys on
+   // (hourly run 2026-12-04 05:04 EST): the 13:04 grading
+   // stopped at entry object-ness and the found entry's
+   // id, while the find below compares each entry's
+   // title and agent_name against the requested title
+   // and profile - a title carried as a number or an
+   // object, or an agent_name carried as a number, an
+   // object, or a boolean, beside an otherwise matching
+   // entry all silently failed the comparison and
+   // resolved by creating a duplicate chat, a misshapen
+   // status read as "no existing chat", the pile-up
+   // this method exists to prevent. Every entry's
+   // title, when present and non-null, must now be a
+   // string, and every entry's agent_name, when present
+   // and non-null, must be a string, else the standing
+   // named error with no create attempted. Absent or
+   // null fields keep their standing reads (an absent
+   // or null title simply cannot match; an absent
+   // agent_name reads as the core profile through the
+   // ?? null below, exactly as before).
+   const entries=chats as Array<{title?:unknown;agent_name?:unknown}>;
+   for(const entry of entries){
+    if(entry.title!==undefined&&entry.title!==null&&typeof entry.title!=="string")throw Error("SAM dashboard returned an invalid response");
+    if(entry.agent_name!==undefined&&entry.agent_name!==null&&typeof entry.agent_name!=="string")throw Error("SAM dashboard returned an invalid response");
+   }
+   const list=chats as Array<{id?:unknown;title?:unknown;agent_name?:unknown}>;
+   const found=list.find(c=>c.title===title&&(c.agent_name??null)===(profile==="sam"?null:profile));
+   if(found){
+    if(typeof found.id!=="string"||!found.id)throw Error("SAM dashboard returned an invalid response");
+    return found.id;
+   }
+  }
+  const created=await this.api("/chats",{method:"POST",body:JSON.stringify({title,agent:profile==="sam"?undefined:profile})}) as {id?:unknown};
+  // A create with no usable id is a failed create, never a phantom
+  // chat id the bridge then posts into.
+  if(typeof created.id!=="string"||!created.id)throw Error("SAM dashboard returned an invalid response");
   return created.id;
  }
  private lastReplyByChat=new Map<string,string>();
@@ -229,6 +438,46 @@ export class DashboardSamClient implements SamClient {
   // folded into a turn whose reply an earlier waiter already claimed
   // returns silence - the answer already went out once.
   const result=await this.api("/chats/"+chatId+"/messages",{method:"POST",body:JSON.stringify({content,source:this.source,wait:true})}) as {reply?:{content?:string;id?:string|null;citation?:{available?:boolean;sourceTitle?:string;sourceChatId?:string;sourceMessageId?:string}|null}};
+  // A present reply of the wrong shape (a bare string, an array) is a
+  // misshapen payload, not a SAM that said nothing: grading it here
+  // keeps it from resolving as the "No response." fallback below. A
+  // missing reply keeps that standing fallback.
+  if(result.reply!==undefined&&result.reply!==null&&(typeof result.reply!=="object"||Array.isArray(result.reply)))throw Error("SAM dashboard returned an invalid response");
+  // Grade the reply fields this door keys on (hourly run
+  // 2026-12-04 02:04 EST): the container grading above stopped
+  // at the reply's skin, while the bridge trims and chunks the
+  // returned text, keys its dedup map on reply.id, and keys the
+  // citation line on citation.available / sourceChatId /
+  // sourceMessageId / sourceTitle - a content carried as a
+  // number or object resolved as that value and would crash
+  // the caller's reply.trim() on a raw TypeError, a citation
+  // available carried as the string "false" appended the
+  // "Found in chat history" line for an unavailable citation,
+  // and a numeric sourceTitle was coerced into that line.
+  // Every field keyed on is graded here under the standing
+  // named error, no payload bytes: content, when present and
+  // non-null, a string; id, when present and non-null, a
+  // string; citation, when present and non-null, a plain
+  // object whose available, when present and non-null, is a
+  // boolean and whose sourceTitle / sourceChatId /
+  // sourceMessageId, when present and non-null, are strings.
+  // Absent or null fields keep their standing reads (absent
+  // content reads "No response.", an absent id skips dedup,
+  // an absent or unavailable citation appends no line).
+  const reply=result.reply as {content?:unknown;id?:unknown;citation?:unknown}|undefined|null;
+  if(reply){
+   if(reply.content!==undefined&&reply.content!==null&&typeof reply.content!=="string")throw Error("SAM dashboard returned an invalid response");
+   if(reply.id!==undefined&&reply.id!==null&&typeof reply.id!=="string")throw Error("SAM dashboard returned an invalid response");
+   const cit=reply.citation;
+   if(cit!==undefined&&cit!==null){
+    if(typeof cit!=="object"||Array.isArray(cit))throw Error("SAM dashboard returned an invalid response");
+    const c=cit as {available?:unknown;sourceTitle?:unknown;sourceChatId?:unknown;sourceMessageId?:unknown};
+    if(c.available!==undefined&&c.available!==null&&typeof c.available!=="boolean")throw Error("SAM dashboard returned an invalid response");
+    if(c.sourceTitle!==undefined&&c.sourceTitle!==null&&typeof c.sourceTitle!=="string")throw Error("SAM dashboard returned an invalid response");
+    if(c.sourceChatId!==undefined&&c.sourceChatId!==null&&typeof c.sourceChatId!=="string")throw Error("SAM dashboard returned an invalid response");
+    if(c.sourceMessageId!==undefined&&c.sourceMessageId!==null&&typeof c.sourceMessageId!=="string")throw Error("SAM dashboard returned an invalid response");
+   }
+  }
   const replyId=result.reply?.id??null;
   if(replyId){
    if(this.lastReplyByChat.get(chatId)===replyId)return "";
@@ -273,13 +522,18 @@ export function dashboardTokenFromLog(logPath:string):string{
 // turn, and a poison update retried forever would wedge every
 // later update behind it (the heartbeat-isolation lesson). The
 // update stays consumed; the line makes the loss countable.
+// The reason a bridge failure line carries lives in the
+// leaf module error-reason.ts (moved 2026-11-17, hourly run
+// 10:04 EST, so the activity ledger - which this module
+// imports - can compose through the same seam with no
+// import cycle) and is re-exported here so every existing
+// import from telegram.js keeps working byte-for-byte.
+export { errorReason } from "./error-reason.js";
 export function bridgeFailureSummary(channelName:string,updateId:number,error:unknown):string{
- const message=error instanceof Error?error.message:String(error);
- return "Telegram bridge failed on update "+updateId+" for channel "+channelName+": "+message;
+ return ("Telegram bridge failed on update "+updateId+" for channel "+channelName+": "+errorReason(error)).slice(0,200);
 }
 export function bridgePollFailureSummary(channelName:string,error:unknown):string{
- const message=error instanceof Error?error.message:String(error);
- return "Telegram bridge poll failed for channel "+channelName+": "+message;
+ return ("Telegram bridge poll failed for channel "+channelName+": "+errorReason(error)).slice(0,200);
 }
 export function recordBridgeFailure(root:string,channel:Channel,updateId:number,error:unknown):void{
  recordActivity(root,channel.profile,"bridge-failed",bridgeFailureSummary(channel.name,updateId,error));
@@ -287,16 +541,122 @@ export function recordBridgeFailure(root:string,channel:Channel,updateId:number,
 export function recordBridgePollFailure(root:string,channel:Channel,error:unknown):void{
  recordActivity(root,channel.profile,"bridge-poll-failed",bridgePollFailureSummary(channel.name,error));
 }
-export async function runTelegramBridge(opts:{root:string;channel:Channel;sam:SamClient;api:TelegramApi;pollTimeoutSec?:number;pollRetryDelayMs?:number;stop?:()=>boolean}):Promise<void>{
+// The bridge-poll scorecard (2026-11-18, the measured-proof
+// series): the bridge ledgers every poll failure burst as a
+// "bridge-poll-failed" line - coalesced, one line per burst,
+// the poll re-arming on the next success - and it is the
+// largest failure class in the ledger, but no daily surface
+// ever counted it, so a degrading network path to Telegram
+// was invisible except as scattered ledger lines. This text
+// folds the whole ledger's bridge-poll-failed lines to
+// counts only: the total (in bursts, the honest unit the
+// coalescing writes), and counts per fixed reason bucket
+// folded from the summary's own reason text. A reason
+// matching no shape is "other" and is never printed. No
+// stamp, no channel name, no actor, and no verbatim reason
+// enters the text, so a day no poll fails is byte-identical
+// and P3-silent, and the first new failed burst is the
+// news. A pure read: it creates nothing, spends no model
+// call, and retries nothing - the ledger and the bridge are
+// untouched, and fixing the network path stays the
+// operator's call, not this surface's.
+export type BridgePollBucket = "timeout" | "reset" | "http" | "network" | "other";
+export function bridgePollBucket(summary:string):BridgePollBucket{
+ if(/ETIMEDOUT|connect timeout|timed out|timeout/i.test(summary))return "timeout";
+ if(/ECONNRESET|ECONNREFUSED|socket hang up/i.test(summary))return "reset";
+ if(/Telegram request failed \(HTTP \d{3}\)/i.test(summary))return "http";
+ if(/fetch failed/i.test(summary))return "network";
+ return "other";
+}
+export function bridgePollScorecardText(root:string):string{
+ const lines=readActivity(root,Number.MAX_SAFE_INTEGER,{kind:"bridge-poll-failed"});
+ const buckets=new Map<BridgePollBucket,number>();
+ for(const line of lines){
+  const bucket=bridgePollBucket(line.summary);
+  buckets.set(bucket,(buckets.get(bucket)??0)+1);
+ }
+ const byBucket=[...buckets.entries()].sort((a,b)=>a[0].localeCompare(b[0]));
+ const out:string[]=[];
+ out.push("Bridge poll failures: "+(lines.length>0?"attention":"clear"));
+ out.push("Failed poll bursts: "+String(lines.length));
+ out.push("By reason: "+(byBucket.length?byBucket.map(([bucket,n])=>bucket+" "+String(n)).join(", "):"none"));
+ out.push("Note: counts only, cumulative over the activity ledger, in coalesced bursts (one line per failure burst, not per attempt) - the scorecard never retries a poll or prints a channel name or reason; a new failed burst is the news");
+ return out.join("\n");
+}
+// The bridge failed history scorecard (2026-11-22, the
+// measured-proof series): the bridge ledgers every thrown
+// update handler as a "bridge-failed" line through the ONE
+// writer bridgeFailureSummary above - the update stays
+// consumed, so the line is the only trace a lost owner
+// message leaves - but the class was never folded, so how
+// often an update died in the handler was invisible in
+// aggregate (its sibling class, bridge-poll-failed, already
+// has its poll scorecard). The parser learns only the fixed
+// shape the writer writes: a numeric update id, a non-empty
+// channel, and a non-empty reason, consumed and never
+// printed; a line from any other kind never parses. The
+// fold is counts only: no stamp, no actor, no channel name,
+// no update id, and no verbatim reason - distinct channels
+// surface as a number only. A pure read: it creates
+// nothing, retries no update, and touches no channel.
+export function parseBridgeFailedSummary(summary:string):{channel:string}|null{
+ const m=/^Telegram bridge failed on update (\d+) for channel ([\s\S]+?): ([\s\S]+)$/.exec(summary);
+ if(!m)return null;
+ const channel=m[2]??""; const reason=m[3]??"";
+ if(!channel.trim()||!reason.trim())return null;
+ return {channel};
+}
+export function bridgeFailedHistoryScorecardText(root:string):string{
+ const lines=readActivity(root,Number.MAX_SAFE_INTEGER,{kind:"bridge-failed"});
+ let failed=0; let unparseable=0; const channels=new Set<string>();
+ for(const line of lines){
+  const parsed=parseBridgeFailedSummary(line.summary);
+  if(parsed){failed+=1;channels.add(parsed.channel);continue;}
+  unparseable+=1;
+ }
+ const parts:string[]=[];
+ parts.push("Bridge failed history: "+(failed>0||unparseable>0?"attention":"clear"));
+ parts.push(String(failed)+" failed");
+ parts.push(String(channels.size)+" distinct channels");
+ parts.push(String(lines.length)+" total");
+ if(unparseable>0)parts.push(String(unparseable)+" unparseable");
+ return parts.join(", ");
+}
+// The poll retry backoff (2026-12-02, hourly run 14:04 EST):
+// the bridge used to wait a FIXED delay between failed polls,
+// forever - during a long Telegram or network outage (the
+// ledger's largest failure class: 359 coalesced bursts and
+// still accruing) it hammered a dead path every few seconds
+// for hours. The delay now doubles per consecutive failed
+// poll from the caller's base up to a cap, and the first
+// successful poll resets it to the base, so a live path is
+// polled at the standing cadence and a dead one is left
+// alone for longer and longer stretches. The ledger
+// contract is unchanged: still one bridge-poll-failed line
+// per burst, still re-armed by the next success - a burst
+// just stops being thousands of attempts. Fixing the
+// network path itself stays the operator's call.
+export const BRIDGE_POLL_MAX_RETRY_DELAY_MS=60000;
+export function bridgePollBackoffMs(consecutiveFailures:number,baseMs:number,maxMs:number):number{
+ const base=Math.max(0,baseMs);
+ const cap=Math.max(base,maxMs);
+ if(consecutiveFailures<=1||base===0)return base;
+ return Math.min(cap,base*2**(consecutiveFailures-1));
+}
+export async function runTelegramBridge(opts:{root:string;channel:Channel;sam:SamClient;api:TelegramApi;pollTimeoutSec?:number;pollRetryDelayMs?:number;pollRetryMaxDelayMs?:number;sleep?:(ms:number)=>Promise<void>;stop?:()=>boolean}):Promise<void>{
  const state=loadBridgeState(opts.root);
  const timeout=opts.pollTimeoutSec??30;
  const retryDelayMs=opts.pollRetryDelayMs??3000;
+ const retryMaxDelayMs=opts.pollRetryMaxDelayMs??BRIDGE_POLL_MAX_RETRY_DELAY_MS;
+ const sleep=opts.sleep??((ms:number)=>new Promise<void>(r=>setTimeout(r,ms)));
  let pollFailureOpen=false;
+ let consecutivePollFailures=0;
  while(!opts.stop?.()){
   let updates:TelegramUpdate[]=[];
-  try{updates=await opts.api.getUpdates(state.offset,timeout);pollFailureOpen=false;}catch(error){
+  try{updates=await opts.api.getUpdates(state.offset,timeout);pollFailureOpen=false;consecutivePollFailures=0;}catch(error){
+   consecutivePollFailures+=1;
    if(!pollFailureOpen){try{recordBridgePollFailure(opts.root,opts.channel,error);}catch{/* the ledger never breaks the bridge */}pollFailureOpen=true;}
-   await new Promise(r=>setTimeout(r,retryDelayMs));continue;
+   await sleep(bridgePollBackoffMs(consecutivePollFailures,retryDelayMs,retryMaxDelayMs));continue;
   }
   for(const update of updates){
    try{await handleTelegramUpdate({channel:opts.channel,sam:opts.sam,send:(id,text)=>opts.api.sendMessage(id,text),state,root:opts.root},update);}catch(error){/* one bad update never kills the bridge - and it is ledgered, never silent */

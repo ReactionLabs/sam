@@ -4,13 +4,14 @@ import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, 
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
 import { channels } from "./channels.js";
 import { connectors } from "./connectors.js";
 import { lineDiff, unifiedDiff } from "./line-diff.js";
 import { readFileProviders } from "./providers.js";
 import { recordChange, recordVerification } from "./verification.js";
-import { VAULT_CREDENTIAL_ENV, vaultAskpassPath, vaultCredentialForUrl } from "./vault.js";
+import { VAULT_CREDENTIAL_ENV, vaultAskpassPath, vaultCloneUseLedgerSummary, vaultCredentialForUrl } from "./vault.js";
+import { errorReason } from "./error-reason.js";
 
 /**
  * Coder hands (Phase D item 2, Dip's coder program 2026-11-09: C1 write
@@ -133,18 +134,85 @@ function codeStoreExists(root: string): boolean {
   return existsSync(configDbPath(root)) || existsSync(configPath(root));
 }
 
+// Code store failure visibility (hourly run 2026-11-15): this
+// store is the C1 fence - the one row that decides which tree
+// SAM's coder hands may write in at all - and every touch was
+// unguarded. readCodeStore rides readConfig / codeRoot into
+// every sam_code call, the coding loop, the C6 engine
+// validation, git-work, goldfish, orchestration,
+// parallel-coding, run-inspector, self-work, and the status
+// builds, and no caller folds that read - a dead .sam/code.db
+// threw raw into every one of them with the seam unnamed, and
+// which surface died depended only on which coder door was
+// touched first. Now the store owns its touches (the dashboard-config
+// precedent, the closest sibling singleton config store): a
+// failed open/read/write ledgers ONE code-store-failed line
+// (phase read for the read door, phase write for the write
+// door; actor sam; the verbatim reason collapsed and capped;
+// never any config content - the designated path is fence
+// data, not failure data) and rethrows exactly, tagged so a
+// catching caller records nothing more for the same touch. An
+// absent store still reads as no designation with no line and
+// creates nothing, and a torn row payload still parses
+// forgiving to no designation - only the store touch is
+// guarded. setCodeRoot's validation refusals run before any
+// store touch and ledger nothing.
+export type CodeStorePhase = "read" | "write";
+
+export function codeStoreFailureSummary(phase: CodeStorePhase, reason: string): string {
+  const clean = reason.replace(/\s+/g, " ").trim() || "unknown error";
+  return ("Code store " + phase + " failed: " + clean).slice(0, 200);
+}
+
+/**
+ * The reason a code-store-failed line carries (census sprint
+ * 2026-11-17): recordCodeStoreFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function codeStoreFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
+export function recordCodeStoreFailure(root: string, phase: CodeStorePhase, error: unknown): void {
+  const reason = codeStoreFailureReason(error);
+  recordActivity(root, "sam", "code-store-failed", codeStoreFailureSummary(phase, reason));
+}
+
+function tagCodeStoreLedgered(error: unknown): void {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    (error as { codeStoreLedgered?: boolean }).codeStoreLedgered = true;
+  }
+}
+
+export function isCodeStoreLedgered(error: unknown): boolean {
+  return error !== null && (typeof error === "object" || typeof error === "function")
+    && (error as { codeStoreLedgered?: boolean }).codeStoreLedgered === true;
+}
+
+function failCodeStore(root: string, phase: CodeStorePhase, error: unknown): never {
+  if (!isCodeStoreLedgered(error)) recordCodeStoreFailure(root, phase, error);
+  tagCodeStoreLedgered(error);
+  throw error;
+}
+
 /** The store's read door: the recorded designation through the
  *  store's own shape, or null when none has ever been recorded -
  *  and a read on an install with no store at all creates
  *  nothing. */
 export function readCodeStore(root: string): CodeConfig | null {
   if (!codeStoreExists(root)) return null;
-  const db = openCodeStore(root);
+  let db: Database.Database;
+  try { db = openCodeStore(root); } catch (error) { failCodeStore(root, "read", error); }
   try {
-    const row = db.prepare("SELECT data FROM code_config WHERE id = 1").get() as { data: string } | undefined;
+    const row = db!.prepare("SELECT data FROM code_config WHERE id = 1").get() as { data: string } | undefined;
     if (!row) return null;
     try { return parseCodeConfig(JSON.parse(row.data)); } catch { return null; }
-  } finally { db.close(); }
+  } catch (error) { failCodeStore(root, "read", error); }
+  finally { db!.close(); }
 }
 
 function readConfig(root: string): CodeConfig {
@@ -152,10 +220,12 @@ function readConfig(root: string): CodeConfig {
 }
 
 function writeConfig(root: string, cfg: CodeConfig): void {
-  const db = openCodeStore(root);
+  let db: Database.Database;
+  try { db = openCodeStore(root); } catch (error) { failCodeStore(root, "write", error); }
   try {
-    db.prepare("INSERT INTO code_config (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data").run(JSON.stringify(cfg));
-  } finally { db.close(); }
+    db!.prepare("INSERT INTO code_config (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data").run(JSON.stringify(cfg));
+  } catch (error) { failCodeStore(root, "write", error); }
+  finally { db!.close(); }
 }
 
 /** The designated code root (absolute, realpath'd), or null when the
@@ -170,6 +240,30 @@ export function codeRoot(root: string): string | null {
   } catch { return null; }
 }
 
+/** Whether a confined path already exists inside the designated
+ *  code root. Rides the same targetPath confinement as a read, so
+ *  a path that escapes, is protected, or is missing reads as false.
+ *  The turn-economy guard (loop-guards.ts) uses it to tell a write
+ *  that CREATES a file from one that replaces project content. */
+export function codeFileExists(root: string, rel: string): boolean {
+  const base = codeRoot(root);
+  if (!base || typeof rel !== "string" || !rel) return false;
+  try { return existsSync(targetPath(base, rel, false)); } catch { return false; }
+}
+
+// The ONE writers for the code-root activity lines, so the
+// config-acts scorecard's parser can never drift from the
+// seams it counts. Their shapes are byte-identical to what
+// setCodeRoot / clearCodeRoot wrote inline before these
+// writers existed. The designated shape carries the root's
+// PATH; a fold counts it and never prints it.
+export function codeRootDesignatedLedgerSummary(path: string): string {
+  return "Designated code root: " + path;
+}
+export function codeRootClearedLedgerSummary(): string {
+  return "Cleared the designated code root";
+}
+
 export function setCodeRoot(root: string, candidate: string): string {
   if (!candidate || typeof candidate !== "string") throw new Error("A code root path is required");
   let real: string;
@@ -180,13 +274,13 @@ export function setCodeRoot(root: string, candidate: string): string {
   if (real.startsWith(sam + sep)) throw new Error("The code root cannot be inside the SAM home");
   if (sam.startsWith(real + sep)) throw new Error("The code root cannot contain the SAM home");
   writeConfig(root, { version: 1, root: real });
-  recordActivity(root, "operator", "code-root", "Designated code root: " + real);
+  recordActivity(root, "operator", "code-root", codeRootDesignatedLedgerSummary(real));
   return real;
 }
 
 export function clearCodeRoot(root: string): void {
   writeConfig(root, { version: 1, root: null });
-  recordActivity(root, "operator", "code-root", "Cleared the designated code root");
+  recordActivity(root, "operator", "code-root", codeRootClearedLedgerSummary());
 }
 
 function requireCodeRoot(root: string): string {
@@ -286,9 +380,88 @@ export function codeWriteFailureSummary(phase: "read" | "append", eventLabel: st
   return ("Code write " + phase + " failed for " + eventLabel + ": " + clean).slice(0, 200);
 }
 
+/**
+ * The reason a code-write-failed line carries (census sprint
+ * 2026-11-17): recordCodeWriteFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function codeWriteFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
 export function recordCodeWriteFailure(root: string, phase: "read" | "append", eventLabel: string, error: unknown): void {
-  const reason = error instanceof Error ? error.message : String(error);
+  const reason = codeWriteFailureReason(error);
   recordActivity(root, "sam", "code-write-failed", codeWriteFailureSummary(phase, eventLabel, reason));
+}
+// The code write failed history scorecard (2026-11-23, the
+// measured-proof series): the writes ledger's touches ledger
+// every failure as a "code-write-failed" line through the ONE
+// writer above (codeWriteFailureSummary, fixed shape "Code
+// write <phase> failed for <event>: <reason>", capped 200,
+// phases read / append; the read event is the fixed label
+// "ledger", the append event is the write label "write <path>
+// (<created|edited>, +<n>/-<m> lines)"), ridden by
+// recordCodeWriteFailure from the append (never eats a landed
+// write) and the read (fails closed) - but the class was never
+// folded, so how often the writes ledger itself died was
+// invisible in aggregate. The code-write scorecard folds only
+// the successful "code-write" lines, never these failure
+// lines. The parser learns only the writer's fixed shapes:
+// phase read with the exact "ledger" event, phase append with
+// the exact write-label shape; the event label is consumed
+// for the distinct count and never printed (it carries a file
+// path), and the reason is consumed and never printed. A line
+// from any other kind never parses. The fold is counts only:
+// no stamp, no path, no event label, no reason, no verbatim
+// summary. A pure read: it creates nothing, spends no model
+// call, and writes nothing - the writes seams are untouched.
+export function parseCodeWriteFailedSummary(summary: string): { phase: "read" | "append"; event: string } | null {
+  const read = /^Code write read failed for ledger: ([\s\S]+)$/.exec(summary);
+  if (read) {
+    const reason = read[1] ?? "";
+    if (!reason.trim()) return null;
+    return { phase: "read", event: "ledger" };
+  }
+  const append = /^Code write append failed for (write [\s\S]+ \((?:created|edited), \+\d+\/-\d+ lines\)): ([\s\S]+)$/.exec(summary);
+  if (append) {
+    const event = append[1] ?? "";
+    const reason = append[2] ?? "";
+    if (!event || !reason.trim()) return null;
+    return { phase: "append", event };
+  }
+  return null;
+}
+
+export function codeWriteFailedHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "code-write-failed" });
+  let failed = 0;
+  let unparseable = 0;
+  let read = 0;
+  let append = 0;
+  const events = new Set<string>();
+  for (const line of lines) {
+    const parsed = parseCodeWriteFailedSummary(line.summary);
+    if (parsed) {
+      failed += 1;
+      if (parsed.phase === "read") read += 1; else append += 1;
+      events.add(parsed.event);
+      continue;
+    }
+    unparseable += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Code write failed history: " + (failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(failed) + " failed");
+  parts.push(String(read) + " read");
+  parts.push(String(append) + " append");
+  parts.push(String(events.size) + " distinct events");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 
 function writeLabel(record: CodeWriteRecord): string {
@@ -305,6 +478,49 @@ function appendCodeWrite(root: string, record: CodeWriteRecord): boolean {
   }
 }
 
+// Line-count grading (gap found 2026-12-05, hourly run
+// 13:04 EST): the fold below cast each stored line
+// straight to CodeWriteRecord and admitted it only on a
+// string path, so addedLines and removedLines rode the
+// fold ungraded while every reader quoted them as the
+// hands' record - the CLI writes list and the sam_code
+// status payload return them raw, the coding loop maps
+// them into a task's persisted changes, and its close
+// summary prints them as "+<added>/-<removed>" beside
+// each file. Proven on scratch in that run's research: a
+// stored "abc" beside a stored -5 and a stored 2.5 /
+// "3" all read back raw, so an impossible line count
+// (a negative removal, a fraction of a line, a string
+// folded digit-wise) prints as truth about what a write
+// changed. writeCodeFileInternal and recordExternalChange
+// write only diffOf counts (line counts of real texts)
+// by construction, so a stored count that is not a
+// non-negative integer exists only from a pre-grade
+// record or a hand edit of the file. The fold now grades
+// every ADMITTED record (the path filter keeps its
+// standing contract: a record whose path is not a string
+// is not admitted, unchanged) through this seam: the
+// first misshapen count dies on a named plain Error (the
+// shape only, never the value). A non-negative safe
+// integer passes, however large: the grade is shape
+// only, never a value ruling. A grade failure rides the
+// read seam's standing fail-closed handling exactly
+// (one code-write-failed "read" line for "ledger"
+// through recordCodeWriteFailure and a rethrow):
+// per-record isolation is impossible here by the fold's
+// own arithmetic - the coding loop counts a task's new
+// writes by SLICING this fold (codeWrites(100_000)
+// .slice(writesBefore)), so a skipped record shifts
+// every later slice and closes a task on the wrong
+// writes, the code-writes analogue of the goldfish
+// coverage offset. Torn lines keep their ignore
+// contract (a line that does not parse was never a
+// record).
+export function assertCodeWriteLineCounts(record: CodeWriteRecord): void {
+  if (typeof record.addedLines !== "number" || !Number.isSafeInteger(record.addedLines) || record.addedLines < 0) throw Error("Code write addedLines is not a non-negative integer");
+  if (typeof record.removedLines !== "number" || !Number.isSafeInteger(record.removedLines) || record.removedLines < 0) throw Error("Code write removedLines is not a non-negative integer");
+}
+
 export function codeWrites(root: string, limit = 20): CodeWriteRecord[] {
   const file = writesPath(root);
   let raw: string;
@@ -316,9 +532,19 @@ export function codeWrites(root: string, limit = 20): CodeWriteRecord[] {
     throw error;
   }
   const records: CodeWriteRecord[] = [];
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    try { const parsed = JSON.parse(line) as CodeWriteRecord; if (parsed && typeof parsed.path === "string") records.push(parsed); } catch { /* torn line ignored */ }
+  try {
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      let parsed: CodeWriteRecord | null = null;
+      try { parsed = JSON.parse(line) as CodeWriteRecord; } catch { /* torn line ignored */ }
+      if (parsed && typeof parsed.path === "string") {
+        assertCodeWriteLineCounts(parsed);
+        records.push(parsed);
+      }
+    }
+  } catch (error) {
+    recordCodeWriteFailure(root, "read", "ledger", error);
+    throw error;
   }
   return records.slice(-limit);
 }
@@ -404,11 +630,81 @@ function persistCodeWrite(root: string, record: CodeWriteRecord, before: string,
     try { writeFileSync(fd, JSON.stringify({ path: rel, before, after, at: record.at }), "utf8"); }
     finally { closeSync(fd); }
   }
-  recordActivity(root, record.actor, "code-write", (record.created ? "Wrote " : "Edited ") + rel + " in the code root (+" + record.addedLines + "/-" + record.removedLines + " lines)");
+  recordActivity(root, record.actor, "code-write", codeWriteLedgerSummary(record.created, rel, record.addedLines, record.removedLines));
   // Verify-on-stop: the write enters the ledger as an unverified change;
   // only a fresh C2 build/test verdict can settle it.
   recordChange(root, { path: rel, replacementHash: record.afterHash, source: "code-write" });
   return ledgered;
+}
+
+// The ONE writer for a code write's activity line, so the
+// scorecard's parser below can never drift from the seam it
+// counts. The shape is byte-identical to what persistCodeWrite
+// wrote inline before this writer existed: the verb (created
+// vs edited), the code-root-relative path, and the diff's
+// added/removed line counts. Both C1 writes and recorded
+// external (engine) changes ride persistCodeWrite, so this one
+// writer covers every code-write line.
+export function codeWriteLedgerSummary(created: boolean, rel: string, addedLines: number, removedLines: number): string {
+  return (created ? "Wrote " : "Edited ") + rel + " in the code root (+" + addedLines + "/-" + removedLines + " lines)";
+}
+
+// The code-write scorecard (2026-11-18, the measured-proof
+// series): every C1 write (and every recorded external change)
+// ledgers one "code-write" line carrying the verb, the path,
+// and the diff's line counts - but no daily surface ever
+// counted the writes, so the hands going silent, a shift from
+// edits to new files, or a churn spike (huge line counts on
+// few writes) was invisible in aggregate. This text folds
+// those lines to counts only: the total writes, counts per
+// fixed kind bucket (created / edited / other), the summed
+// added and removed lines, and the distinct-file count as a
+// NUMBER only. A summary matching no fixed shape counts as a
+// write under "other" and contributes no line or file count,
+// and no stamp, actor, path, or verbatim summary is ever
+// printed - paths are the code root's file names and do not
+// belong in a trending surface. The verdict is attention
+// when any line is unparseable, else clear. No stamp and no
+// actor enters the text, so a quiet day is byte-identical
+// and P3-silent, and a malformed line or a mix shift is the
+// news. A pure read: it creates nothing, spends no model
+// call, and writes nothing - the ledger and the write seam
+// are untouched, and writing stays the C1 hands' job.
+const CODE_WRITE_KINDS = ["created", "edited", "other"] as const;
+export function parseCodeWriteSummary(summary: string): { kind: string; path: string; addedLines: number; removedLines: number } | null {
+  const m = /^(Wrote|Edited) (\S+) in the code root \(\+(\d+)\/-(\d+) lines\)$/.exec(summary);
+  if (!m) return null;
+  return { kind: m[1] === "Wrote" ? "created" : "edited", path: m[2], addedLines: Number(m[3]), removedLines: Number(m[4]) };
+}
+export function codeWriteScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "code-write" });
+  const kinds: Record<string, number> = {};
+  const files = new Set<string>();
+  let added = 0;
+  let removed = 0;
+  let unparseable = 0;
+  for (const line of lines) {
+    const parsed = parseCodeWriteSummary(line.summary);
+    if (!parsed) {
+      unparseable += 1;
+      kinds["other"] = (kinds["other"] ?? 0) + 1;
+      continue;
+    }
+    kinds[parsed.kind] = (kinds[parsed.kind] ?? 0) + 1;
+    files.add(parsed.path);
+    added += parsed.addedLines;
+    removed += parsed.removedLines;
+  }
+  const kindText = (CODE_WRITE_KINDS as readonly string[]).filter(k => kinds[k]).map(k => k + " " + String(kinds[k])).join(", ") || "none";
+  const out: string[] = [];
+  out.push("Code writes: " + (unparseable > 0 ? "attention" : "clear"));
+  out.push("Writes: " + String(lines.length));
+  out.push("By kind: " + kindText);
+  out.push("Lines added: " + String(added));
+  out.push("Lines removed: " + String(removed));
+  out.push("Distinct files: " + String(files.size));
+  out.push("Note: counts only, cumulative over the activity ledger - the scorecard never writes or prints a path or summary; a malformed line, a mix shift, or a churn spike is the news");
+  return out.join("\n");
 }
 
 /** Record a change an EXTERNAL writer already made in the code root
@@ -484,10 +780,36 @@ export function codeCommandNames(): string[] {
   return [...NPM_SCRIPT_COMMANDS, ...Object.keys(GIT_COMMANDS), "git-clone", ...Object.keys(AGENT_REACH_COMMANDS)];
 }
 
+export function normalizeCodeCommandName(value: string): string {
+  return (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+/** The ONE source carrying the code-command refusal text.
+ *  Every door that resolves a code command name rides
+ *  codeCommandSpec (the CLI `code spec` / `code run` doors
+ *  and runCodeCommand, the sam_code chat tool's run action),
+ *  and codeCommandSpec throws this before any code root is
+ *  required - an exact allowlisted name reads no blocker;
+ *  anything else is refused with the allowlist named, the
+ *  standing safety sentence kept, and a fold correction when
+ *  exactly one allowlisted command matches folded for case
+ *  and separators, keeping the "Unknown code command" prefix
+ *  its readers match. codeCommandNames stays permissive by
+ *  design (the listing door reads it raw). */
+export function codeCommandBlocker(name: unknown): string | null {
+  if (typeof name === "string" && codeCommandNames().includes(name)) return null;
+  const target = normalizeCodeCommandName(typeof name === "string" ? name : "");
+  const matches = target ? codeCommandNames().filter(n => normalizeCodeCommandName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown code command '" + String(name) + "'. Allowlisted commands: " + codeCommandNames().join(", ") + ". There is no way to run anything else - no arbitrary commands, flags, or shell." + (fix ? " Did you mean '" + fix + "'?" : "");
+}
+
 /** Build the fixed argv for one allowlisted command NAME. The caller
  *  (model or CLI) supplies only the name; a missing package script or a
  *  non-git root refuses here, naming what IS available. */
 export function codeCommandSpec(root: string, name: string, params?: { url?: string; destination?: string }): CodeCommandSpec {
+  const nameBlocker = codeCommandBlocker(name);
+  if (nameBlocker) throw new Error(nameBlocker);
   if (name === "git-clone") {
     if (!params?.url || !params.destination) throw new Error("git-clone needs a url and a destination inside the code root. The argv is built from those two fields (no shell, no push).");
     return gitCloneSpec(root, params.url, params.destination);
@@ -505,7 +827,7 @@ export function codeCommandSpec(root: string, name: string, params?: { url?: str
   if (git) return { file: "git", args: git.args, cwd: base, description: git.description };
   const reach = AGENT_REACH_COMMANDS[name];
   if (reach) return { file: "agent-reach", args: reach.args, cwd: base, description: reach.description };
-  throw new Error("Unknown code command '" + name + "'. Allowlisted commands: " + codeCommandNames().join(", ") + ". There is no way to run anything else - no arbitrary commands, flags, or shell.");
+  throw new Error(codeCommandBlocker(name) ?? "Unknown code command '" + name + "'");
 }
 
 export type CodeRunner = (file: string, args: string[], cwd: string, timeoutMs: number) => Promise<{ exitCode: number | null; output: string; timedOut?: boolean }>;
@@ -549,7 +871,7 @@ export async function runCodeCommand(root: string, actor: string, name: string, 
   try {
     raw = await runner(spec.file, spec.args, spec.cwd, timeoutMs);
   } catch (e) {
-    raw = { exitCode: null, output: e instanceof Error ? e.message : String(e) };
+    raw = { exitCode: null, output: errorReason(e) };
   }
   const durationMs = Date.now() - start;
   // ENOENT surfaces as exitCode null with empty output from the default
@@ -564,13 +886,83 @@ export async function runCodeCommand(root: string, actor: string, name: string, 
     output, truncated: (raw.output ?? "").length > MAX_OUTPUT_CHARS, durationMs,
     ...(notInstalled ? { error: spec.file + " is not installed on this machine - the allowlisted command '" + name + "' cannot run until it is installed (installing it is the operator's act)" } : {}),
   };
-  recordActivity(root, actor, "code-run", "Ran " + name + " in the code root: " + (result.error ?? (result.ok ? "ok" : "exit " + String(result.exitCode) + (result.timedOut ? " (timed out)" : ""))));
+  recordActivity(root, actor, "code-run", codeRunLedgerSummary(name, result.error ?? (result.ok ? "ok" : "exit " + String(result.exitCode) + (result.timedOut ? " (timed out)" : ""))));
   // Verify-on-stop: a build/test verdict settles the verification
   // ledger the C1 writes feed - verified only through a fresh run.
   if (name === "build" || name === "test") {
     try { recordVerification(root, { kind: name, passed: result.ok, runId: randomUUID() }); } catch { /* the ledger never breaks a run */ }
   }
   return result;
+}
+
+// The ONE writer for a code run's activity line, so the
+// scorecard's parser below can never drift from the seam it
+// counts. The shape is byte-identical to what runCodeCommand
+// wrote inline before this writer existed: the allowlisted
+// command name and the outcome text (ok, an exit reading with
+// an optional timed-out marker, or the not-installed error
+// prose). git-clone rides cloneIntoCodeRoot and ledgers its
+// own git-clone lines, so it is not a code-run line.
+export function codeRunLedgerSummary(name: string, status: string): string {
+  return "Ran " + name + " in the code root: " + status;
+}
+
+// The code-run scorecard (2026-11-18, the measured-proof
+// series): every C2 verify-hand run ledgers one "code-run"
+// line carrying the allowlisted command name and its outcome
+// - but no daily surface ever counted the runs, so the verify
+// hands going silent, a build or test that started timing
+// out, or a command whose binary vanished was invisible in
+// aggregate. This text folds those lines to counts only: the
+// total runs, counts per fixed outcome bucket (ok / failed /
+// error / other - an exit reading is failed, the
+// not-installed prose is error), the timed-out run count, and
+// the distinct-command count as a NUMBER only. A summary
+// matching no fixed shape counts as a run under "other", and
+// no stamp, actor, command name, or verbatim summary is ever
+// printed - the error prose names install paths and does not
+// belong in a trending surface. The verdict is attention when
+// any run failed, errored, or is unparseable, else clear. No
+// stamp and no actor enters the text, so a quiet day is
+// byte-identical and P3-silent, and the first bad run is the
+// news. A pure read: it creates nothing, spends no model
+// call, and runs nothing - the ledger and the runner seam are
+// untouched, and running commands stays the C2 hands' job.
+const CODE_RUN_OUTCOMES = ["ok", "failed", "error", "other"] as const;
+export function parseCodeRunSummary(summary: string): { outcome: string; command: string; timedOut: boolean } | null {
+  const m = /^Ran (\S+) in the code root: (.+)$/.exec(summary);
+  if (!m) return null;
+  const status = m[2];
+  if (status === "ok") return { outcome: "ok", command: m[1], timedOut: false };
+  const exit = /^exit \S+( \(timed out\))?$/.exec(status);
+  if (exit) return { outcome: "failed", command: m[1], timedOut: !!exit[1] };
+  return { outcome: "error", command: m[1], timedOut: false };
+}
+export function codeRunScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "code-run" });
+  const outcomes: Record<string, number> = {};
+  const commands = new Set<string>();
+  let timedOut = 0;
+  for (const line of lines) {
+    const parsed = parseCodeRunSummary(line.summary);
+    if (!parsed) {
+      outcomes["other"] = (outcomes["other"] ?? 0) + 1;
+      continue;
+    }
+    outcomes[parsed.outcome] = (outcomes[parsed.outcome] ?? 0) + 1;
+    commands.add(parsed.command);
+    if (parsed.timedOut) timedOut += 1;
+  }
+  const outcomeText = (CODE_RUN_OUTCOMES as readonly string[]).filter(o => outcomes[o]).map(o => o + " " + String(outcomes[o])).join(", ") || "none";
+  const bad = (outcomes["failed"] ?? 0) + (outcomes["error"] ?? 0) + (outcomes["other"] ?? 0);
+  const out: string[] = [];
+  out.push("Code runs: " + (bad > 0 ? "attention" : "clear"));
+  out.push("Runs: " + String(lines.length));
+  out.push("By outcome: " + outcomeText);
+  out.push("Timed-out runs: " + String(timedOut));
+  out.push("Distinct commands: " + String(commands.size));
+  out.push("Note: counts only, cumulative over the activity ledger - the scorecard never runs a command or prints a command name or summary; a new failed, errored, or timed-out run is the news");
+  return out.join("\n");
 }
 
 // ---- Hands v2: git-clone, Python, sandboxes -------------------------
@@ -701,9 +1093,9 @@ export async function cloneIntoCodeRoot(root: string, actor: string, url: string
     spec = buildCloneSpec(root, canonical, destination);
     mkdirSync(dirname(spec.args[spec.args.length - 1]), { recursive: true });
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
+    const msg = errorReason(e);
     const shown = canonical ? canonical + " into " + oneLine(destination) : "an invalid URL into " + oneLine(destination);
-    recordActivity(root, actor, "git-clone", boundedLedger("Refused clone of " + shown + ": " + oneLine(msg), oneLine(destination)));
+    recordActivity(root, actor, "git-clone", boundedLedger(gitCloneRefusedLedgerSummary(shown, oneLine(msg)), oneLine(destination)));
     throw e;
   }
   const timeoutMs = Math.min(120_000, Math.max(1_000, opts.timeoutMs ?? 60_000));
@@ -712,7 +1104,7 @@ export async function cloneIntoCodeRoot(root: string, actor: string, url: string
   const start = Date.now();
   let raw: { exitCode: number | null; output: string; timedOut?: boolean };
   try { raw = await runner(spec.file, spec.args, spec.cwd, timeoutMs); }
-  catch (e) { raw = { exitCode: null, output: e instanceof Error ? e.message : String(e) }; }
+  catch (e) { raw = { exitCode: null, output: errorReason(e) }; }
   const output = (raw.output ?? "").slice(0, MAX_OUTPUT_CHARS);
   const result: CodeRunResult = {
     command: "git-clone", description: spec.description, url: canonical, destination,
@@ -726,14 +1118,81 @@ export async function cloneIntoCodeRoot(root: string, actor: string, url: string
   // The ledger verb follows the outcome: a failed clone is never
   // ledgered as "Cloned" - the ledger is the surface the owner and
   // the self-audit read, so its wording must not claim success.
-  recordActivity(root, actor, "git-clone", boundedLedger((result.ok ? "Cloned " : "Clone failed for ") + canonical + " into " + destination + ": " + status, destination));
+  recordActivity(root, actor, "git-clone", boundedLedger(gitCloneResultLedgerSummary(result.ok, canonical, destination, status), destination));
   if (injected.credentialName) {
     let host = "";
     try { host = new URL(canonical).hostname; } catch { /* the URL was canonicalized above */ }
     recordActivity(root, actor, "vault-use", boundedLedger(
-      "Vault credential " + injected.credentialName + " injected for git-clone of " + host + ": " + status, destination));
+      vaultCloneUseLedgerSummary(injected.credentialName, host, status), destination));
   }
   return result;
+}
+
+// The ONE writer for the git-clone refusal activity line,
+// so the scorecard's parser below can never drift from the
+// seam it counts. Its shape is byte-identical to what
+// cloneIntoCodeRoot wrote inline before this writer existed.
+export function gitCloneRefusedLedgerSummary(shown: string, reason: string): string {
+  return "Refused clone of " + shown + ": " + reason;
+}
+// The ONE writer for the git-clone result activity line, on
+// the same terms: byte-identical to what cloneIntoCodeRoot
+// wrote inline (the verb follows the outcome, the seam's own
+// honesty rule).
+export function gitCloneResultLedgerSummary(ok: boolean, url: string, destination: string, status: string): string {
+  return (ok ? "Cloned " : "Clone failed for ") + url + " into " + destination + ": " + status;
+}
+// The git clone scorecard (2026-11-20, the measured-proof
+// series): every clone attempt has ledgered as a "git-clone"
+// line since the Hands v2 clone landed - a refusal before
+// git runs, and the run's own result line - but the class
+// was never folded: code runs and code writes are measured
+// and vault uses for clones fold into the vault scorecard,
+// yet the clones themselves, the acts that pull outside
+// code into the designated code root every coding task then
+// works in, were invisible in aggregate, so whether a clone
+// has ever succeeded live could not be said as a standing
+// fact. A failed or refused clone is a broken fetch, never
+// background noise, so the verdict is attention when any
+// clone failed, any clone was refused, or any line is
+// unparseable, else clear. The parser classifies by the
+// line's STATUS, never its verb: the one live line predates
+// the verb-honesty fix and reads "Cloned ... : exit 128".
+// This text folds the class to counts only, on ONE line:
+// the cloned, failed, and refused counts, and the total.
+// No stamp, no actor, no URL, no destination, no refusal
+// reason, and no verbatim summary enters the text - the
+// summary carries the repo URL and the destination path,
+// which a fold must never print. A pure read: it creates
+// nothing, spends no model call, and clones nothing - the
+// clone seams themselves are untouched.
+export function parseGitCloneSummary(summary: string): { action: "cloned" | "failed" | "refused" } | null {
+  if (/^Refused clone of \S.*: \S.*$/.test(summary)) return { action: "refused" };
+  const result = /^(?:Cloned|Clone failed for) (\S+) into (.+): (ok|exit -?\d+(?: \(timed out\))?|git is not installed on this machine.*)$/.exec(summary);
+  if (!result) return null;
+  return { action: result[3] === "ok" ? "cloned" : "failed" };
+}
+export function gitCloneScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "git-clone" });
+  let cloned = 0;
+  let failed = 0;
+  let refused = 0;
+  let unparseable = 0;
+  for (const line of lines) {
+    const parsed = parseGitCloneSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    if (parsed.action === "cloned") cloned += 1;
+    else if (parsed.action === "failed") failed += 1;
+    else refused += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Git clones: " + (failed > 0 || refused > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(cloned) + " cloned");
+  parts.push(String(failed) + " failed");
+  parts.push(String(refused) + " refused");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 
 // ---- Python runner ---------------------------------------------------
@@ -850,7 +1309,7 @@ export async function runPython(root: string, actor: string, rel: string, opts: 
     const start = Date.now();
     let raw: { exitCode: number | null; output: string; timedOut?: boolean };
     try { raw = await runner(located.interpreter, [located.abs], located.cwd, timeoutMs, built.env); }
-    catch (e) { raw = { exitCode: null, output: e instanceof Error ? e.message : String(e) }; }
+    catch (e) { raw = { exitCode: null, output: errorReason(e) }; }
     const output = (raw.output ?? "").slice(0, MAX_OUTPUT_CHARS);
     const result: PythonRunResult = {
       path: rel, sandbox, sha256: digest, interpreter: located.interpreter, passThrough: requested,
@@ -861,13 +1320,89 @@ export async function runPython(root: string, actor: string, rel: string, opts: 
     };
     const status = result.error ?? (result.ok ? "ok" : "exit " + String(result.exitCode) + (result.timedOut ? " (timed out)" : ""));
     const pass = requested.length ? requested.join(",") : "none";
-    recordActivity(root, actor, "python-run", boundedLedger("sha256:" + digest + " pass-through:" + pass + " path:" + rel + (sandbox ? " sandbox:" + sandbox : "") + " -> " + status, "sha256:" + digest));
+    recordActivity(root, actor, "python-run", pythonRunLedgerSummary(digest, pass, rel, sandbox, status));
     return result;
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    recordActivity(root, actor, "python-run", "Refused python " + oneLine(rel) + (digest ? " sha256:" + digest : "") + ": " + msg);
+    const msg = errorReason(e);
+    recordActivity(root, actor, "python-run", pythonRunRefusedLedgerSummary(rel, digest, msg));
     throw e;
   }
+}
+
+// The ONE writers for a Python run's activity lines, so the
+// scorecard's parser below can never drift from the seam it
+// counts. The completed shape rides boundedLedger with the
+// content hash as the must-keep piece, exactly as runPython
+// wrote it inline before these writers existed.
+export function pythonRunLedgerSummary(digest: string, pass: string, rel: string, sandbox: string | null, status: string): string {
+  return boundedLedger("sha256:" + digest + " pass-through:" + pass + " path:" + rel + (sandbox ? " sandbox:" + sandbox : "") + " -> " + status, "sha256:" + digest);
+}
+export function pythonRunRefusedLedgerSummary(rel: string, digest: string | null, msg: string): string {
+  return "Refused python " + oneLine(rel) + (digest ? " sha256:" + digest : "") + ": " + msg;
+}
+
+// The Python-run scorecard (2026-11-18, the measured-proof
+// series): every Python run ledgers one "python-run" line
+// carrying the script's hash, its pass-through env names,
+// its path, an optional sandbox name, and the outcome - but
+// no daily surface ever counted the runs, so a runner that
+// started failing, or a first pass-through of a scrubbed env
+// name, was invisible in aggregate. This text folds those
+// lines to counts only: the total runs, counts per fixed
+// outcome bucket (ok / failed / refused / other), the
+// sandbox run count, and the pass-through run count parsed
+// from the fixed summaries. A summary matching no fixed
+// shape counts as a run under "other" and contributes no
+// sandbox or pass-through count, and no hash, path, sandbox
+// name, pass-through name, or verbatim summary is ever
+// printed. The verdict is attention when any run failed,
+// was refused, or is unparseable, else clear. No stamp and
+// no actor enters the text, so a day no run goes wrong is
+// byte-identical and P3-silent, and the first bad run is
+// the news. A pure read: it creates nothing, spends no
+// model call, and runs nothing - the ledger and the runner
+// seam are untouched, and running Python stays the
+// runner's job.
+const PYTHON_RUN_OUTCOMES = ["ok", "failed", "refused", "other"] as const;
+export function parsePythonRunSummary(summary: string): { outcome: string; sandbox: boolean; passThrough: boolean; timedOut: boolean } | null {
+  if (/^Refused python /.test(summary)) return { outcome: "refused", sandbox: false, passThrough: false, timedOut: false };
+  const m = /^sha256:[0-9a-f]+ pass-through:(\S+) path:\S+( sandbox:\S+)? -> (.+)$/.exec(summary);
+  if (!m) return null;
+  const status = m[3];
+  return {
+    outcome: status === "ok" ? "ok" : "failed",
+    sandbox: !!m[2],
+    passThrough: m[1] !== "none",
+    timedOut: status.includes("(timed out)"),
+  };
+}
+export function pythonRunScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "python-run" });
+  const outcomes: Record<string, number> = {};
+  let sandboxRuns = 0;
+  let passThroughRuns = 0;
+  let timedOutRuns = 0;
+  for (const line of lines) {
+    const parsed = parsePythonRunSummary(line.summary);
+    const outcome = parsed ? parsed.outcome : "other";
+    outcomes[outcome] = (outcomes[outcome] ?? 0) + 1;
+    if (parsed) {
+      if (parsed.sandbox) sandboxRuns += 1;
+      if (parsed.passThrough) passThroughRuns += 1;
+      if (parsed.timedOut) timedOutRuns += 1;
+    }
+  }
+  const outcomeText = (PYTHON_RUN_OUTCOMES as readonly string[]).filter(o => outcomes[o]).map(o => o + " " + String(outcomes[o])).join(", ") || "none";
+  const bad = (outcomes["failed"] ?? 0) + (outcomes["refused"] ?? 0) + (outcomes["other"] ?? 0);
+  const out: string[] = [];
+  out.push("Python runs: " + (bad > 0 ? "attention" : "clear"));
+  out.push("Runs: " + String(lines.length));
+  out.push("By outcome: " + outcomeText);
+  out.push("Sandbox runs: " + String(sandboxRuns));
+  out.push("Pass-through runs: " + String(passThroughRuns));
+  out.push("Timed-out runs: " + String(timedOutRuns));
+  out.push("Note: counts only, cumulative over the activity ledger - the scorecard never runs a script or prints a hash, path, sandbox name, pass-through name, or summary; a new failed or refused run is the news");
+  return out.join("\n");
 }
 
 // ---- Sandbox manager -------------------------------------------------
@@ -919,7 +1454,73 @@ function readSandboxMarker(dir: string): SandboxMarker | null {
 
 export interface OwnedSandbox { name: string; dir: string; work: string; marker: SandboxMarker }
 
+export function normalizeSandboxName(value: string): string {
+  return (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+/** The names of the sandboxes SAM created under this install,
+ *  read raw (directory entries carrying SAM's own marker) and
+ *  creating nothing: the registry the sandbox name gate reads.
+ *  listSandboxes rides requireOwnSandbox per entry, so the
+ *  gate cannot read the registry through it (recursion); this
+ *  scan is the same set listSandboxes reports. */
+function createdSandboxNames(root: string): string[] {
+  const base = join(resolve(root), ".sam", "sandboxes");
+  let entries;
+  try { entries = readdirSync(base, { withFileTypes: true }); } catch { return []; }
+  const out: string[] = [];
+  for (const entry of entries) {
+    if (entry.isSymbolicLink() || !entry.isDirectory() || !SANDBOX_NAME.test(entry.name)) continue;
+    const marker = readSandboxMarker(join(base, entry.name));
+    if (marker && marker.name === entry.name) out.push(entry.name);
+  }
+  out.sort((a, b) => a.localeCompare(b));
+  return out;
+}
+
+/** The ONE source carrying the sandbox name refusal
+ *  (refusal-class sweep, 2026-11-27): requireOwnSandbox, the
+ *  ONE seam every sandbox USE rides (CLI `code
+ *  sandbox-destroy` / `sandbox-write` / `sandbox-pip`,
+ *  `code python --sandbox`, and the sam_code sandbox actions
+ *  through runPython), improvised its naming refusals in two
+ *  pieces - sandboxPath's shape check died on the bare
+ *  "Invalid sandbox name" echoing no value, and a well-shaped
+ *  unknown name died on "No SAM sandbox named X" naming none
+ *  of the sandboxes SAM created and offering no fold
+ *  correction - so a folded name ("Work", "SoulFind",
+ *  "soul_find") dead-ended at the door that picks which
+ *  sandbox a script runs in or a package lands in.
+ *  sandboxNameBlocker carries the refusal (value echoed, the
+ *  created sandboxes named as the registry, fold correction
+ *  when exactly one created sandbox matches folded for case
+ *  and separators, keeping the "No SAM sandbox named"
+ *  prefix); requireOwnSandbox throws it before any path is
+ *  built, when no directory entry carries the name. A
+ *  directory entry that DOES carry the name falls through to
+ *  the standing safety refusals (symlink, not SAM-created),
+ *  which are about the directory, not the naming. The
+ *  registry is dynamic per install, so the exactly-one-match
+ *  rule is what keeps a correction unambiguous, and the
+ *  registry read creates nothing. sandboxPath stays the
+ *  creation seam (createSandbox's shape refusal is its own,
+ *  pinned by test; creation names no registry). Null means
+ *  the name is a created sandbox. */
+export function sandboxNameBlocker(root: string, value: unknown): string | null {
+  const known = createdSandboxNames(root);
+  if (typeof value === "string" && known.includes(value)) return null;
+  const target = typeof value === "string" ? normalizeSandboxName(value) : "";
+  const matches = target ? known.filter(n => normalizeSandboxName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0]! : null;
+  return "No SAM sandbox named \"" + String(value) + "\". Sandboxes: " + (known.length ? known.join(", ") : "none created") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
 export function requireOwnSandbox(root: string, name: string): OwnedSandbox {
+  const entryExists = typeof name === "string" && SANDBOX_NAME.test(name) && existsSync(join(resolve(root), ".sam", "sandboxes", name));
+  if (!entryExists) {
+    const nameBlocker = sandboxNameBlocker(root, name);
+    if (nameBlocker) throw new Error(nameBlocker);
+  }
   const { base, dir } = sandboxPath(root, name);
   let st;
   try { st = lstatSync(dir); } catch { throw new Error("No SAM sandbox named " + name); }
@@ -954,7 +1555,7 @@ export async function createSandbox(root: string, actor: string, name: string, o
   const runner = opts.runner ?? defaultCodeRunner;
   let raw: { exitCode: number | null; output: string; timedOut?: boolean };
   try { raw = await runner(python, ["-m", "venv", venvDir], dir, timeoutMs); }
-  catch (e) { raw = { exitCode: null, output: e instanceof Error ? e.message : String(e) }; }
+  catch (e) { raw = { exitCode: null, output: errorReason(e) }; }
   const py = venvPythonPath(dir);
   if (raw.exitCode !== 0 || raw.timedOut || !existsSync(py)) {
     try {
@@ -968,7 +1569,7 @@ export async function createSandbox(root: string, actor: string, name: string, o
   const at = new Date().toISOString();
   const marker: SandboxMarker = { version: 1, name, createdBy: "sam", at };
   writeFileSync(join(dir, "sandbox.json"), JSON.stringify(marker), { mode: 0o600 });
-  recordActivity(root, actor, "sandbox-create", "Created sandbox " + name);
+  recordActivity(root, actor, "sandbox-create", sandboxCreateLedgerSummary(name));
   return { name, path: dir, work, python: py, at };
 }
 
@@ -991,7 +1592,7 @@ export function listSandboxes(root: string): Array<{ name: string; at: string }>
 export function destroySandbox(root: string, actor: string, name: string): { name: string; removed: true } {
   const owned = requireOwnSandbox(root, name);
   rmSync(owned.dir, { recursive: true, force: false });
-  recordActivity(root, actor, "sandbox-destroy", "Deleted sandbox " + name);
+  recordActivity(root, actor, "sandbox-destroy", sandboxDestroyLedgerSummary(name));
   return { name, removed: true };
 }
 
@@ -1006,7 +1607,7 @@ export function writeSandboxFile(root: string, actor: string, name: string, rel:
   writeFileSync(temp, content, { encoding: "utf8", flag: "wx", mode: 0o644 });
   try { renameSync(temp, target); } catch (e) { try { unlinkSync(temp); } catch { /* already gone */ } throw e; }
   const digest = sha(content);
-  recordActivity(root, actor, "sandbox-write", "Wrote " + rel + " in sandbox " + name + " sha256:" + digest);
+  recordActivity(root, actor, "sandbox-write", sandboxWriteLedgerSummary(rel, name, digest));
   return { sandbox: name, path: rel, sha256: digest };
 }
 
@@ -1036,7 +1637,7 @@ export async function installSandboxPackage(root: string, actor: string, name: s
   const start = Date.now();
   let raw: { exitCode: number | null; output: string; timedOut?: boolean };
   try { raw = await runner(argv.file, argv.args, argv.cwd, timeoutMs); }
-  catch (e) { raw = { exitCode: null, output: e instanceof Error ? e.message : String(e) }; }
+  catch (e) { raw = { exitCode: null, output: errorReason(e) }; }
   const output = (raw.output ?? "").slice(0, MAX_OUTPUT_CHARS);
   const result: SandboxPipResult = {
     sandbox: name, package: pkg, version,
@@ -1045,6 +1646,119 @@ export async function installSandboxPackage(root: string, actor: string, name: s
     output, truncated: (raw.output ?? "").length > MAX_OUTPUT_CHARS, durationMs: Date.now() - start,
   };
   // Same honesty rule as git-clone: the verb follows the outcome.
-  recordActivity(root, actor, "sandbox-pip", (result.ok ? "Installed " : "Install failed for ") + argv.spec + " into sandbox " + name + ": " + (result.ok ? "ok" : "exit " + String(result.exitCode) + (result.timedOut ? " (timed out)" : "")));
+  recordActivity(root, actor, "sandbox-pip", sandboxPipLedgerSummary(argv.spec, name, result.ok, result.exitCode, result.timedOut));
   return result;
+}
+
+// The ONE writers for the sandbox manager's activity lines, so
+// the scorecard's parsers below can never drift from the seams
+// they count. Each shape is byte-identical to what the seams
+// wrote inline before these writers existed.
+export function sandboxCreateLedgerSummary(name: string): string {
+  return "Created sandbox " + name;
+}
+export function sandboxDestroyLedgerSummary(name: string): string {
+  return "Deleted sandbox " + name;
+}
+export function sandboxWriteLedgerSummary(rel: string, name: string, digest: string): string {
+  return "Wrote " + rel + " in sandbox " + name + " sha256:" + digest;
+}
+export function sandboxPipLedgerSummary(spec: string, name: string, ok: boolean, exitCode: number | null, timedOut: boolean): string {
+  return (ok ? "Installed " : "Install failed for ") + spec + " into sandbox " + name + ": " + (ok ? "ok" : "exit " + String(exitCode) + (timedOut ? " (timed out)" : ""));
+}
+
+// The sandbox scorecard (2026-11-19, the measured-proof
+// series): the sandbox manager's lifecycle classes
+// (sandbox-create / sandbox-destroy / sandbox-write /
+// sandbox-pip) have ledgered in fixed shapes since the
+// manager landed, but the classes were never folded, so how
+// many sandboxes SAM has created, written into, destroyed,
+// or installed into - and whether any install ever failed -
+// was invisible in aggregate (the python-run scorecard counts
+// sandbox RUNS only, never the lifecycle). Every create,
+// write, and destroy is an operator or working act, so the
+// verdict is attention only when a pip install failed or a
+// line is unparseable, else clear - a failed install is the
+// news. This text folds the four classes to counts only, on
+// ONE line: created / destroyed / writes / installs split
+// ok / failed, the distinct-sandbox count as a number only,
+// and the total. No stamp, no actor, no sandbox name, no
+// file path, no content hash, and no package spec enters the
+// text. A pure read: it creates nothing, writes nothing,
+// installs nothing, and destroys nothing - the manager seams
+// are untouched.
+export function parseSandboxCreateSummary(summary: string): { name: string } | null {
+  const m = /^Created sandbox ([a-z][a-z0-9-]{0,31})$/.exec(summary);
+  if (!m) return null;
+  return { name: m[1] };
+}
+
+export function parseSandboxDestroySummary(summary: string): { name: string } | null {
+  const m = /^Deleted sandbox ([a-z][a-z0-9-]{0,31})$/.exec(summary);
+  if (!m) return null;
+  return { name: m[1] };
+}
+
+export function parseSandboxWriteSummary(summary: string): { name: string } | null {
+  const m = /^Wrote .+ in sandbox ([a-z][a-z0-9-]{0,31}) sha256:[0-9a-f]{64}$/.exec(summary);
+  if (!m) return null;
+  return { name: m[1] };
+}
+
+export function parseSandboxPipSummary(summary: string): { name: string; ok: boolean } | null {
+  const ok = /^Installed \S+ into sandbox ([a-z][a-z0-9-]{0,31}): ok$/.exec(summary);
+  if (ok) return { name: ok[1], ok: true };
+  const bad = /^Install failed for \S+ into sandbox ([a-z][a-z0-9-]{0,31}): exit .+$/.exec(summary);
+  if (bad) return { name: bad[1], ok: false };
+  return null;
+}
+
+export function sandboxScorecardText(root: string): string {
+  const createLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "sandbox-create" });
+  const destroyLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "sandbox-destroy" });
+  const writeLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "sandbox-write" });
+  const pipLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "sandbox-pip" });
+  let created = 0;
+  let destroyed = 0;
+  let writes = 0;
+  let installsOk = 0;
+  let installsFailed = 0;
+  let unparseable = 0;
+  const names = new Set<string>();
+  for (const line of createLines) {
+    const parsed = parseSandboxCreateSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    names.add(parsed.name);
+    created += 1;
+  }
+  for (const line of destroyLines) {
+    const parsed = parseSandboxDestroySummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    names.add(parsed.name);
+    destroyed += 1;
+  }
+  for (const line of writeLines) {
+    const parsed = parseSandboxWriteSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    names.add(parsed.name);
+    writes += 1;
+  }
+  for (const line of pipLines) {
+    const parsed = parseSandboxPipSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    names.add(parsed.name);
+    if (parsed.ok) installsOk += 1; else installsFailed += 1;
+  }
+  const installs = installsOk + installsFailed;
+  const total = createLines.length + destroyLines.length + writeLines.length + pipLines.length;
+  const parts: string[] = [];
+  parts.push("Sandboxes: " + (installsFailed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(created) + " created");
+  parts.push(String(destroyed) + " destroyed");
+  parts.push(String(writes) + " writes");
+  parts.push(String(installs) + " installs (ok " + String(installsOk) + ", failed " + String(installsFailed) + ")");
+  parts.push(String(names.size) + " distinct sandboxes");
+  parts.push(String(total) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }

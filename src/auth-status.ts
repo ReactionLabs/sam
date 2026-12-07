@@ -8,10 +8,11 @@ import { parseSamConfig } from "./config.js";
 import { modelEndpoint, modelApiKey, readSetupRecord, defaultCompleter, type Completer } from "./config-wizard.js";
 import { engineConnectStatus, type EngineConnection } from "./engine-connect.js";
 import { sensesStatus } from "./senses.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
 import { OpenAICompatibleProvider } from "./openai-compatible.js";
 import { listProviders, modelKeyEnvName, readProviderKey, resolveTurnConnection, type ConfiguredProvider } from "./providers.js";
 import { codexAuthState, type CodexAuthState } from "./codex-auth.js";
+import { errorReason } from "./telegram.js";
 
 export { modelKeyEnvName };
 
@@ -166,11 +167,75 @@ function migrateLegacyProbes(db: Database.Database, root: string): void {
 function probeStoreExists(root: string): boolean {
   return existsSync(probeDbPath(root)) || existsSync(probePath(root));
 }
+
+// Failure visibility (gap found 2026-11-15, hourly run
+// 16:04 EST): this store is the last probe run's verdicts -
+// the record auth status, the --check contract, the
+// dashboard status payload, and the CLI overview read back
+// to decide whether a route still works - and every touch
+// was unguarded. Now the store owns its touches (the
+// setup-store precedent, helpers here because this module
+// already imports the ledger and is its own leaf for this
+// seam): a failed open/read/write ledgers ONE
+// auth-probes-store-failed line (phase read for the read
+// door, phase write for the write door; actor sam; the
+// verbatim reason collapsed and capped; never any probe
+// record content - the recorded models, buckets, and
+// reasons are the install's data) and rethrows exactly,
+// tagged so a catching caller records nothing more for the
+// same touch. The exists check stays outside the seam: an
+// absent store still reads as no probes with no line and
+// creates nothing, and a torn row payload still parses
+// forgiving to null - only the store touch is guarded.
+export type AuthProbesStorePhase = "read" | "write";
+
+export function authProbesStoreFailureSummary(phase: AuthProbesStorePhase, reason: string): string {
+  const clean = reason.replace(/\s+/g, " ").trim() || "unknown error";
+  return ("Auth probes store " + phase + " failed: " + clean).slice(0, 200);
+}
+
+/**
+ * The reason a auth-probes-store-failed line carries (census sprint
+ * 2026-11-17): recordAuthProbesStoreFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function authProbesStoreFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
+export function recordAuthProbesStoreFailure(root: string, phase: AuthProbesStorePhase, error: unknown): void {
+  const reason = authProbesStoreFailureReason(error);
+  recordActivity(root, "sam", "auth-probes-store-failed", authProbesStoreFailureSummary(phase, reason));
+}
+
+function tagAuthProbesStoreLedgered(error: unknown): void {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    (error as { authProbesStoreLedgered?: boolean }).authProbesStoreLedgered = true;
+  }
+}
+
+export function isAuthProbesStoreLedgered(error: unknown): boolean {
+  return error !== null && (typeof error === "object" || typeof error === "function")
+    && (error as { authProbesStoreLedgered?: boolean }).authProbesStoreLedgered === true;
+}
+
+function failAuthProbesStore(root: string, phase: AuthProbesStorePhase, error: unknown): never {
+  if (!isAuthProbesStoreLedgered(error)) recordAuthProbesStoreFailure(root, phase, error);
+  tagAuthProbesStoreLedgered(error);
+  throw error;
+}
+
 function saveProbeStore(root: string, store: ProbeStore): void {
-  const db = openProbeStore(root);
+  let db: Database.Database;
+  try { db = openProbeStore(root); } catch (error) { failAuthProbesStore(root, "write", error); }
   try {
-    db.prepare("INSERT INTO auth_probes (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data").run(JSON.stringify(store));
-  } finally { db.close(); }
+    db!.prepare("INSERT INTO auth_probes (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data").run(JSON.stringify(store));
+  } catch (error) { failAuthProbesStore(root, "write", error); }
+  finally { db!.close(); }
 }
 
 // The store's read door: the last probe run's verdicts through
@@ -179,12 +244,14 @@ function saveProbeStore(root: string, store: ProbeStore): void {
 // creates nothing.
 export function readProbeStore(root: string): ProbeStore | null {
   if (!probeStoreExists(root)) return null;
-  const db = openProbeStore(root);
+  let db: Database.Database;
+  try { db = openProbeStore(root); } catch (error) { failAuthProbesStore(root, "read", error); }
   try {
-    const row = db.prepare("SELECT data FROM auth_probes WHERE id = 1").get() as { data: string } | undefined;
+    const row = db!.prepare("SELECT data FROM auth_probes WHERE id = 1").get() as { data: string } | undefined;
     if (!row) return null;
     try { return parseProbeStore(JSON.parse(row.data)); } catch { return null; }
-  } finally { db.close(); }
+  } catch (error) { failAuthProbesStore(root, "read", error); }
+  finally { db!.close(); }
 }
 
 export function authStatus(root: string, env: NodeJS.ProcessEnv = process.env): AuthStatus {
@@ -225,12 +292,61 @@ export function authCheckOk(status: { routes: AuthTarget[] }): boolean {
   return true;
 }
 
+// The auth status as a plain-text scorecard - the trending
+// surface a daily script job (sam-auth-status) P3-diffs, so a
+// held install stays silent and drift is the news (a key env
+// vanishing, a pin resolving to a different model, the engine
+// route going stale, a probe verdict landing). The status
+// record carries clock readings (the setup baseline's
+// verifiedAt, each probe's stamp and latency, the codex
+// expiry) and free-text probe reasons; NONE of them enter the
+// text - a probe contributes its bucket only, so two reads at
+// the same detected state are byte-identical. The scorecard
+// is a pure read: it creates nothing and spends no model
+// call, and probing stays the operator's --live act exactly
+// as item 2 left it.
+export function authStatusText(status: AuthStatus): string {
+  const lines: string[] = [];
+  lines.push("Auth status: " + (status.healthy ? "healthy" : "NOT healthy"));
+  lines.push("Provider: " + status.provider + " via " + (status.endpoint ?? "no endpoint") + ", key " + status.keyEnv + " " + status.key);
+  lines.push(status.setupVerified
+    ? "Setup baseline: " + status.setupVerified.model + (status.setupVerified.current ? " (still the chat route's model)" : " (no longer the chat route's model)")
+    : "Setup baseline: none recorded");
+  const row = (t: AuthTarget): string =>
+    t.target + ": " + (t.model ?? "no model") + " (" + t.source + ", tier " + t.tier + "), key " + t.keyEnv + " " + t.key + ", probe " + (t.lastProbe ? t.lastProbe.bucket : "never");
+  for (const t of status.routes) lines.push(row(t));
+  for (const t of status.profiles) lines.push(row(t));
+  for (const p of status.providers) lines.push("provider:" + p.id + ": " + (p.model ?? "no model") + " via " + (p.endpoint ?? "no endpoint") + ", key " + p.keyEnv + " " + p.key + ", probe " + (p.lastProbe ? p.lastProbe.bucket : "never"));
+  const probed = [...status.routes, ...status.profiles].filter(t => t.lastProbe).length + status.providers.filter(p => p.lastProbe).length;
+  const total = status.routes.length + status.profiles.length + status.providers.length;
+  lines.push(probed === 0
+    ? "Probes: none recorded - probing spends one real completion per distinct model and stays the operator's --live act"
+    : "Probes: recorded for " + String(probed) + " of " + String(total) + " targets");
+  const e = status.engine;
+  lines.push("Engine: " + e.provider + " cli-reuse, " + (!e.installed ? "not installed" : e.stale ? "installed, connection stale" : e.connected ? "installed and connected" : "installed, not connected"));
+  lines.push("Senses: " + (status.senses.installed ? "installed (" + (status.senses.binary ?? "unknown binary") + ")" : "not installed"));
+  lines.push("Codex: " + (status.codex.loggedIn ? "logged in" : status.codex.pending ? "login pending" : "not logged in"));
+  return lines.join("\n");
+}
+
 // Bucket a probe failure the way OpenClaw's models status --probe
 // does: the owner (and a script) needs the KIND of failure, not a
 // raw stack. Order matters: a 429 that mentions quota is a rate
 // limit; a 402 / insufficient-balance is billing.
+//
+// The text both the bucket tests and the persisted reason read is
+// composed through errorReason (the 2026-11-16 04:04 bridge seam):
+// Node's fetch wraps every transport failure in the same TypeError
+// "fetch failed" with the real reason on error.cause, so taking
+// err.message alone bucketed a dead endpoint correctly as network
+// but persisted a verdict naming nothing (DNS vs connect vs socket
+// vs TLS indistinguishable), and a signal riding only on the cause
+// could never move the bucket. errorReason walks the cause chain
+// (bounded, deduped), appends errno codes, redacts bot-token
+// segments, and collapses whitespace; causeless errors compose to
+// exactly their message, so they classify and read as before.
 export function classifyProbeError(err: unknown): { bucket: ProbeBucket; reason: string } {
-  const message = err instanceof Error ? err.message : String(err);
+  const message = errorReason(err);
   const name = err instanceof Error ? err.name : "";
   const reason = message.slice(0, 200);
   if (name === "AbortError" || /timed out|timeout/i.test(message)) return { bucket: "timeout", reason };
@@ -295,6 +411,94 @@ export async function probeAuth(root: string, env: NodeJS.ProcessEnv = process.e
   });
   saveProbeStore(root, { at, results });
   const bad = results.filter(r => r.bucket !== "ok");
-  recordActivity(root, "owner", "auth-probe", "Auth probe: " + (results.length - bad.length) + "/" + results.length + " targets ok (" + calls + " model call(s))" + (bad.length ? "; not ok: " + bad.map(r => r.target + "=" + r.bucket).join(", ") : ""));
+  recordActivity(root, "owner", "auth-probe", authProbeLedgerSummary(results.length - bad.length, results.length, calls, bad));
   return { at, results, ok: bad.length === 0, calls };
+}
+
+// The ONE writer for the auth probe's activity line, so the
+// history scorecard's parser below can never drift from the
+// seam it counts. The shape is byte-identical to what
+// probeAuth wrote inline before this writer existed.
+export function authProbeLedgerSummary(ok: number, total: number, calls: number, bad: ReadonlyArray<{ target: string; bucket: string }>): string {
+  return "Auth probe: " + String(ok) + "/" + String(total) + " targets ok (" + String(calls) + " model call(s))" + (bad.length ? "; not ok: " + bad.map(r => r.target + "=" + r.bucket).join(", ") : "");
+}
+
+// The auth probe history scorecard (2026-11-21, the
+// measured-proof series): every completed auth probe has
+// ledgered as an auth-probe line since the probe landed -
+// until now as inline concatenation at the seam, with no ONE
+// writer and no fold, so how many probe runs ever completed,
+// how their ok/total targets and model calls sum, and which
+// failure buckets have ever appeared was invisible as a
+// trend (the probe store is a singleton holding only the
+// LAST run's verdicts, overwritten on every probe, and the
+// auth status scorecard reads that current state, never the
+// history). A not-ok target is a route or pin that would die
+// in a turn, so the verdict is attention only when any
+// not-ok target was ever recorded or a line is unparseable,
+// else clear. This text folds the class to counts only, on
+// ONE line: runs, summed ok and total targets, summed model
+// calls, the latest run's ok/total, counts per fixed bucket,
+// and the total. No stamp, no actor, no target name, no
+// reason, and no verbatim summary enters the text. A pure
+// read: it creates nothing, probes nothing, and spends no
+// model call - the probe seam itself is untouched beyond
+// riding its ONE writer.
+export const AUTH_PROBE_BUCKETS = ["auth", "rate_limit", "billing", "timeout", "network", "empty", "missing", "error"] as const;
+
+export type AuthProbeSummary = { ok: number; total: number; calls: number; bad: Array<{ target: string; bucket: string }> };
+
+export function parseAuthProbeSummary(summary: string): AuthProbeSummary | null {
+  const m = /^Auth probe: (\d+)\/(\d+) targets ok \((\d+) model call\(s\)\)(?:; not ok: (.+))?$/.exec(summary);
+  if (!m) return null;
+  const ok = Number(m[1]);
+  const total = Number(m[2]);
+  const calls = Number(m[3]);
+  if (total < 1 || ok > total || calls > total) return null;
+  const bad: Array<{ target: string; bucket: string }> = [];
+  if (m[4] !== undefined) {
+    for (const part of m[4].split(", ")) {
+      const bm = /^([^,= ]+)=([a-z_]+)$/.exec(part);
+      if (!bm) return null;
+      if (!(AUTH_PROBE_BUCKETS as readonly string[]).includes(bm[2])) return null;
+      bad.push({ target: bm[1], bucket: bm[2] });
+    }
+  }
+  if (bad.length !== total - ok) return null;
+  return { ok, total, calls, bad };
+}
+
+export function authProbeHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "auth-probe" });
+  let runs = 0;
+  let okTargets = 0;
+  let totalTargets = 0;
+  let calls = 0;
+  let latestOk = 0;
+  let latestTotal = 0;
+  let unparseable = 0;
+  const buckets = new Map<string, number>(AUTH_PROBE_BUCKETS.map(b => [b, 0]));
+  for (const line of lines) {
+    const parsed = parseAuthProbeSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    runs += 1;
+    okTargets += parsed.ok;
+    totalTargets += parsed.total;
+    calls += parsed.calls;
+    latestOk = parsed.ok;
+    latestTotal = parsed.total;
+    for (const b of parsed.bad) buckets.set(b.bucket, (buckets.get(b.bucket) ?? 0) + 1);
+  }
+  const notOk = totalTargets - okTargets;
+  const parts: string[] = [];
+  parts.push("Auth probe history: " + (notOk > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(runs) + " runs");
+  parts.push(String(okTargets) + " ok targets");
+  parts.push(String(totalTargets) + " total targets");
+  parts.push(String(calls) + " model calls");
+  parts.push("latest " + String(latestOk) + "/" + String(latestTotal) + " targets ok");
+  for (const b of AUTH_PROBE_BUCKETS) parts.push(b + " " + String(buckets.get(b) ?? 0));
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }

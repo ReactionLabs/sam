@@ -5,12 +5,14 @@ import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
 import { commandCandidates, namedExecutable, probeDelimiter, probePlatform, type BinaryProbe } from "./bin-path.js";
-import { ChatStore } from "./chats.js";
-import { recordActivity } from "./activity.js";
+import { ChatStore, chatEngineListBlocker, findChatForEngineList } from "./chats.js";
+import { readActivity, recordActivity } from "./activity.js";
 import { codeRoot, recordExternalChange, runCodeCommand, type CodeRunner } from "./code.js";
-import { commitTaskPaths, gitRepoRoot, headFileContent, prepareTaskBranch, worktreeChanges, type CodingGitState } from "./git-work.js";
+import { codeRootGitBlocker, commitTaskPaths, gitRepoRoot, headFileContent, prepareTaskBranch, worktreeChanges, type CodingGitState } from "./git-work.js";
 import { verificationStatus } from "./verification.js";
+import { isEngineConnectionStoreLedgered, recordEngineConnectionStoreFailure } from "./engine-connection-failure.js";
 import type { GoldfishRecord } from "./goldfish.js";
+import { errorReason } from "./error-reason.js";
 
 /**
  * The managed coding-engine runtime (Phase D item 6, Dip's coder
@@ -137,6 +139,95 @@ function engineDbFile(root: string): string { return join(resolve(root), ".sam",
 // audits stay read-only. The P9 backup snapshots every
 // .sam/*.db generically, so the migrated store is carried with
 // no backup change.
+// Failure visibility (gap found 2026-11-15, hourly run
+// 19:04 EST): the engine store holds the managed
+// coding-engine queue - each run's actor, chat, spec,
+// status, engine output, recorded changes, verification,
+// review, and C4 git state - and every touch opened it
+// raw. listEngineTasks rides engineStatus (the dashboard
+// status payload, the morning brief, the CLI overview,
+// self-audit, and the eval battery); getEngineTask and
+// the row writes ride the heartbeat drain's transitions,
+// updateEngineTask, the ONE gate's engine executor, and
+// the CLI engine verbs. A dead engine.db threw into
+// whichever catch wrapped the call with the seam unnamed,
+// and no engine-store-failed kind existed (engine-failed
+// is the drain's run-outcome class, a different seam;
+// engine-connection-store-failed is the separate
+// route-marker store, already guarded), so the class was
+// uncountable, and any reader folding a dead store as
+// "no tasks" would silently empty the managed-run queue
+// dressed as an idle engine - a queued run's record gone
+// while its branch sandbox and the owner's approval
+// assume it still waits. Now the store's touches own
+// their failure (the coding precedent): a failed touch
+// ledgers ONE engine-store-failed line (phase read for
+// listEngineTasks / getEngineTask, write for
+// insertEngineTask / updateEngineTaskRow and every
+// mutation door riding them; actor sam; the verbatim
+// reason collapsed and capped; never any task record -
+// specs, outputs, and results are the owner's words, not
+// failure data), tags the error, and rethrows exactly, so
+// every caller's handling is unchanged and reads still
+// fail closed. A touch already ledgered by an inner door
+// keeps its one line and gains no second. Validation
+// errors (actor / spec / chat / queue-full refusals) are
+// not store failures and ledger nothing. An absent store
+// still reads empty with no line and creates nothing, and
+// torn row payloads still parse forgiving - only the
+// store touch is guarded.
+export type EngineStorePhase = "read" | "write";
+
+export function engineStoreFailureSummary(phase: EngineStorePhase, reason: string): string {
+  const clean = reason.replace(/\s+/g, " ").trim() || "unknown error";
+  return ("Engine store " + phase + " failed: " + clean).slice(0, 200);
+}
+
+/**
+ * The reason a engine-store-failed line carries (census sprint
+ * 2026-11-17): recordEngineStoreFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function engineStoreFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
+export function recordEngineStoreFailure(root: string, phase: EngineStorePhase, error: unknown): void {
+  const reason = engineStoreFailureReason(error);
+  recordActivity(root, "sam", "engine-store-failed", engineStoreFailureSummary(phase, reason));
+}
+
+function tagEngineStoreLedgered(error: unknown): void {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    (error as { engineStoreLedgered?: boolean }).engineStoreLedgered = true;
+  }
+}
+
+export function isEngineStoreLedgered(error: unknown): boolean {
+  return error !== null && (typeof error === "object" || typeof error === "function")
+    && (error as { engineStoreLedgered?: boolean }).engineStoreLedgered === true;
+}
+
+const ENGINE_STORE_VALIDATION = [/^Invalid actor$/, /^Invalid engine task spec$/, /^A chat is required$/, /^Engine queue is full$/, /^Engine task status is not a known engine status$/];
+
+function isEngineStoreValidation(error: unknown): boolean {
+  return error instanceof Error && ENGINE_STORE_VALIDATION.some(re => re.test(error.message));
+}
+
+function failEngineStore(root: string, phase: EngineStorePhase, error: unknown): never {
+  if (!isEngineStoreLedgered(error) && !isEngineStoreValidation(error)) recordEngineStoreFailure(root, phase, error);
+  if (!isEngineStoreValidation(error)) tagEngineStoreLedgered(error);
+  throw error;
+}
+
+function openEngineGuarded(root: string, phase: EngineStorePhase): Database.Database {
+  try { return openEngineStore(root); }
+  catch (error) { failEngineStore(root, phase, error); }
+}
 function openEngineStore(root: string): Database.Database {
   mkdirSync(join(resolve(root), ".sam"), { recursive: true });
   const db = openDatabase(engineDbFile(root));
@@ -164,36 +255,111 @@ function migrateLegacyEngine(db: Database.Database, root: string): void {
   importAll(data);
   renameSync(file, file + ".migrated");
 }
+// Status shape grading (gap found 2026-12-05, hourly
+// run 23:04 EST): rowToTask cast each stored row's JSON
+// straight to EngineTask, so a stored status rode the
+// fold ungraded while status IS the queue's
+// classification - the drain runs only "queued", stale
+// recovery fails only "running", engineStatus counts by
+// exact match, and queueEngineTask's MAX_OPEN bound
+// counts only queued-or-running rows. Proven against
+// the built dist beside one clean queued task: a task
+// stored with status "QUEUED" (the folded form) read
+// back raw, status stored as 42 and as "pending" read
+// back raw the same way, and engineStatus counted 1
+// queued of the 4 stored tasks, so a managed run with a
+// misshapen status would strand in the queue forever
+// with no error and no ledger line, and a queue of
+// misshapen rows also understates the bound that keeps
+// the queue finite. The fold now grades every parsed
+// record through assertEngineTaskStatus: a stored
+// status that is not exactly one of the five known
+// statuses dies on this named plain Error (the shape
+// only, never the value), and the grade rides this
+// store's own validation exemption
+// (ENGINE_STORE_VALIDATION above): a shape failure is
+// not a store failure and ledgers no
+// engine-store-failed line - the error propagates
+// plainly to the caller that acts on the read (the
+// background status precedent, expressed through this
+// store's mechanism). Per-record isolation is
+// impossible by the fold's own logic: list folds the
+// whole queue into the status payload, the queue cap,
+// and the drain's selection, so a skipped record would
+// silently drop a task from all three. rowToTask keeps
+// its torn-JSON contract (an unparseable row still
+// reads as no task; only a parsed record is graded).
+// queueEngineTask and the drain's transitions write
+// every status by construction ("queued" at insert,
+// "running" / "done" / "blocked" / "failed" at the
+// transitions), so a status outside the vocabulary
+// exists only from a pre-grade record or a hand edit
+// of engine.db.
+export function assertEngineTaskStatus(task: EngineTask): void {
+  if (task.status !== "queued" && task.status !== "running" && task.status !== "done" && task.status !== "blocked" && task.status !== "failed") throw Error("Engine task status is not a known engine status");
+}
 function rowToTask(data: string): EngineTask | null {
-  try { const value: unknown = JSON.parse(data); return value && typeof value === "object" ? value as EngineTask : null; }
-  catch { return null; }
+  let value: unknown;
+  try { value = JSON.parse(data); } catch { return null; }
+  if (!value || typeof value !== "object") return null;
+  const task = value as EngineTask;
+  assertEngineTaskStatus(task);
+  return task;
 }
 export function listEngineTasks(root: string): EngineTask[] {
   if (!existsSync(engineDbFile(root)) && !existsSync(engineFile(root))) return [];
-  const db = openEngineStore(root);
+  const db = openEngineGuarded(root, "read");
   try {
     const rows = db.prepare("SELECT data FROM engine_tasks ORDER BY rowid").all() as Array<{ data: string }>;
     const items: EngineTask[] = [];
     for (const row of rows) { const task = rowToTask(row.data); if (task) items.push(task); }
     return items;
-  } finally { db.close(); }
+  } catch (error) { failEngineStore(root, "read", error); }
+  finally { db.close(); }
+}
+/** The engine list --chat filter door's names over
+ *  the chat registry's ONE source (chatEngineListBlocker
+ *  in chats.ts): engineListChatBlocker reads whether a
+ *  GIVEN --chat can be named at all, and
+ *  findEngineTasksForList resolves it FIRST through
+ *  findChatForEngineList and filters only by the
+ *  resolved canonical id; no --chat lists every task,
+ *  unchanged. The resolution runs BEFORE
+ *  listEngineTasks on purpose: a refused list reads
+ *  no task and creates no engine store (that read on
+ *  a storeless install creates nothing, and the gate
+ *  keeps it that way). listEngineTasks keeps its
+ *  permissive contract for internal callers (the
+ *  drain, engineStatus, the history scorecard, and
+ *  the push door's registry read name their chat by
+ *  construction or not at all). */
+export function engineListChatBlocker(root: string, chat: string): string | null {
+  return chatEngineListBlocker(root, chat);
+}
+export function findEngineTasksForList(root: string, opts: { chat?: string } = {}): EngineTask[] {
+  const chatId = opts.chat !== undefined ? findChatForEngineList(root, opts.chat).id : undefined;
+  const items = listEngineTasks(root);
+  return chatId === undefined ? items : items.filter(t => t.chatId === chatId);
 }
 export function getEngineTask(root: string, id: string): EngineTask | null {
   if (!existsSync(engineDbFile(root)) && !existsSync(engineFile(root))) return null;
-  const db = openEngineStore(root);
+  const db = openEngineGuarded(root, "read");
   try {
     const row = db.prepare("SELECT data FROM engine_tasks WHERE id = ?").get(id) as { data: string } | undefined;
     return row ? rowToTask(row.data) : null;
-  } finally { db.close(); }
+  } catch (error) { failEngineStore(root, "read", error); }
+  finally { db.close(); }
 }
 function insertEngineTask(root: string, item: EngineTask): void {
-  const db = openEngineStore(root);
+  const db = openEngineGuarded(root, "write");
   try { db.prepare("INSERT INTO engine_tasks (id, data) VALUES (?, ?)").run(item.id, JSON.stringify(item)); }
+  catch (error) { failEngineStore(root, "write", error); }
   finally { db.close(); }
 }
 function updateEngineTaskRow(root: string, item: EngineTask): void {
-  const db = openEngineStore(root);
+  const db = openEngineGuarded(root, "write");
   try { db.prepare("UPDATE engine_tasks SET data = ? WHERE id = ?").run(JSON.stringify(item), item.id); }
+  catch (error) { failEngineStore(root, "write", error); }
   finally { db.close(); }
 }
 // The store's update door (the updateBackgroundTask /
@@ -208,6 +374,58 @@ export function updateEngineTask(root: string, id: string, patch: Partial<Engine
   const next: EngineTask = { ...current, ...patch, id: current.id };
   updateEngineTaskRow(root, next);
   return next;
+}
+
+function normalizeEngineTaskId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+function describeEngineTask(t: Pick<EngineTask, "id" | "actor" | "status">): string {
+  return t.id + " (actor \"" + t.actor + "\", status \"" + t.status + "\")";
+}
+
+/** The engine gate for the engine push door
+ *  (refusal-class sweep, 2026-11-29): CLI `engine push
+ *  <task-id>` rode listEngineTasks().find with a raw id in
+ *  the CLI door itself, so an unknown id - or a real task id
+ *  typed folded (upper-case, or without its hyphens) - died
+ *  on the bare "Unknown engine task: <id>", naming no
+ *  registry and offering no fold correction, at the door
+ *  the owner uses to propose pushing a finished engine
+ *  run's sam/<task> branch (the proposal itself rides the
+ *  ONE gate; this door is where a mistyped id silently loses
+ *  the branch it meant). enginePushBlocker is the ONE
+ *  source over the engine task registry for this door (the
+ *  blocker takes the registry list, the
+ *  approvalInspectBlocker shape for function stores): an
+ *  exact id in ANY state reads no blocker - resolution is
+ *  not a state judgment, and the door's own branch and
+ *  pending-changes checks stay the ONE source for whether a
+ *  resolved task can be proposed; anything else refuses
+ *  with the value echoed and the engine tasks named as the
+ *  registry, each described ONLY by id, actor, and status
+ *  via describeEngineTask - a task's title, spec, and
+ *  result never enter a refusal - plus a fold correction
+ *  when exactly one task id matches folded for case and
+ *  separators via normalizeEngineTaskId.
+ *  findEngineTaskForPush resolves through the blocker
+ *  before anything is proposed. listEngineTasks /
+ *  getEngineTask keep their contracts for internal callers
+ *  (the drain, the dashboard, and the ONE gate's engine
+ *  executor ride them) - the seam stays as it is by design. */
+export function enginePushBlocker(tasks: readonly Pick<EngineTask, "id" | "actor" | "status">[], value: unknown): string | null {
+  if (typeof value === "string" && tasks.some(t => t.id === value)) return null;
+  const registry = tasks.length ? tasks.map(describeEngineTask).join(", ") : "none";
+  const target = typeof value === "string" ? normalizeEngineTaskId(value) : "";
+  const matches = target ? tasks.filter(t => normalizeEngineTaskId(t.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown engine task \"" + String(value) + "\". Engine tasks: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+
+export function findEngineTaskForPush(root: string, id: string): EngineTask {
+  const found = getEngineTask(root, id);
+  if (found) return found;
+  throw new Error(enginePushBlocker(listEngineTasks(root), id) ?? "Unknown engine task \"" + id + "\"");
 }
 
 /** The engine binary this install would run: the operator's
@@ -264,9 +482,24 @@ export function selectedEngineProvider(root: string): EngineRunProvider {
     if (!table) return "claude-code";
     const row = db.prepare("SELECT data FROM engine_provider WHERE id = 1").get() as { data: string } | undefined;
     if (!row) return "claude-code";
-    const value = JSON.parse(row.data) as { provider?: unknown };
+    // A torn row payload is data, not a store failure: it
+    // parses forgiving to the default with no ledger line,
+    // exactly as the store's own reader treats it.
+    let value: { provider?: unknown };
+    try { value = JSON.parse(row.data) as { provider?: unknown }; } catch { return "claude-code"; }
     return value?.provider === "codex" ? "codex" : "claude-code";
-  } catch { return "claude-code"; }
+  } catch (error) {
+    // The mirror still folds to the default exactly as before
+    // (a run must never die on a provider read), but the fold
+    // is now countable: one engine-connection-store-failed
+    // line at phase resolve per failed touch (the
+    // dashboard-config coreActor precedent), never a second
+    // line for a touch the store already ledgered.
+    if (!isEngineConnectionStoreLedgered(error)) {
+      try { recordEngineConnectionStoreFailure(root, "resolve", error); } catch { /* the ledger never breaks the fold */ }
+    }
+    return "claude-code";
+  }
   finally { try { db?.close(); } catch { /* already closed */ } }
 }
 
@@ -314,9 +547,54 @@ export function validateEngineDetail(root: string, detail: string, env: NodeJS.P
   const chatId = typeof s.chatId === "string" && s.chatId ? s.chatId : null;
   if (!codeRoot(root)) throw new Error("No code root is designated on this install, so an engine run has nowhere to work. The operator designates one with: sam code set-root <path>.");
   if (!gitRepoRoot(root)) throw new Error("The designated code root is not a git repository rooted at itself - engine runs work inside the C4 branch sandbox (a sam/<task> branch in that repo), never in an unbranched tree. Initialize or designate a git tree first.");
+  // The branch sandbox refuses a dirty tree (or an unborn HEAD)
+  // before the engine ever runs, deterministically - so a card
+  // shown for that tree can only queue a run whose only outcome
+  // is blocked. This validation is the proposal-time bar ("a
+  // card that cannot execute is never shown"), so the refusal
+  // belongs here too, in the probe's own words (the ONE source
+  // the drain's block reason also rides).
+  const gitBlocker = codeRootGitBlocker(root);
+  if (gitBlocker) throw new Error(gitBlocker);
   const provider = selectedEngineProvider(root);
   if (!engineRunBinary(provider, env)) throw new Error(notInstalledMessage(provider));
   return { task, chatId, provider };
+}
+
+function normalizeEngineProfileName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+/** The ONE source for why an engine run cannot be queued
+ *  for this actor profile: the name is not in the profile registry
+ *  ("sam", the implicit core profile, plus every registered
+ *  agent), so a run bound to it would be accounted to no one -
+ *  the record sits in the queue under an actor that is no
+ *  profile, its ledger line carries that same phantom actor,
+ *  and the run's work is accounted to a profile that resolves
+ *  no registered profile. The terminal queue door (CLI
+ *  `engine queue --actor`) rides this source and refuses
+ *  before queuing anything, and the gate-level propose door
+ *  (CLI `engine propose --actor`) rides the same source and
+ *  refuses before proposing anything - a card bound to a
+ *  phantom actor would queue its run under that actor on
+ *  approval. When exactly one valid profile
+ *  matches the bad name folded for case and separators, the
+ *  refusal names it ("Second Shift" -> "second-shift"). Null
+ *  means the profile can be named. queueEngineTask itself
+ *  stays permissive by design: a profile removed after a run
+ *  names it leaves the record with its stored actor, and the
+ *  ONE gate's approved engine execution names its actor by
+ *  construction (the proposal's actor, itself named by the
+ *  speaking chat), so queueEngineTask is NOT gated. */
+export function engineProfileBlocker(root: string, profile: string): string | null {
+  const db = new ChatStore(root);
+  let names: string[];
+  try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+  if (names.includes(profile)) return null;
+  const target = normalizeEngineProfileName(profile ?? "");
+  const matches = target ? names.filter(n => normalizeEngineProfileName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown profile \"" + profile + "\" in engine detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
 }
 
 export function queueEngineTask(root: string, input: { actor: string; chatId: string; spec: string }): EngineTask {
@@ -341,8 +619,167 @@ export function queueEngineTask(root: string, input: { actor: string; chatId: st
     changes: [], unreviewable: [], verification: null, review: null, git: null,
   };
   insertEngineTask(root, item);
-  recordActivity(root, input.actor, "engine-queued", "Queued engine run (" + engineRunProviderLabel(provider) + "): " + item.title);
+  recordActivity(root, input.actor, "engine-queued", engineQueuedLedgerSummary(engineRunProviderLabel(provider), item.title));
   return item;
+}
+
+// The ONE writers for the engine run lifecycle's activity
+// lines, so the history scorecard's parsers below can never
+// drift from the seams they count. The shapes are
+// byte-identical to what queueEngineTask and
+// drainEngineTasks wrote inline before these writers
+// existed; the blocked and failed writers own the 120-char
+// reason cap the close seam applied inline.
+export function engineQueuedLedgerSummary(providerLabel: string, title: string): string {
+  return "Queued engine run (" + providerLabel + "): " + title;
+}
+export function engineStartedLedgerSummary(title: string): string {
+  return "Engine run started: " + title;
+}
+export function engineDoneLedgerSummary(title: string, files: number): string {
+  return "Engine run done and verified: " + title + " (" + files + " file(s))";
+}
+export function engineBlockedLedgerSummary(title: string, reason: string): string {
+  return "Engine run blocked: " + title + " - " + reason.slice(0, 120);
+}
+export function engineFailedLedgerSummary(title: string, reason: string): string {
+  return "Engine run failed: " + title + " - " + reason.slice(0, 120);
+}
+export function engineDiedLedgerSummary(title: string): string {
+  return "Engine run died mid-run: " + title;
+}
+export function engineReviewLedgerSummary(verdict: string, title: string): string {
+  return "Self-review " + verdict + " for engine run: " + title;
+}
+
+// The engine history scorecard (2026-11-21, the
+// measured-proof series): every managed engine run has
+// ledgered as an engine-queued / engine-started /
+// engine-done / engine-blocked / engine-failed /
+// engine-review line since the C6 runtime landed - until
+// now as inline concatenation at the seams, with no ONE
+// writer and no fold, so how many runs were ever queued,
+// started, verified done, blocked, failed, or reviewed was
+// invisible in aggregate (engineStatus reads only the
+// current store - a done, blocked, or failed row is
+// overwritten in place as the next run closes, and a
+// recovered stale task's died-mid-run failure leaves no
+// current-state trace). A blocked or failed run is the
+// signal of the six - a run that did not land verified,
+// reviewed, and committed - so the verdict is attention
+// only when any blocked or failed was ever recorded or a
+// line is unparseable, else clear. This text folds the six
+// classes to counts only, on ONE line: queued, started,
+// done, blocked, failed, and review counts, the
+// distinct-title count as a number only, and the total. No
+// stamp, no actor, no title, no provider label, no reason,
+// no review verdict, and no verbatim summary enters the
+// text - the summaries carry task titles, provider labels,
+// and closing reasons, which are the owner's words, and
+// the fold consumes and never prints them. A pure read: it
+// creates nothing, queues nothing, and drains nothing -
+// the engine seams themselves are untouched beyond riding
+// their ONE writers.
+export function parseEngineQueuedSummary(summary: string): { provider: string; title: string } | null {
+  const m = /^Queued engine run \((.+)\): (.+)$/.exec(summary);
+  if (!m || !m[1].trim() || !m[2].trim()) return null;
+  return { provider: m[1], title: m[2] };
+}
+export function parseEngineStartedSummary(summary: string): { title: string } | null {
+  const m = /^Engine run started: (.+)$/.exec(summary);
+  if (!m || !m[1].trim()) return null;
+  return { title: m[1] };
+}
+export function parseEngineDoneSummary(summary: string): { title: string; files: number } | null {
+  const m = /^Engine run done and verified: (.+) \((\d+) file\(s\)\)$/.exec(summary);
+  if (!m || !m[1].trim()) return null;
+  return { title: m[1], files: Number(m[2]) };
+}
+export function parseEngineBlockedSummary(summary: string): { title: string } | null {
+  const m = /^Engine run blocked: (.+) - (.+)$/.exec(summary);
+  if (!m || !m[1].trim() || !m[2].trim()) return null;
+  return { title: m[1] };
+}
+export function parseEngineFailedSummary(summary: string): { title: string } | null {
+  const died = /^Engine run died mid-run: (.+)$/.exec(summary);
+  if (died) {
+    if (!died[1].trim()) return null;
+    return { title: died[1] };
+  }
+  const m = /^Engine run failed: (.+) - (.+)$/.exec(summary);
+  if (!m || !m[1].trim() || !m[2].trim()) return null;
+  return { title: m[1] };
+}
+export function parseEngineReviewSummary(summary: string): { verdict: string; title: string } | null {
+  const m = /^Self-review (.+) for engine run: (.+)$/.exec(summary);
+  if (!m || !m[1].trim() || !m[2].trim()) return null;
+  return { verdict: m[1], title: m[2] };
+}
+
+export function engineHistoryScorecardText(root: string): string {
+  const queuedLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "engine-queued" });
+  const startedLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "engine-started" });
+  const doneLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "engine-done" });
+  const blockedLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "engine-blocked" });
+  const failedLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "engine-failed" });
+  const reviewLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "engine-review" });
+  let queued = 0;
+  let started = 0;
+  let done = 0;
+  let blocked = 0;
+  let failed = 0;
+  let reviews = 0;
+  let unparseable = 0;
+  const titles = new Set<string>();
+  for (const line of queuedLines) {
+    const parsed = parseEngineQueuedSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    queued += 1;
+    titles.add(parsed.title);
+  }
+  for (const line of startedLines) {
+    const parsed = parseEngineStartedSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    started += 1;
+    titles.add(parsed.title);
+  }
+  for (const line of doneLines) {
+    const parsed = parseEngineDoneSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    done += 1;
+    titles.add(parsed.title);
+  }
+  for (const line of blockedLines) {
+    const parsed = parseEngineBlockedSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    blocked += 1;
+    titles.add(parsed.title);
+  }
+  for (const line of failedLines) {
+    const parsed = parseEngineFailedSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    failed += 1;
+    titles.add(parsed.title);
+  }
+  for (const line of reviewLines) {
+    const parsed = parseEngineReviewSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    reviews += 1;
+    titles.add(parsed.title);
+  }
+  const total = queuedLines.length + startedLines.length + doneLines.length + blockedLines.length + failedLines.length + reviewLines.length;
+  const parts: string[] = [];
+  parts.push("Engine history: " + (blocked > 0 || failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(queued) + " queued");
+  parts.push(String(started) + " started");
+  parts.push(String(done) + " done");
+  parts.push(String(blocked) + " blocked");
+  parts.push(String(failed) + " failed");
+  parts.push(String(reviews) + " reviews");
+  parts.push(String(titles.size) + " distinct titles");
+  parts.push(String(total) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 
 function postToChat(root: string, chatId: string, text: string): void {
@@ -442,7 +879,7 @@ export async function drainEngineTasks(root: string, deps: EngineDrainDeps = {})
       if (t.status === "running" && t.startedAt && now - Date.parse(t.startedAt) > STALE_RUNNING_MS) {
         updateEngineTask(root, t.id, { status: "failed", finishedAt: new Date().toISOString(), result: "Runner stopped mid-run; marked failed by the next drain." });
         recovered.push(t.id);
-        recordActivity(root, t.actor, "engine-failed", "Engine run died mid-run: " + t.title);
+        recordActivity(root, t.actor, "engine-failed", engineDiedLedgerSummary(t.title));
       }
     }
     // One engine run per drain: an engine pass is the heaviest work
@@ -453,7 +890,7 @@ export async function drainEngineTasks(root: string, deps: EngineDrainDeps = {})
       const found = getEngineTask(root, task.id);
       if (!found || found.status !== "queued") continue;
       const current = updateEngineTask(root, task.id, { status: "running", startedAt: new Date().toISOString() }) ?? found;
-      recordActivity(root, current.actor, "engine-started", "Engine run started: " + current.title);
+      recordActivity(root, current.actor, "engine-started", engineStartedLedgerSummary(current.title));
       const close = (status: EngineStatus, result: string) => {
         // Carry every field the run accumulated on `current` - the
         // record on disk only holds what the mid-run updates wrote.
@@ -465,15 +902,15 @@ export async function drainEngineTasks(root: string, deps: EngineDrainDeps = {})
         });
         if (!done) return;
         postToChat(root, current.chatId, engineSummaryText(done));
-        if (status === "done") { ran.push(task.id); recordActivity(root, current.actor, "engine-done", "Engine run done and verified: " + current.title + " (" + done.changes.length + " file(s))"); }
-        else if (status === "blocked") { blocked.push(task.id); recordActivity(root, current.actor, "engine-blocked", "Engine run blocked: " + current.title + " - " + result.slice(0, 120)); }
-        else { failed.push(task.id); recordActivity(root, current.actor, "engine-failed", "Engine run failed: " + current.title + " - " + result.slice(0, 120)); }
+        if (status === "done") { ran.push(task.id); recordActivity(root, current.actor, "engine-done", engineDoneLedgerSummary(current.title, done.changes.length)); }
+        else if (status === "blocked") { blocked.push(task.id); recordActivity(root, current.actor, "engine-blocked", engineBlockedLedgerSummary(current.title, result)); }
+        else { failed.push(task.id); recordActivity(root, current.actor, "engine-failed", engineFailedLedgerSummary(current.title, result)); }
       };
       // C4 branch sandbox first: the engine never runs in an
       // unbranched tree or on top of the owner's uncommitted work.
       let gitState: CodingGitState | null = null;
       try { gitState = prepareTaskBranch(root, current); }
-      catch (e) { gitState = { mode: "refused", branch: null, baseSha: null, commits: [], pending: [], error: e instanceof Error ? e.message : "Git preparation failed" }; }
+      catch (e) { gitState = { mode: "refused", branch: null, baseSha: null, commits: [], pending: [], error: e instanceof Error ? errorReason(e) : "Git preparation failed" }; }
       current.git = gitState;
       updateEngineTask(root, task.id, { git: gitState });
       if (gitState.mode !== "branch") {
@@ -497,7 +934,7 @@ export async function drainEngineTasks(root: string, deps: EngineDrainDeps = {})
       const runner = deps.runEngine ?? defaultEngineRunner;
       let outcome: { exitCode: number | null; output: string; timedOut?: boolean };
       try { outcome = await runner(binary, engineArgv(current, provider), base, ENGINE_TIMEOUT_MS); }
-      catch (e) { outcome = { exitCode: null, output: e instanceof Error ? e.message : String(e) }; }
+      catch (e) { outcome = { exitCode: null, output: errorReason(e) }; }
       current.exitCode = outcome.exitCode;
       current.output = (outcome.output ?? "").slice(-OUTPUT_TAIL_CHARS);
       updateEngineTask(root, task.id, { exitCode: current.exitCode, output: current.output });
@@ -515,7 +952,7 @@ export async function drainEngineTasks(root: string, deps: EngineDrainDeps = {})
       // base and ledger each recordable one through the C1 shape.
       let changes: Array<{ path: string; deleted: boolean }> = [];
       try { changes = worktreeChanges(root); }
-      catch (e) { close("blocked", "The engine finished, but SAM could not enumerate its changes: " + (e instanceof Error ? e.message : String(e)).slice(0, 200)); continue; }
+      catch (e) { close("blocked", "The engine finished, but SAM could not enumerate its changes: " + errorReason(e).slice(0, 200)); continue; }
       const recorded: string[] = []; const unreviewable: string[] = [];
       for (const change of changes) {
         if (change.deleted) { unreviewable.push(change.path + " (deleted)"); continue; }
@@ -545,7 +982,7 @@ export async function drainEngineTasks(root: string, deps: EngineDrainDeps = {})
       try {
         await runCodeCommand(root, current.actor, "build", { runner: deps.codeRunner });
         await runCodeCommand(root, current.actor, "test", { runner: deps.codeRunner });
-      } catch (e) { verifyError = e instanceof Error ? e.message : String(e); }
+      } catch (e) { verifyError = errorReason(e); }
       const vstate = verificationStatus(root).state;
       current.verification = verifyError ? "unavailable: " + verifyError.slice(0, 160) : vstate;
       updateEngineTask(root, task.id, { verification: current.verification });
@@ -562,8 +999,8 @@ export async function drainEngineTasks(root: string, deps: EngineDrainDeps = {})
         try {
           const record = await deps.review(current);
           reviewOutcome = record.verdict + ": " + record.summary;
-          recordActivity(root, current.actor, "engine-review", "Self-review " + record.verdict + " for engine run: " + current.title);
-        } catch (e) { reviewUnavailable = e instanceof Error ? e.message : "Self-review failed"; }
+          recordActivity(root, current.actor, "engine-review", engineReviewLedgerSummary(record.verdict, current.title));
+        } catch (e) { reviewUnavailable = e instanceof Error ? errorReason(e) : "Self-review failed"; }
         current.review = reviewUnavailable ? "unavailable: " + reviewUnavailable.slice(0, 240) : reviewOutcome;
         updateEngineTask(root, task.id, { review: current.review });
         if (reviewUnavailable) {
@@ -579,7 +1016,7 @@ export async function drainEngineTasks(root: string, deps: EngineDrainDeps = {})
       // branch (C4). Anything left pending closes blocked.
       gitState.pending = [...recorded];
       try { commitTaskPaths(root, gitState, [...recorded], 1, current.title); gitState.error = null; }
-      catch (e) { gitState.error = e instanceof Error ? e.message : "git commit failed"; }
+      catch (e) { gitState.error = e instanceof Error ? errorReason(e) : "git commit failed"; }
       current.git = gitState;
       updateEngineTask(root, task.id, { git: gitState });
       if (gitState.pending.length) {

@@ -2,6 +2,8 @@ import { existsSync, readFileSync, renameSync, mkdirSync, lstatSync } from "node
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
+import { readActivity, recordActivity } from "./activity.js";
+import { errorReason } from "./error-reason.js";
 
 /**
  * Deferred tool loading (Harness Implementation Order item 4, Dip
@@ -61,7 +63,7 @@ export const LOADER_TOOL_DEF: Record<string, unknown> = {
   type: "function",
   function: {
     name: LOADER_TOOL_NAME,
-    description: "Load additional tools into this chat session by their exact names from the deferred tools list in your instructions. Loaded tools become callable from your next step onward and stay loaded for the whole chat - loading a tool that is already loaded is a no-op that changes nothing, so never load the same tool twice. Load only what the task needs, then use it.",
+    description: "Load additional tools into this chat session by their exact names from the deferred tools list in your instructions. Names are exact: a name that differs only in case or separators loads nothing, and the reply names the exact name it should have been when exactly one tool matches it folded that way; a name with no match is not a tool in this chat. Loaded tools become callable from your next step onward and stay loaded for the whole chat - loading a tool that is already loaded is a no-op that changes nothing, so never load the same tool twice. Load only what the task needs, then use it.",
     parameters: { type: "object", properties: { names: { type: "array", items: { type: "string" } } }, required: ["names"], additionalProperties: false },
   },
 };
@@ -167,6 +169,58 @@ export function trimRoundBlocks(messages: Array<Record<string, unknown>>, cap = 
   return dropped;
 }
 
+// The ONE writer for the turn-history-trimmed ledger line:
+// both chat loops' trimTurnHistory seams ledger exactly this
+// shape when a turn's request history crosses the cap and its
+// oldest completed rounds fold out of the model's working
+// window, so the writer and the scorecard's parser below can
+// never drift.
+export function historyTrimLedgerSummary(dropped: number): string {
+  return "Folded " + dropped + " older completed round(s) out of this turn's request history to stay inside the model request limit; the work itself stays in the transcript and the ledger";
+}
+
+// The history-trim scorecard (2026-11-19, the measured-proof
+// series): turns long enough to cross the request message cap
+// have ledgered as "turn-history-trimmed" lines in the one
+// fixed shape above since the trim landed, but the class was
+// never folded, so how often turns outgrow the model's
+// working window - and how many rounds they shed doing it -
+// was invisible in aggregate. The trim itself is the
+// mechanism working as designed (the work stays in the
+// transcript and the ledger), so the verdict is attention
+// only on an unparseable line, else clear. This text folds
+// the whole ledger's trim lines to counts only, on ONE line:
+// the trimmed-turn count, the summed folded rounds, and the
+// total. A summary matching no fixed shape counts toward the
+// total and the unparseable count only, and is never printed.
+// No stamp, no actor, and no verbatim summary enters the
+// text, so a day no turn trims is byte-identical and
+// P3-silent, and a malformed line is the news. A pure read:
+// it creates nothing, spends no model call, and trims
+// nothing - the ledger and the trim seams are untouched.
+export function parseHistoryTrimSummary(summary: string): { rounds: number } | null {
+  const m = /^Folded (\d+) older completed round\(s\) out of this turn's request history to stay inside the model request limit; the work itself stays in the transcript and the ledger$/.exec(summary);
+  if (!m) return null;
+  return { rounds: Number(m[1]) };
+}
+export function historyTrimScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "turn-history-trimmed" });
+  let rounds = 0;
+  let unparseable = 0;
+  for (const line of lines) {
+    const parsed = parseHistoryTrimSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    rounds += parsed.rounds;
+  }
+  const parts: string[] = [];
+  parts.push("History trims: " + (unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(lines.length - unparseable) + " trimmed turns");
+  parts.push(String(rounds) + " rounds folded");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
+}
+
 /** Loader-loop guard (Turn honesty remainder, live evidence
  *  2026-11-10): a history-poisoned chat can spend every round
  *  calling sam_load_tools and never act - the turn then ended
@@ -203,13 +257,61 @@ export function loaderLoopFallbackAnswer(executed: string[]): string {
  *  whose every valid name is already loaded for this chat is a no-op -
  *  it spends no budget, executes nothing, and says plainly that the
  *  tools are already there to be called. */
-export function alreadyLoadedAck(already: string[], unknown: string[]): Record<string, unknown> {
+export function alreadyLoadedAck(already: string[], unknown: string[], validNames?: Iterable<string>): Record<string, unknown> {
+  const corrections = validNames ? loaderNameCorrections(unknown, validNames) : {};
+  const unknownNote = loaderUnknownNote(unknown, corrections);
   return {
     status: "already-loaded",
     alreadyAvailable: already,
     unknown,
-    note: "These tools are already loaded for this chat and stay loaded - loading them again does nothing. Call the tool itself on your next step.",
+    ...(Object.keys(corrections).length ? { corrections } : {}),
+    note: "These tools are already loaded for this chat and stay loaded - loading them again does nothing. Call the tool itself on your next step." + (unknownNote ? " " + unknownNote : ""),
   };
+}
+
+function foldLoaderName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+/** The ONE source for what an unknown loader name should
+ *  have been: sam_load_tools takes tool names the model
+ *  types, and both chat loops (own-tools and connector)
+ *  plus the repeat-load acknowledgement report the names
+ *  that are not tools in the chat. Those reports carried
+ *  the bare names with no correction, so a folded name
+ *  ("Sam-Memory-Search", "SAM_MEMORY_SEARCH",
+ *  "sam memory search") loaded nothing and taught
+ *  nothing - the model guessed again, which is the seam
+ *  the loader-loop guard watches trip. When exactly one
+ *  valid tool name matches the unknown name folded for
+ *  case and separators, the correction names it; a name
+ *  with no fold match gets no entry here and is reported
+ *  by loaderUnknownNote as not a tool in this chat -
+ *  never an invented name. */
+export function loaderNameCorrections(unknown: string[], validNames: Iterable<string>): Record<string, string> {
+  const valid = [...validNames];
+  const out: Record<string, string> = {};
+  for (const name of unknown) {
+    const target = foldLoaderName(name);
+    if (!target) continue;
+    const matches = valid.filter(v => foldLoaderName(v) === target);
+    if (matches.length === 1) out[name] = matches[0];
+  }
+  return out;
+}
+
+/** The sentence a loader reply carries for its unknown
+ *  names: each name is either corrected (loaderName
+ *  Corrections found exactly one fold match) or named as
+ *  not a tool in this chat, and the rule is stated once -
+ *  tool names are exact, from the deferred tools list.
+ *  Null when there are no unknown names. */
+export function loaderUnknownNote(unknown: string[], corrections: Record<string, string>): string | null {
+  if (!unknown.length) return null;
+  const parts = unknown.map(n => corrections[n]
+    ? "\"" + n + "\" is not a tool name - did you mean \"" + corrections[n] + "\"? Load it by its exact name."
+    : "\"" + n + "\" is not a tool in this chat.");
+  return parts.join(" ") + " Tool names are exact: use the names from the deferred tools list in your instructions.";
 }
 
 /** Preparation-loop guard (Defect 1 generalization, 2026-11-14): the
@@ -232,6 +334,56 @@ export function prepLoopLedgerSummary(executed: string[], pureLoader: boolean): 
 
 export function prepLoopSteer(): string {
   return "Preparation-loop guard: you have spent two steps in a row on preparation - loading tools, or hire calls that created nothing - without using a single loaded tool. Preparation is not progress. The loader is now OFF for the rest of this turn. On your next step, call one of the tools already loaded for this chat and do the work, or answer from what you already have.";
+}
+
+// The loader-loop scorecard (2026-11-18, the measured-proof
+// series): the loader-loop guard and its preparation-loop
+// generalization ledger every stopped turn - kind
+// "loader-loop" for a pure loader trip, "preparation-loop"
+// for the generalized one, the steered variant carrying the
+// same base summary plus its suffix - but no daily surface
+// ever counted the stops, so a chat that started looping on
+// preparation again was invisible until the owner watched a
+// turn die. This text folds both kinds' lines to counts
+// only: the total, counts per fixed kind (loader /
+// preparation, an unmatched shape "other"), and the summed
+// calls the stopped turns spent. A summary matching neither
+// fixed shape counts as a stop and contributes no calls,
+// and is never printed. No stamp, no actor, no tool name,
+// no verbatim summary enters the text, so a day no turn is
+// stopped is byte-identical and P3-silent, and the first
+// new stopped turn is the news. A pure read: it creates
+// nothing, spends no model call, and retries nothing - the
+// ledger and the guard seam are untouched.
+export type LoaderLoopKind = "loader" | "preparation";
+export function parseLoaderLoopSummary(summary: string): { kind: LoaderLoopKind; calls: number } | null {
+  const loader = /^Loader loop stopped: \d+ consecutive loader-only rounds, (\d+) calls used/.exec(summary);
+  if (loader) return { kind: "loader", calls: Number(loader[1]) };
+  const prep = /^Preparation loop stopped: \d+ consecutive preparation-only rounds, (\d+) calls used/.exec(summary);
+  if (prep) return { kind: "preparation", calls: Number(prep[1]) };
+  return null;
+}
+export function loaderLoopScorecardText(root: string): string {
+  const lines = [
+    ...readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "loader-loop" }),
+    ...readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "preparation-loop" }),
+  ];
+  const kinds = new Map<string, number>();
+  let calls = 0;
+  for (const line of lines) {
+    const parsed = parseLoaderLoopSummary(line.summary);
+    const kind = parsed ? parsed.kind : "other";
+    kinds.set(kind, (kinds.get(kind) ?? 0) + 1);
+    if (parsed) calls += parsed.calls;
+  }
+  const byKind = [...kinds.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  const out: string[] = [];
+  out.push("Loader loops: " + (lines.length > 0 ? "attention" : "clear"));
+  out.push("Stopped turns: " + String(lines.length));
+  out.push("By kind: " + (byKind.length ? byKind.map(([kind, n]) => kind + " " + String(n)).join(", ") : "none"));
+  out.push("Calls used: " + String(calls));
+  out.push("Note: counts only, cumulative over the activity ledger - the scorecard never retries a turn or prints a tool name; a new stopped turn is the news");
+  return out.join("\n");
 }
 
 export function loaderDisabledStubContent(): string {
@@ -294,6 +446,81 @@ function loadsDbFile(root: string): string { return join(resolve(root), ".sam", 
 // loads nothing new writes nothing and creates no store.
 // The P9 backup snapshots every .sam/*.db generically, so
 // the migrated store is carried with no backup change.
+// Tool-loads store failure visibility (gap found 2026-11-16,
+// hourly run 01:04): the store above is the per-chat loaded
+// set every tiered turn rides - loadedTools feeds the current
+// loaded set on both chat loops (own-tools and
+// connector-chat), recordToolLoad persists a fresh load, and
+// touchToolLoads rotates a re-load back into the window -
+// and every touch opened it raw. A dead tool-loads.db threw
+// into whichever catch wrapped the turn with the seam
+// unnamed, and no tool-loads-store-failed kind existed, so
+// the class was uncountable, and any reader folding a dead
+// store as "no loads" would silently unload every tool a
+// chat already loaded dressed as a fresh session - the
+// model pays loader rounds again and windowed tools fall
+// out, with no trace it happened. Now the store's touches
+// own their failure (the skill-authors precedent, helpers
+// in this module): a failed touch ledgers ONE
+// tool-loads-store-failed line (phase read for loadedTools,
+// write for the touchToolLoads / recordToolLoad mutations;
+// actor sam; the verbatim reason collapsed and capped;
+// never any loaded-set record - chat ids and tool names
+// are session data, not failure data), tags the error, and
+// rethrows exactly, so every caller's handling is unchanged
+// and reads still fail closed. A touch already ledgered by
+// an inner door keeps its one line and gains no second
+// (recordToolLoad's and touchToolLoads' current-set reads
+// ride loadedTools). The exists check stays outside the
+// seam: an absent store still reads as no loads with no
+// line and creates nothing, and torn row payloads still
+// parse forgiving - only the store touch is guarded.
+export type ToolLoadsStorePhase = "read" | "write";
+
+export function toolLoadsStoreFailureSummary(phase: ToolLoadsStorePhase, reason: string): string {
+  const clean = reason.replace(/\s+/g, " ").trim() || "unknown error";
+  return ("Tool loads store " + phase + " failed: " + clean).slice(0, 200);
+}
+
+/**
+ * The reason a tool-loads-store-failed line carries (census sprint
+ * 2026-11-17): recordToolLoadsStoreFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function toolLoadsStoreFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
+export function recordToolLoadsStoreFailure(root: string, phase: ToolLoadsStorePhase, error: unknown): void {
+  const reason = toolLoadsStoreFailureReason(error);
+  recordActivity(root, "sam", "tool-loads-store-failed", toolLoadsStoreFailureSummary(phase, reason));
+}
+
+function tagToolLoadsStoreLedgered(error: unknown): void {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    (error as { toolLoadsStoreLedgered?: boolean }).toolLoadsStoreLedgered = true;
+  }
+}
+
+export function isToolLoadsStoreLedgered(error: unknown): boolean {
+  return error !== null && (typeof error === "object" || typeof error === "function")
+    && (error as { toolLoadsStoreLedgered?: boolean }).toolLoadsStoreLedgered === true;
+}
+
+function failToolLoadsStore(root: string, phase: ToolLoadsStorePhase, error: unknown): never {
+  if (!isToolLoadsStoreLedgered(error)) recordToolLoadsStoreFailure(root, phase, error);
+  tagToolLoadsStoreLedgered(error);
+  throw error;
+}
+
+function openToolLoadsGuarded(root: string, phase: ToolLoadsStorePhase): Database.Database {
+  try { return openToolLoadsStore(root); }
+  catch (error) { failToolLoadsStore(root, phase, error); }
+}
 function openToolLoadsStore(root: string): Database.Database {
   const dir = join(resolve(root), ".sam");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -335,11 +562,12 @@ function parseLoadedNames(data: string): string[] {
 
 export function loadedTools(root: string, chatId: string): string[] {
   if (!toolLoadsStoreExists(root)) return [];
-  const db = openToolLoadsStore(root);
+  const db = openToolLoadsGuarded(root, "read");
   try {
     const row = db.prepare("SELECT data FROM tool_loads WHERE chat_id = ?").get(chatId) as { data: string } | undefined;
     return row ? parseLoadedNames(row.data) : [];
-  } finally { db.close(); }
+  } catch (error) { failToolLoadsStore(root, "read", error); }
+  finally { db.close(); }
 }
 
 /** Rotate already-loaded names to the newest end of the stored
@@ -354,11 +582,12 @@ export function touchToolLoads(root: string, chatId: string, names: string[]): v
   if (!wanted.length) return;
   const next = [...current.filter(n => !wanted.includes(n)), ...wanted];
   if (next.every((n, i) => n === current[i])) return;
-  const db = openToolLoadsStore(root);
+  const db = openToolLoadsGuarded(root, "write");
   try {
     db.prepare("INSERT INTO tool_loads (chat_id, data) VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE SET data = excluded.data")
       .run(chatId, JSON.stringify(next));
-  } finally { db.close(); }
+  } catch (error) { failToolLoadsStore(root, "write", error); }
+  finally { db.close(); }
 }
 
 export function recordToolLoad(root: string, chatId: string, requested: string[], validNames: Set<string>): { loaded: string[]; unknown: string[] } {
@@ -370,11 +599,12 @@ export function recordToolLoad(root: string, chatId: string, requested: string[]
     if (!current.has(name)) { current.add(name); loaded.push(name); }
   }
   if (loaded.length) {
-    const db = openToolLoadsStore(root);
+    const db = openToolLoadsGuarded(root, "write");
     try {
       db.prepare("INSERT INTO tool_loads (chat_id, data) VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE SET data = excluded.data")
         .run(chatId, JSON.stringify([...current]));
-    } finally { db.close(); }
+    } catch (error) { failToolLoadsStore(root, "write", error); }
+    finally { db.close(); }
   }
   return { loaded, unknown };
 }

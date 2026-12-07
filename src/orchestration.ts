@@ -31,7 +31,7 @@ import { join, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
 import {
   ROLE_TOOLS, currentSpawnPool, listSubagents, ownerFold, profileToolNames,
   smallSpawnPool, spawnPoolRemaining, startBackgroundSubagent, updateSubagent,
@@ -40,12 +40,14 @@ import {
 import { parseReview } from "./team-runtime.js";
 import { ChatStore } from "./chats.js";
 import { codeRoot } from "./code.js";
+import { errorReason } from "./error-reason.js";
 
 export const ORCH_MAX_DEPTH = 2;
 export const ORCH_MAX_LANE_ATTEMPTS = 2;
 const ORCH_CONCURRENCY = 2;
 
 export type LaneKind = "research" | "build" | "verify" | "coordinate" | "general";
+export const LANE_KINDS: readonly LaneKind[] = ["research", "build", "verify", "coordinate", "general"];
 export type LaneStatus = "planned" | "assigned" | "working" | "verifying" | "done" | "failed" | "replaced";
 export type LaneVerdict = "verified" | "unverified" | "rejected";
 export type JobStatus = "planned" | "running" | "done" | "partial" | "blocked";
@@ -111,6 +113,24 @@ export const ORCH_LANE_BUDGETS: Record<LaneKind, { rounds: number; maxCalls: num
   general: { rounds: 2, maxCalls: 4 },
 };
 
+/**
+ * The budget one attempt of a lane is carved. Attempt 1 prices at the
+ * kind's base budget; a replacement attempt (attempt 2) is carved
+ * larger - one more round and twice the calls - because the failure
+ * that earns a replacement is so often exhaustion (the worker spent
+ * its turn orienting and ran out of steps before doing the work), and
+ * retrying exhaustion on the identical budget is a designed repeat of
+ * the same death. The carve is still clamped by the live pool in the
+ * runner, and the plan-time pool check keeps pricing attempt 1 only:
+ * a replacement is paid for by the retired worker's returned carve
+ * plus whatever pool remains, and a pool that cannot fund it fails
+ * the lane honestly at hire time.
+ */
+export function laneAttemptBudget(lane: Lane): { rounds: number; maxCalls: number } {
+  if (lane.attempts <= 1) return { rounds: lane.budget.rounds, maxCalls: lane.budget.maxCalls };
+  return { rounds: lane.budget.rounds + 1, maxCalls: lane.budget.maxCalls * 2 };
+}
+
 const ROLE_FOR_KIND: Record<LaneKind, Subagent["role"]> = {
   research: "research", build: "build", verify: "review", coordinate: "task", general: "task",
 };
@@ -139,9 +159,132 @@ export function orchestrationStoreExists(root: string): boolean { return existsS
 export function orchestrationFailureSummary(phase: "read" | "write", reason: string): string {
   return "Orchestration store " + phase + " failed: " + reason.slice(0, 160);
 }
+/**
+ * The reason a orchestration-failed line carries (census sprint
+ * 2026-11-17): recordStoreFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+/** The reason a failed lane attempt carries on its record
+ * (census sprint 2026-11-17): runLane took error.message
+ * alone, discarding error.cause, so a lane that died behind
+ * a wrapper named nothing diagnosable on the job record.
+ * Now it composes through errorReason (the 04:04 bridge
+ * seam): causeless errors keep their plain message, a
+ * non-Error reads through String, bot-token segments are
+ * redacted, and no lane content ever enters the reason. */
+export function laneFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
+export function orchestrationStoreFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
 function recordStoreFailure(root: string, phase: "read" | "write", error: unknown): void {
-  const reason = error instanceof Error ? error.message : String(error);
+  if (isOrchestrationValidation(error)) return;
+  const reason = orchestrationStoreFailureReason(error);
   try { recordActivity(root, "sam", "orchestration-failed", orchestrationFailureSummary(phase, reason)); } catch { /* the ledger must never mask the store error */ }
+}
+
+const ORCHESTRATION_STORE_VALIDATION = [
+  /^Orchestration job status is not a known orchestration status$/,
+  /^Orchestration lane status is not a known orchestration lane status$/,
+  /^Orchestration lane kind is not a known orchestration lane kind$/,
+  /^Orchestration lane verdict is not a known orchestration lane verdict$/,
+];
+
+function isOrchestrationValidation(error: unknown): boolean {
+  return error instanceof Error && ORCHESTRATION_STORE_VALIDATION.some(re => re.test(error.message));
+}
+
+const ORCH_JOB_STATUSES: readonly JobStatus[] = ["planned", "running", "done", "partial", "blocked"];
+const ORCH_LANE_STATUSES: readonly LaneStatus[] = ["planned", "assigned", "working", "verifying", "done", "failed", "replaced"];
+const ORCH_LANE_VERDICTS: readonly LaneVerdict[] = ["verified", "unverified", "rejected"];
+/** The orchestration status grade (gap found 2026-12-06,
+ *  hourly run 06:04 EST): readJobs / readLanes cast each
+ *  parsed row straight to OrchestrationJob / Lane, so EVERY
+ *  classification field on both records rode the fold
+ *  ungraded - the job status, and each lane's status, kind,
+ *  and verdict - while those fields ARE this store's
+ *  classification: runJob works only exactly "planned"
+ *  lanes, treats only exactly "done" / "failed" as
+ *  terminal, fails only exactly "planned" / "assigned" /
+ *  "working" as stuck, gates runnable dependencies and
+ *  the consolidated result on exactly "done" with verdict
+ *  exactly "verified", dispatches coordinate lanes by
+ *  exact kind, and the CLI jobs door prints the job status
+ *  raw. A folded "PLANNED" job and a "DONE" / "VERIFIED"
+ *  lane read back raw (scratch proof, this run): the
+ *  folded lane was neither runnable nor terminal nor
+ *  stuck, so its job would close around a lane that never
+ *  ran and count nothing it did as landed. The readers
+ *  grade every record they return; each error names the
+ *  shape only, never the stored value, and rides
+ *  ORCHESTRATION_STORE_VALIDATION so a shape failure
+ *  ledgers no orchestration-failed line. A lane verdict
+ *  of null is the standing not-yet-verified read and
+ *  passes; only a present non-null verdict is graded.
+ *  The folds keep their torn-JSON contract: an
+ *  unparseable row still reads as no record; only a
+ *  parsed record is graded. Per-record isolation is
+ *  impossible by the fold's own logic: readJobs folds the
+ *  whole registry into the list and dedup reads, and
+ *  readLanes folds a job's lanes into runJob's runnable /
+ *  terminal / stuck accounting, so a skipped record would
+ *  silently drop a job or lane from all of them. */
+export function assertOrchestrationJobStatus(record: OrchestrationJob): void {
+  if (typeof record.status !== "string" || !(ORCH_JOB_STATUSES as readonly string[]).includes(record.status)) throw Error("Orchestration job status is not a known orchestration status");
+}
+export function assertOrchestrationLaneStatus(record: Lane): void {
+  if (typeof record.status !== "string" || !(ORCH_LANE_STATUSES as readonly string[]).includes(record.status)) throw Error("Orchestration lane status is not a known orchestration lane status");
+  if (typeof record.kind !== "string" || !(LANE_KINDS as readonly string[]).includes(record.kind)) throw Error("Orchestration lane kind is not a known orchestration lane kind");
+  if (record.verdict !== null && record.verdict !== undefined && (typeof record.verdict !== "string" || !(ORCH_LANE_VERDICTS as readonly string[]).includes(record.verdict))) throw Error("Orchestration lane verdict is not a known orchestration lane verdict");
+}
+
+// The orchestration failed history scorecard (2026-11-22, the
+// measured-proof series): the orchestration store ledgers every
+// failed orchestration.db read or write as an
+// "orchestration-failed" line through the ONE writer above -
+// but the class was never folded, so how often the store's own
+// ledger died was invisible in aggregate (the existing
+// orchestration scorecard folds only lifecycle records). The
+// parser learns only the two fixed phases the seam writes; a
+// reason is consumed and never printed, and a line from any
+// other kind never parses. The fold is counts only: no stamp,
+// no actor, no phase name, no verbatim reason.
+export function parseOrchestrationFailedSummary(summary: string): { phase: string } | null {
+  const m = /^Orchestration store (write|read) failed: ([\s\S]+)$/.exec(summary);
+  if (!m) return null;
+  const reason = m[2] ?? "";
+  if (!reason.trim()) return null;
+  return { phase: m[1] ?? "" };
+}
+
+export function orchestrationFailedHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "orchestration-failed" });
+  let failed = 0;
+  let unparseable = 0;
+  const phases = new Set<string>();
+  for (const line of lines) {
+    const parsed = parseOrchestrationFailedSummary(line.summary);
+    if (parsed) {
+      failed += 1;
+      phases.add(parsed.phase);
+      continue;
+    }
+    unparseable += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Orchestration failed history: " + (failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(failed) + " failed");
+  parts.push(String(phases.size) + " distinct phases");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 function openStore(root: string): Database.Database {
   mkdirSync(join(resolve(root), ".sam"), { recursive: true });
@@ -157,7 +300,8 @@ function readJobs(root: string): OrchestrationJob[] {
   try {
     return (db.prepare("SELECT data FROM orch_jobs ORDER BY rowid").all() as Array<{ data: string }>)
       .map(row => { try { return JSON.parse(row.data) as OrchestrationJob; } catch { return null; } })
-      .filter((j): j is OrchestrationJob => j !== null);
+      .filter((j): j is OrchestrationJob => j !== null)
+      .map(j => { assertOrchestrationJobStatus(j); return j; });
   } catch (error) { recordStoreFailure(root, "read", error); throw error; } finally { db.close(); }
 }
 function readLanes(root: string, jobId?: string): Lane[] {
@@ -168,7 +312,8 @@ function readLanes(root: string, jobId?: string): Lane[] {
       ? db.prepare("SELECT data FROM orch_lanes WHERE job_id = ? ORDER BY rowid").all(jobId)
       : db.prepare("SELECT data FROM orch_lanes ORDER BY rowid").all()) as Array<{ data: string }>;
     return rows.map(row => { try { return JSON.parse(row.data) as Lane; } catch { return null; } })
-      .filter((l): l is Lane => l !== null);
+      .filter((l): l is Lane => l !== null)
+      .map(l => { assertOrchestrationLaneStatus(l); return l; });
   } catch (error) { recordStoreFailure(root, "read", error); throw error; } finally { db.close(); }
 }
 function putJob(root: string, job: OrchestrationJob): void {
@@ -251,6 +396,56 @@ export function listJobs(root: string, profile?: string): OrchestrationJob[] {
 }
 export function listLanes(root: string, jobId: string): Lane[] { return readLanes(root, jobId); }
 
+function normalizeOrchestrationJobId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+function describeOrchestrationJob(j: OrchestrationJob): string {
+  return j.id + " (profile \"" + j.profile + "\", status \"" + j.status + "\")";
+}
+/** The orchestration gate for the orchestrate show door
+ *  (refusal-class sweep, 2026-11-28): every registry's read
+ *  door now reads its registry through a fold-corrected ONE
+ *  source, but CLI `orchestrate show <jobId>` rode getJob
+ *  directly with a raw id, so an unknown id - or a real job
+ *  id typed folded (upper-case, or without its hyphens, the
+ *  two ways a UUID gets copied out of `orchestrate jobs`) -
+ *  died on the bare "Unknown job: X", echoing the value but
+ *  naming no registry and offering no fold correction, at
+ *  the door the owner uses to read back a job's
+ *  consolidated result and lane detail on ask.
+ *  orchestrationJobBlocker is the ONE source over the job
+ *  registry for this door: an exact id in ANY state reads
+ *  no blocker (show is a pure read, and a blocked or failed
+ *  job stays inspectable - the subagent status lesson);
+ *  anything else refuses with the value echoed and the
+ *  jobs named as the registry, each described ONLY by id,
+ *  profile, and status via describeOrchestrationJob - a
+ *  job's ask and consolidated result are the job's content
+ *  and never enter a refusal - plus a fold correction when
+ *  exactly one job id matches folded for case and
+ *  separators via normalizeOrchestrationJobId.
+ *  findOrchestrationJob resolves an exact id or throws the
+ *  blocker. The blocker reads through readJobs directly.
+ *  getJob keeps its null contract for internal callers -
+ *  the seam stays as it is by design. */
+export function orchestrationJobBlocker(root: string, id: string): string | null {
+  const items = readJobs(root);
+  const exact = items.find(j => j.id === id);
+  if (exact) return null;
+  const registry = items.length ? items.map(describeOrchestrationJob).join(", ") : "none";
+  const target = normalizeOrchestrationJobId(id ?? "");
+  const matches = target ? items.filter(j => normalizeOrchestrationJobId(j.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown job \"" + id + "\". Jobs: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function findOrchestrationJob(root: string, id: string): OrchestrationJob {
+  const blocker = orchestrationJobBlocker(root, id);
+  if (blocker) throw new Error(blocker);
+  const found = readJobs(root).find(j => j.id === id);
+  if (!found) throw new Error(orchestrationJobBlocker(root, id) ?? "Unknown job \"" + id + "\"");
+  return found;
+}
+
 /** A team that does not fit the hiring context's pool: the numbers
  *  ride as data so the hire door can continue the turn into its next
  *  tranche and retry, or answer with a value result, instead of the
@@ -295,17 +490,85 @@ export function laneBudget(spec: LaneSpec): { rounds: number; maxCalls: number }
   return { rounds: b.rounds, maxCalls: b.maxCalls };
 }
 
+function foldLaneKindName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+/** The ONE source for why a lane kind name cannot be used:
+ *  the name is not one of the kinds in this module's
+ *  LANE_KINDS registry, so a lane bound to it has no budget,
+ *  no role, and no hand - it cannot be planned. An exact
+ *  kind reads no blocker. Anything else is refused with the
+ *  lane named, the five kinds named as the registry, and,
+ *  when exactly one kind matches the bad name folded for
+ *  case and separators ("Research" -> "research";
+ *  "co-ordinate", "co_ordinate" -> "coordinate"), that kind
+ *  named as the correction. validateSpec throws this text -
+ *  the seam every orchestration route rides (planJob's walk
+ *  for the CLI `orchestrate plan` / `orchestrate run` doors
+ *  and the sam_orchestrate chat tool, and openWorkerLane for
+ *  a coordinator's mid-job hire) - so every door refuses in
+ *  the ONE source's words before any job or lane is created.
+ *  The "has an unknown kind" shape is kept: it is the shape
+ *  the refusal has always carried. Stored-kind readers stay
+ *  permissive by design - a stored lane record's kind is
+ *  read back as stored, so a kind removed after a lane names
+ *  it leaves the record readable. */
+export function laneKindBlocker(kind: unknown, name?: unknown): string | null {
+  if (typeof kind === "string" && (LANE_KINDS as readonly string[]).includes(kind)) return null;
+  const target = typeof kind === "string" ? foldLaneKindName(kind) : "";
+  const matches = target ? LANE_KINDS.filter(k => foldLaneKindName(k) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  const lane = typeof name === "string" && name.trim() ? name.trim() : "?";
+  return "Lane " + lane + " has an unknown kind \"" + String(kind) + "\". Kinds: " + LANE_KINDS.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
 function validateSpec(spec: LaneSpec, profileTools: string[]): void {
   if (!spec.name?.trim() || !/^[a-z][a-z0-9-]{0,40}$/.test(spec.name.trim())) throw new Error("Lane needs a simple name (lowercase, dashes): " + (spec.name ?? ""));
   laneBudget(spec);
   for (const field of ["goal", "doneLooksLike", "notDoneLooksLike", "landsAt"] as const) {
     if (!spec[field]?.trim()) throw new Error("Lane " + spec.name + " is missing its done-shape: " + field + " is required (end goal / what done looks like / what done does not look like / where it lands)");
   }
-  if (!["research", "build", "verify", "coordinate", "general"].includes(spec.kind)) throw new Error("Lane " + spec.name + " has an unknown kind: " + spec.kind);
+  const kindBlocker = laneKindBlocker(spec.kind, spec.name);
+  if (kindBlocker) throw new Error(kindBlocker);
   laneTools(spec.kind, spec.tools, profileTools);
 }
 
 export interface PlanInput { profile?: string; ask: string; lanes: LaneSpec[]; chatId?: string }
+
+function normalizeOrchestrationProfileName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+/** The ONE source for why an orchestrated job cannot be
+ *  planned or run under this profile name: the name is not
+ *  in the profile registry. CLI `orchestrate plan` and
+ *  `orchestrate run` passed the spec file's raw profile
+ *  into planJob/orchestrate, which checks only that it is
+ *  a non-empty string - a phantom or folded name
+ *  ("Second Shift" for "second-shift") minted a job record
+ *  and an orchestration-planned ledger line under a profile
+ *  that does not exist, and run went on to hire workers
+ *  accounted to nobody. Both CLI orchestrate doors now
+ *  throw this source's text before planning or running
+ *  anything. When exactly one valid profile matches the
+ *  bad name folded for case and separators, the refusal
+ *  names it. Null means the profile can be named. The
+ *  store itself stays permissive by design: a profile
+ *  removed after a job names it keeps its stored job, and
+ *  the by-construction callers (the sam_orchestrate chat
+ *  tool names the speaking chat's actor; the task battery
+ *  names "sam") are NOT gated here. */
+export function orchestrationProfileBlocker(root: string, profile: string): string | null {
+  const db = new ChatStore(root);
+  let names: string[];
+  try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+  if (names.includes(profile)) return null;
+  const target = normalizeOrchestrationProfileName(profile ?? "");
+  const matches = target ? names.filter(n => normalizeOrchestrationProfileName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown profile \"" + profile + "\" in orchestration spec. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
 
 /**
  * Plan a job: validate every lane's done-shape, scope, and depth, check the
@@ -378,7 +641,7 @@ export function planJob(root: string, input: PlanInput): { job: OrchestrationJob
     if (parent) lane.parentLaneId = idByName.get(parent) ?? null;
     putLane(root, lane);
   }
-  recordActivity(root, profile, "orchestration-planned", "Job " + job.id.slice(0, 8) + ": " + lanes.length + " lane(s) planned (" + lanes.map(l => l.name).join(", ") + ")");
+  recordActivity(root, profile, "orchestration-planned", orchestrationPlannedLedgerSummary(job.id, lanes.map(l => l.name)));
   return { job, lanes };
 }
 
@@ -409,7 +672,7 @@ export function openWorkerLane(root: string, coordinatorLaneId: string, spec: La
     budget: laneBudget(spec), createdAt: now, updatedAt: now,
   };
   putLane(root, lane);
-  recordActivity(root, job.profile, "orchestration-hired", "Lane " + lane.name + " opened under coordinator " + parent.name + " at depth " + lane.depth);
+  recordActivity(root, job.profile, "orchestration-hired", orchestrationHiredLedgerSummary(lane.name, parent.name, lane.depth));
   return lane;
 }
 
@@ -455,6 +718,32 @@ export function confinedArtifact(root: string, artifact: string): string | null 
   }
   return null;
 }
+/**
+ * The incompletion shapes a worker's reply can take when it never
+ * finished the lane's work: SAM's own budget fallbacks (the chat
+ * loops' steps and calls forms, budgets.ts), the sub-agent loop's
+ * round-budget stop (subagents.ts), and the empty-handed "(no
+ * result)". These are SAM's own fixed strings, matched by prefix, so
+ * a worker's genuine prose is never mistaken for one. An
+ * incompletion is NOT a result: grading it as a claim misdiagnoses
+ * the lane (live proof, job 16781c45, 2026-11-14: both research
+ * workers returned the steps fallback verbatim after spending their
+ * turns orienting, and the coordinator failed them for "names no
+ * source" - the lanes did not produce sourceless research, they
+ * produced nothing). The runner routes an incompletion through the
+ * failure path with this reason, so the replacement machinery fires
+ * and the consolidated result names what actually happened.
+ */
+export function workerIncompleteReason(resultText: string): string | null {
+  const text = (resultText ?? "").trim();
+  if (!text) return "the worker returned nothing";
+  if (text === "(no result)") return "the worker returned no result";
+  if (text.startsWith("I ran out of steps for this turn (")) return "the worker ran out of steps before finishing, so its reply is the budget fallback, not a result";
+  if (text.startsWith("I reached the tool budget for this turn (")) return "the worker hit its tool budget before finishing, so its reply is the budget fallback, not a result";
+  if (text.startsWith("Sub-agent stopped at its round budget (")) return "the worker stopped at its round budget before finishing";
+  return null;
+}
+
 /** The coordinator's deterministic checks. A worker's output is a claim until these pass. */
 export function verifyLaneOutput(root: string, lane: Lane, resultText: string): LaneVerdictResult {
   const text = (resultText ?? "").trim();
@@ -518,9 +807,10 @@ export function setOrchestrationRunnerForTests(runner: LaneRunner | null): void 
 
 async function defaultLaneRunner(root: string, job: OrchestrationJob, lane: Lane, depResults: Array<{ name: string; result: string }>): Promise<string> {
   const left = remainingPool(root, job.profile);
+  const attemptBudget = laneAttemptBudget(lane);
   const budget = {
-    rounds: Math.max(1, Math.min(lane.budget.rounds, left.rounds)),
-    maxCalls: Math.max(2, Math.min(lane.budget.maxCalls, left.maxCalls)),
+    rounds: Math.max(1, Math.min(attemptBudget.rounds, left.rounds)),
+    maxCalls: Math.max(2, Math.min(attemptBudget.maxCalls, left.maxCalls)),
   };
   if (left.rounds < 1 || left.maxCalls < 2) throw new Error("The worker pool is exhausted (" + left.rounds + " rounds, " + left.maxCalls + " calls left)");
   // The worker id is recorded BEFORE the run settles: spawnSubagent throws
@@ -568,24 +858,34 @@ async function runLane(root: string, job: OrchestrationJob, lane: Lane, lanes: L
     let failure: string | null = null;
     try {
       outcome = testRunner ? await testRunner(root, lane, depResults) : await defaultLaneRunner(root, job, lane, depResults);
-    } catch (error) { failure = error instanceof Error ? error.message : String(error); }
+    } catch (error) { failure = laneFailureReason(error); }
     if (outcome !== null) {
-      const verdict = verifyLaneOutput(root, lane, outcome);
-      if (verdict.verdict === "verified") {
-        const done = updateLane(root, lane.id, { status: "done", result: outcome, verdict: verdict.verdict, verdictReasons: verdict.reasons, blocker: null });
-        if (done) Object.assign(lane, done);
-        recordActivity(root, job.profile, "orchestration-lane-done", "Lane " + lane.name + " verified for job " + job.id.slice(0, 8) + " (attempt " + lane.attempts + ")");
-        return;
-      }
-      failure = "Coordinator verification " + verdict.verdict + ": " + verdict.reasons;
-      updateLane(root, lane.id, { result: outcome, verdict: verdict.verdict, verdictReasons: verdict.reasons });
-      lane.result = outcome; lane.verdict = verdict.verdict; lane.verdictReasons = verdict.reasons;
-      if (verdict.verdict === "unverified") {
-        // Not a worker failure: the claim simply is not verified, so it does
-        // not land and is named in the consolidated result as-is.
-        const done = updateLane(root, lane.id, { status: "done", blocker: "Unverified: " + verdict.reasons });
-        if (done) Object.assign(lane, done);
-        return;
+      const incomplete = workerIncompleteReason(outcome);
+      if (incomplete !== null) {
+        // An incompletion is not a result: nothing was produced, so
+        // there is nothing to verify and nothing to store as the
+        // lane's answer. It takes the failure path below with its
+        // true reason, and the replacement is carved the larger
+        // attempt budget (laneAttemptBudget).
+        failure = "Worker did not finish: " + incomplete + ".";
+      } else {
+        const verdict = verifyLaneOutput(root, lane, outcome);
+        if (verdict.verdict === "verified") {
+          const done = updateLane(root, lane.id, { status: "done", result: outcome, verdict: verdict.verdict, verdictReasons: verdict.reasons, blocker: null });
+          if (done) Object.assign(lane, done);
+          recordActivity(root, job.profile, "orchestration-lane-done", orchestrationLaneDoneLedgerSummary(lane.name, job.id, lane.attempts));
+          return;
+        }
+        failure = "Coordinator verification " + verdict.verdict + ": " + verdict.reasons;
+        updateLane(root, lane.id, { result: outcome, verdict: verdict.verdict, verdictReasons: verdict.reasons });
+        lane.result = outcome; lane.verdict = verdict.verdict; lane.verdictReasons = verdict.reasons;
+        if (verdict.verdict === "unverified") {
+          // Not a worker failure: the claim simply is not verified, so it does
+          // not land and is named in the consolidated result as-is.
+          const done = updateLane(root, lane.id, { status: "done", blocker: "Unverified: " + verdict.reasons });
+          if (done) Object.assign(lane, done);
+          return;
+        }
       }
     }
     // Failure or rejection: retire the worker and replace it once.
@@ -593,12 +893,12 @@ async function runLane(root: string, job: OrchestrationJob, lane: Lane, lanes: L
       retireWorker(root, lane);
       updateLane(root, lane.id, { status: "replaced", workerId: null });
       lane.workerId = null;
-      recordActivity(root, job.profile, "orchestration-lane-replaced", "Lane " + lane.name + " worker retired and replaced in job " + job.id.slice(0, 8) + ": " + (failure ?? "failed").slice(0, 160));
+      recordActivity(root, job.profile, "orchestration-lane-replaced", orchestrationLaneReplacedLedgerSummary(lane.name, job.id, failure));
       continue;
     }
     const failed = updateLane(root, lane.id, { status: "failed", blocker: (failure ?? "Worker failed").slice(0, 400) });
     if (failed) Object.assign(lane, failed);
-    recordActivity(root, job.profile, "orchestration-lane-failed", "Lane " + lane.name + " failed in job " + job.id.slice(0, 8) + ": " + (failure ?? "").slice(0, 160));
+    recordActivity(root, job.profile, "orchestration-lane-failed", orchestrationLaneFailedLedgerSummary(lane.name, job.id, failure));
     return;
   }
 }
@@ -659,7 +959,7 @@ export async function runJob(root: string, jobId: string): Promise<{ job: Orches
   job.consolidated = buildConsolidatedResult(job, fresh);
   job.finishedAt = new Date().toISOString();
   putJob(root, job);
-  recordActivity(root, job.profile, "orchestration-job-done", "Job " + job.id.slice(0, 8) + " closed " + job.status + ": " + fresh.filter(l => l.verdict === "verified").length + "/" + fresh.length + " lane(s) verified");
+  recordActivity(root, job.profile, "orchestration-job-done", orchestrationJobDoneLedgerSummary(job.id, job.status, fresh.filter(l => l.verdict === "verified").length, fresh.length));
   if (job.chatId && job.status !== "done") {
     const verified = fresh.filter(l => l.status === "done" && l.verdict === "verified").length;
     const evidence = fresh.filter(l => !(l.status === "done" && l.verdict === "verified"))
@@ -667,6 +967,139 @@ export async function runJob(root: string, jobId: string): Promise<{ job: Orches
     writeChatCallout(root, job.chatId, "Run " + job.status + " · " + verified + " of " + fresh.length + " lanes landed", evidence);
   }
   return { job, lanes: fresh };
+}
+
+// The ONE writers for the orchestration lifecycle lines, so
+// the scorecard's parsers below can never drift from the
+// seams they count. Each shape is byte-identical to what
+// its seam wrote inline before these writers existed: the
+// planned (job prefix, lane count, lane names), the hired
+// (lane name, coordinator name, depth), the lane-done (lane
+// name, job prefix, attempts), the lane-replaced and
+// lane-failed (lane name, job prefix, the failure capped at
+// 160), and the job-done (job prefix, the closed status,
+// verified of total lanes).
+export function orchestrationPlannedLedgerSummary(jobId: string, laneNames: string[]): string {
+  return "Job " + jobId.slice(0, 8) + ": " + laneNames.length + " lane(s) planned (" + laneNames.join(", ") + ")";
+}
+export function orchestrationHiredLedgerSummary(laneName: string, coordinatorName: string, depth: number): string {
+  return "Lane " + laneName + " opened under coordinator " + coordinatorName + " at depth " + depth;
+}
+export function orchestrationLaneDoneLedgerSummary(laneName: string, jobId: string, attempts: number): string {
+  return "Lane " + laneName + " verified for job " + jobId.slice(0, 8) + " (attempt " + attempts + ")";
+}
+export function orchestrationLaneReplacedLedgerSummary(laneName: string, jobId: string, failure: string | null): string {
+  return "Lane " + laneName + " worker retired and replaced in job " + jobId.slice(0, 8) + ": " + (failure ?? "failed").slice(0, 160);
+}
+export function orchestrationLaneFailedLedgerSummary(laneName: string, jobId: string, failure: string | null): string {
+  return "Lane " + laneName + " failed in job " + jobId.slice(0, 8) + ": " + (failure ?? "").slice(0, 160);
+}
+export function orchestrationJobDoneLedgerSummary(jobId: string, status: string, verified: number, total: number): string {
+  return "Job " + jobId.slice(0, 8) + " closed " + status + ": " + verified + "/" + total + " lane(s) verified";
+}
+
+// The orchestration scorecard (2026-11-19, the
+// measured-proof series): every job SAM runs as a team
+// ledgers its lifecycle across six activity kinds - planned,
+// hired, lane-done, lane-replaced, lane-failed, job-done -
+// carrying job prefixes, lane names, and, on the replaced
+// and failed lines, the failure's head. No daily surface
+// ever counted them, so orchestration going silent, lanes
+// dying and being replaced, or jobs closing with nothing
+// verified was invisible in aggregate. The text folds
+// counts only: per-stage counts, the summed planned lanes,
+// the job-done lines' summed verified-of-total lanes, the
+// closed counts per fixed status bucket (done, partial,
+// blocked, other), and the distinct-job count as a NUMBER
+// only, parsed from the fixed summaries. A summary matching
+// no fixed shape for its kind counts under that kind as
+// unparseable and contributes nothing else, and no stamp,
+// actor, job id, lane name, coordinator name, failure text,
+// or verbatim summary is ever printed - a lane's failure is
+// its job's detail, and it does not belong in a trending
+// surface. The verdict is attention when any lane failed or
+// was replaced, any job closed partial or blocked, or any
+// line is unparseable, else clear. No stamp and no actor
+// enters the text, so a quiet day is byte-identical and
+// P3-silent, and a dead lane, a blocked job, a malformed
+// line, or a mix shift is the news. A pure read: it creates
+// nothing, spends no model call, plans nothing, and runs
+// nothing - the ledger and the lifecycle seams are
+// untouched, and running a job stays the door's job.
+export function parseOrchestrationSummary(kind: string, summary: string): { job?: string; lanes?: number; status?: string; verified?: number; total?: number } | null {
+  if (kind === "orchestration-planned") {
+    const m = /^Job (\S+): (\d+) lane\(s\) planned \(.*\)$/.exec(summary);
+    return m ? { job: m[1], lanes: Number(m[2]) } : null;
+  }
+  if (kind === "orchestration-hired") {
+    const m = /^Lane .+ opened under coordinator .+ at depth \d+$/.exec(summary);
+    return m ? {} : null;
+  }
+  if (kind === "orchestration-lane-done") {
+    const m = /^Lane .+ verified for job (\S+) \(attempt \d+\)$/.exec(summary);
+    return m ? { job: m[1] } : null;
+  }
+  if (kind === "orchestration-lane-replaced") {
+    const m = /^Lane .+ worker retired and replaced in job (\S+): /.exec(summary);
+    return m ? { job: m[1] } : null;
+  }
+  if (kind === "orchestration-lane-failed") {
+    const m = /^Lane .+ failed in job (\S+): /.exec(summary);
+    return m ? { job: m[1] } : null;
+  }
+  if (kind === "orchestration-job-done") {
+    const m = /^Job (\S+) closed (\S+): (\d+)\/(\d+) lane\(s\) verified$/.exec(summary);
+    return m ? { job: m[1], status: m[2], verified: Number(m[3]), total: Number(m[4]) } : null;
+  }
+  return null;
+}
+export function orchestrationScorecardText(root: string): string {
+  const stages: [string, string][] = [
+    ["orchestration-planned", "Jobs planned"],
+    ["orchestration-hired", "Lanes hired"],
+    ["orchestration-lane-done", "Lanes verified"],
+    ["orchestration-lane-replaced", "Lanes replaced"],
+    ["orchestration-lane-failed", "Lanes failed"],
+    ["orchestration-job-done", "Jobs closed"],
+  ];
+  const jobs = new Set<string>();
+  let lanesPlanned = 0;
+  let lanesFailed = 0;
+  let lanesReplaced = 0;
+  let verifiedAtClose = 0;
+  let totalAtClose = 0;
+  const outcomes: Record<string, number> = { done: 0, partial: 0, blocked: 0, other: 0 };
+  let unparseable = 0;
+  const counts: string[] = [];
+  for (const [kind, label] of stages) {
+    const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind });
+    for (const line of lines) {
+      const parsed = parseOrchestrationSummary(kind, line.summary);
+      if (!parsed) { unparseable += 1; continue; }
+      if (parsed.job) jobs.add(parsed.job);
+      if (kind === "orchestration-planned") lanesPlanned += parsed.lanes ?? 0;
+      if (kind === "orchestration-job-done") {
+        verifiedAtClose += parsed.verified ?? 0;
+        totalAtClose += parsed.total ?? 0;
+        const bucket = parsed.status === "done" || parsed.status === "partial" || parsed.status === "blocked" ? parsed.status : "other";
+        outcomes[bucket] += 1;
+      }
+    }
+    if (kind === "orchestration-lane-failed") lanesFailed = lines.length;
+    if (kind === "orchestration-lane-replaced") lanesReplaced = lines.length;
+    counts.push(label + ": " + String(lines.length));
+  }
+  const badClose = outcomes.partial + outcomes.blocked + outcomes.other;
+  const out: string[] = [];
+  out.push("Orchestration: " + (lanesFailed > 0 || lanesReplaced > 0 || badClose > 0 || unparseable > 0 ? "attention" : "clear"));
+  out.push(...counts);
+  out.push("Lanes planned: " + String(lanesPlanned));
+  out.push("Verified at close: " + String(verifiedAtClose) + " of " + String(totalAtClose));
+  out.push("Closed outcomes: done " + String(outcomes.done) + ", partial " + String(outcomes.partial) + ", blocked " + String(outcomes.blocked) + ", other " + String(outcomes.other));
+  out.push("Distinct jobs: " + String(jobs.size));
+  if (unparseable > 0) out.push("Unparseable: " + String(unparseable));
+  out.push("Note: counts only, cumulative over the activity ledger - the scorecard never plans or runs a job, never prints a job id, a lane name, or a failure; a dead or replaced lane, a job that closed short of done, a malformed line, or a mix shift is the news");
+  return out.join("\n");
 }
 
 /**

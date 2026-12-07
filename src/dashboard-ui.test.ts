@@ -80,12 +80,17 @@ test("dashboard page: copy/paste path hardened for touch (defect 2026-11-09 18:0
   // destroyed the copy button on every live reply. It updates through
   // the bubble setter, and the setter keeps the copy closure current.
   // Defect 2 (2026-11-14): send() no longer awaits a reply at all - it
-  // queues the message and the queue watch re-renders the thread from
+  // queues the message and the open chat re-renders the thread from
   // the chat payload, so replies arrive through the same bubble()
   // construction (and its copy closure) as history does.
+  // Sprint 4 item 1: that re-render rides one EventSource on the
+  // chat's live stream, not a 2s poll that stops when the turn looks idle.
   assert.doesNotMatch(dashboardHtml,/lastElementChild\.textContent/);
   assert.match(dashboardHtml,/function renderThreadData\(data\)/);
-  assert.match(dashboardHtml,/startQueueWatch\(\)/);
+  assert.match(dashboardHtml,/function followLive\(id\)/);
+  assert.match(dashboardHtml,/new EventSource\(api\+'\/chats\/'\+id\+'\/live'\)/);
+  assert.match(dashboardHtml,/textContent='steered'/);
+  assert.doesNotMatch(dashboardHtml,/setInterval\(pollThread/);
   assert.match(dashboardHtml,/setText\(next\)\{holder\.text=next/);
   // Team (agent) messages carry the same affordance.
   assert.match(dashboardHtml,/copyButton\(\(\)=>event\.content\)/);
@@ -117,7 +122,9 @@ test("dashboard page: sidebar sections actually navigate (owner defect 2026-11-0
   assert.match(dashboardHtml,/matchMedia\('\(max-width:820px\)'\)/);
   assert.match(dashboardHtml,/setView\('activity'\)/);
   assert.match(dashboardHtml,/classList\.add\('flash'\)/);
-  assert.match(dashboardHtml,/\.info\.flash\{box-shadow:0 0 0 2px #e8ae65\}/);
+  // Pin migrated 2026-11-15 (Mission Control reskin): the flash ring
+  // is the Bible focus color, Mustard, not the old restyle's tan.
+  assert.match(dashboardHtml,/\.info\.flash\{box-shadow:0 0 0 2px #D5AC40\}/);
   // The Skills block renders readable rows, not a JSON dump.
   assert.match(dashboardHtml,/No skills installed yet/);
   assert.doesNotMatch(dashboardHtml,/\['missions','skills','schedules','logs'\]/);
@@ -139,19 +146,23 @@ test("dashboard page: skill visibility + reaction badges surface (2026-11-10)", 
 test("dashboard page: calm presentation and working state (sprint 3 item 6)", () => {
   // The saturated user bubble is gone. One quiet accent, hairline
   // layers, and a composer that floats over the thread.
+  // Pin migrations 2026-11-15 (Mission Control reskin, Design Bible):
+  // the accent token now defers to the theme's primary-ground role,
+  // and the operator bubble is the Bible's Burnt Orange panel with
+  // Ink text (Bible section 8.2) instead of the old restyle's brown.
   assert.doesNotMatch(dashboardHtml, /#0864cc/i);
-  assert.match(dashboardHtml, /--accent:#c6b59a/);
+  assert.match(dashboardHtml, /--accent:var\(--sam-orange\)/);
   assert.match(dashboardHtml, /\.composer\{[^}]*position:absolute/);
-  assert.match(dashboardHtml, /\.bubble\.user\{[^}]*#2c2a26/);
+  assert.match(dashboardHtml, /\.bubble\.user\{[^}]*#E86C25/);
   // The wait matches the CLI treatment: braille frames, rotating
   // verbs, a live elapsed timer, then "Thought for Ns" when the
   // reply lands. The reply still arrives through setText.
   assert.match(dashboardHtml, /const WORK_FRAMES=\['⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏'\]/);
   assert.match(dashboardHtml, /const WORK_VERBS=\['Thinking','Reading','Considering','Weighing','Drafting','Checking'\]/);
   assert.match(dashboardHtml, /Thought for /);
-  // Defect 2 (2026-11-14): the working bubble is the queue watch's,
-  // shown while the chat's turn is active, and replies land through
-  // the thread re-render - same braille wait, same setters.
+  // The working bubble is shown while the chat's turn is active,
+  // and replies land through the live thread re-render - same braille
+  // wait, same setters.
   assert.match(dashboardHtml, /workBubble\.beginWork\(\)/);
   assert.match(dashboardHtml, /setText\(next\)\{holder\.text=next/);
   assert.match(dashboardHtml, /renderThreadData\(data\)/);
@@ -161,4 +172,74 @@ test("dashboard page: calm presentation and working state (sprint 3 item 6)", ()
   assert.match(dashboardHtml, /function openConfigPanel\(/);
   assert.match(dashboardHtml, /function fallbackCopyText\(text\)/);
   assert.match(dashboardHtml, /id="configPanel"/);
+});
+
+test("dashboard page: Mission Control skin - Command default, groovy themes opt-in, readiness panel (2026-11-15)",()=>{
+  // Four postures, one component set: Command is the factory
+  // default (no data-theme attribute; :root carries it), the three
+  // groovy themes are value blocks a user opts into, remembered in
+  // localStorage. Discotheque is spelled the period way.
+  assert.match(dashboardHtml,/data-theme-set="command"/);
+  assert.match(dashboardHtml,/data-theme-set="headquarters"/);
+  assert.match(dashboardHtml,/data-theme-set="discotheque"/);
+  assert.match(dashboardHtml,/data-theme-set="swirl"/);
+  assert.match(dashboardHtml,/Discothèque/);
+  assert.match(dashboardHtml,/\[data-theme="headquarters"\]/);
+  assert.match(dashboardHtml,/\[data-theme="discotheque"\]/);
+  assert.match(dashboardHtml,/\[data-theme="swirl"\]/);
+  assert.match(dashboardHtml,/samTheme/);
+  // The original mark, drawn for Sam (Bible section 11).
+  assert.match(dashboardHtml,/id="i-sam-mark"/);
+  // Bible typefaces are self-hosted through the dashboard font route.
+  assert.match(dashboardHtml,/fonts\/lilita-one-400\.woff2/);
+  assert.match(dashboardHtml,/fonts\/ibm-plex-mono-400\.woff2/);
+  // Security & readiness: real controls, honest states, no
+  // superlatives in copy, ever.
+  assert.match(dashboardHtml,/id="readiness"/);
+  assert.match(dashboardHtml,/function renderReadiness\(/);
+  assert.match(dashboardHtml,/Security &amp; readiness/);
+  assert.doesNotMatch(dashboardHtml,/military grade/i);
+  assert.doesNotMatch(dashboardHtml,/Boomer AI/);
+});
+
+test("dashboard page: Claudia Mission Status wall - futuristic greeter, real lights, credit line (Dip ruling 2026-11-19)",()=>{
+  // The wall is the Overview pane's first block: Claudia's own
+  // original futuristic art (a geometric symbol drawn for this
+  // dashboard, no likeness and no Austin Powers anywhere), her
+  // greeting, the headline element, the lights container the
+  // renderer fills from the status payload's missionStatus, and
+  // the required credit line in the footer.
+  assert.match(dashboardHtml,/id="missionWall"/);
+  assert.match(dashboardHtml,/id="i-claudia"/);
+  assert.match(dashboardHtml,/Hi, I am Claudia\. Here is how Sam is doing right now\./);
+  assert.match(dashboardHtml,/id="mwHeadline"/);
+  assert.match(dashboardHtml,/id="mwLights"/);
+  assert.match(dashboardHtml,/function renderMission\(d\)/);
+  assert.match(dashboardHtml,/renderMission\(d\)/);
+  assert.match(dashboardHtml,/Claudia, an open character by anabology/);
+  assert.match(dashboardHtml,/\.missionwall\{/);
+  assert.match(dashboardHtml,/\.mlight\.green \.dot/);
+  assert.match(dashboardHtml,/\.mlight\.amber \.dot/);
+  assert.match(dashboardHtml,/\.mlight\.red \.dot/);
+  assert.doesNotMatch(dashboardHtml,/Austin Powers/);
+  // The wall renders only what the payload carries: the renderer
+  // reads missionStatus and never invents a light client-side.
+  assert.match(dashboardHtml,/d\.missionStatus/);
+});
+
+test("dashboard page: chat trust wiring - queue state decorates the send's bubble, failed bubbles carry Resend",()=>{
+  // Item 1: the thread render decorates a message with its queue
+  // state instead of rendering the queue item as a second bubble,
+  // and the live signature carries the decoration so a status
+  // flip re-renders on its own.
+  assert.match(dashboardHtml,/function decorateQueued\(h,m\)/);
+  assert.match(dashboardHtml,/if\(m\.queueStatus\)decorateQueued\(bh,m\)/);
+  assert.match(dashboardHtml,/m\.queueStatus\|\|''/);
+  // Item 3: the Resend control on a failed bubble, posting the
+  // saved message's queue id to the resend route under the
+  // dashboard request header.
+  assert.match(dashboardHtml,/function resendButton\(itemId\)/);
+  assert.match(dashboardHtml,/function resendQueued\(itemId\)/);
+  assert.match(dashboardHtml,/\/queue\/'\+itemId\+'\/resend/);
+  assert.match(dashboardHtml,/\.resendbtn\{/);
 });

@@ -3,18 +3,17 @@ import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
-import { MemoryStore } from "./memory.js";
-import { PreferenceStore } from "./preferences.js";
-import { addHeartbeatJob, addScheduledJob } from "./heartbeat.js";
+import { MemoryStore, notePatchBlocker } from "./memory.js";
+import { PreferenceStore, preferenceStatementBlocker } from "./preferences.js";
+import { addHeartbeatJob, addScheduledJob, heartbeatChannelBlocker, heartbeatChannelId, heartbeatCreationBlocker, heartbeatProfileBlocker, heartbeatProfileFailureName } from "./heartbeat.js";
 import { compileSchedule, ownerTimezone, scriptArgv, validateTimezone } from "./schedule.js";
-import { channels } from "./channels.js";
-import { channelForChat } from "./telegram.js";
+import { channelForChat, errorReason } from "./telegram.js";
 import { ChatStore } from "./chats.js";
-import { recordActivity } from "./activity.js";
-import { installSkill, scanSkillRef, SkillScanHold } from "./skill-registry.js";
+import { readActivity, recordActivity } from "./activity.js";
+import { installSkill, parseSkillRef, scanSkillRef, SkillScanHold, skillScanHitIds } from "./skill-registry.js";
 import { validateSkillAuthorDetail, writeAuthoredSkill } from "./skill-author.js";
-import { createDraft } from "./drafts.js";
-import { approvalAutoVia, classifyProposal, loadApprovalPolicy, scanNeverList, type ProposalRisk } from "./approval-policy.js";
+import { createDraft, draftShapeBlocker } from "./drafts.js";
+import { approvalAutoVia, classifyProposal, loadApprovalPolicy, neverListSummary, scanNeverList, type ProposalRisk } from "./approval-policy.js";
 import { pushBranch, validateGitPushDetail } from "./git-work.js";
 import { queueEngineTask, validateEngineDetail } from "./engine.js";
 import { spawnMini, validateSpawnDetail } from "./minis.js";
@@ -67,6 +66,38 @@ export interface ActionProposal {
 }
 const KINDS: ActionKind[] = ["note", "law", "heartbeat", "say", "skill", "draft", "skill-author", "git-push", "engine", "spawn", "delegate", "pair"];
 export const ACTION_KINDS: readonly string[] = KINDS;
+function foldActionKindName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+/** The ONE source for why an action kind name cannot be
+ *  used: the name is not one of the twelve kinds in this
+ *  module's KINDS registry, so a proposal filed under it
+ *  would execute through no executor the ONE gate has. An
+ *  exact kind reads no blocker. Anything else is refused
+ *  with the twelve kinds named and, when exactly one kind
+ *  matches the bad name folded for case and separators
+ *  ("Git Push", "git_push" -> "git-push"; "Skill Author"
+ *  -> "skill-author"; "NOTE" -> "note"), that kind named
+ *  as the correction. proposeAction throws this text, so
+ *  every proposal route refuses in the ONE source's words
+ *  before anything is proposed; the CLI `actions propose`
+ *  door throws it before proposing, and the CLI
+ *  `actions set-mode --auto` door throws it for the first
+ *  bad kind before recording anything (it previously
+ *  improvised a second "Unknown action kind(s)" text for
+ *  the same registry). The "Invalid action kind" prefix
+ *  is kept: its readers match on it. The scorecard bucket
+ *  parsers and classifyProposal stay permissive by
+ *  design - they fold an unknown STORED kind to "other"
+ *  or classify it consequential (fail-closed) and never
+ *  refuse a person. */
+export function actionKindBlocker(kind: unknown): string | null {
+  if (typeof kind === "string" && KINDS.includes(kind as ActionKind)) return null;
+  const target = typeof kind === "string" ? foldActionKindName(kind) : "";
+  const matches = target ? KINDS.filter(k => foldActionKindName(k) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Invalid action kind \"" + String(kind) + "\". Kinds: " + KINDS.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
 function actionsFile(root: string): string { return join(resolve(root), ".sam", "actions.json"); }
 function actionsDbFile(root: string): string { return join(resolve(root), ".sam", "actions.db"); }
 // State convergence (UNIFICATION item 4): the gate's store is SQLite
@@ -84,8 +115,49 @@ function actionsDbFile(root: string): string { return join(resolve(root), ".sam"
 // neither file creates nothing, so read-only audits stay read-only.
 const ACTION_COLUMNS = "id, actor, kind, title, detail, status, created_at, decided_at, result, chat_id, supersedes, risk, decided_by";
 interface ActionRow { id: string; actor: string; kind: string; title: string; detail: string; status: string; created_at: string; decided_at: string | null; result: string | null; chat_id: string | null; supersedes: string | null; risk: string | null; decided_by: string | null }
+// Status shape grading (gap found 2026-12-06, hourly
+// run 00:04 EST): rowToProposal cast each stored row's
+// status straight to ActionStatus, so a stored status
+// rode the fold ungraded while status IS the ONE gate's
+// classification - decideAction decides only "pending",
+// settleAutoApprovals settles only "pending", the gate
+// scorecard counts by exact match, the brief's needs-you
+// fold and the re-proposal dedup find only "pending".
+// Proven against the built dist beside one clean pending
+// proposal: a proposal stored with status "PENDING" (the
+// folded form) read back raw, the scorecard counted
+// Pending 1 of the 2 stored cards (a registry holding
+// only the folded card reads "Approval gate: clear"
+// while a card waits), and decideAction on the folded
+// card threw "Action already decided" - a false
+// statement about a card nobody has decided, which the
+// owner can therefore never decide. The fold now grades
+// every row through assertActionStatus: a stored status
+// that is not exactly one of the four known statuses
+// dies on this named plain Error (the shape only, never
+// the value - a proposal's words are the owner's gated
+// data and its status value never enters an error), and
+// the grade rides this store's own validation exemption
+// (ACTION_STORE_VALIDATION below): a shape failure is
+// not a store failure and ledgers no action-store-failed
+// line - the error propagates plainly to the caller that
+// acts on the read. Per-record isolation is impossible
+// by the fold's own logic: listActions (rowToProposal's
+// only caller) folds the whole registry into the gate's
+// every surface, so a skipped record would silently drop
+// a card from all of them. proposeAction and
+// applyDecision write every status by construction
+// ("pending" at insert; "done" / "rejected" / "failed"
+// at the decision seams), so a status outside the
+// vocabulary exists only from a pre-grade record or a
+// hand edit of actions.db.
+export function assertActionStatus(proposal: ActionProposal): void {
+  if (proposal.status !== "pending" && proposal.status !== "done" && proposal.status !== "rejected" && proposal.status !== "failed") throw Error("Action status is not a known action status");
+}
 function rowToProposal(row: ActionRow): ActionProposal {
-  return { id: row.id, actor: row.actor, kind: row.kind as ActionKind, title: row.title, detail: row.detail, status: row.status as ActionStatus, createdAt: row.created_at, decidedAt: row.decided_at ?? null, result: row.result ?? null, chatId: row.chat_id ?? null, supersedes: row.supersedes ?? null, risk: (row.risk ?? null) as ProposalRisk | null, decidedBy: row.decided_by ?? null };
+  const proposal: ActionProposal = { id: row.id, actor: row.actor, kind: row.kind as ActionKind, title: row.title, detail: row.detail, status: row.status as ActionStatus, createdAt: row.created_at, decidedAt: row.decided_at ?? null, result: row.result ?? null, chatId: row.chat_id ?? null, supersedes: row.supersedes ?? null, risk: (row.risk ?? null) as ProposalRisk | null, decidedBy: row.decided_by ?? null };
+  assertActionStatus(proposal);
+  return proposal;
 }
 function proposalParams(a: ActionProposal): Record<string, string | null> {
   return { id: a.id, actor: a.actor, kind: a.kind, title: a.title, detail: a.detail, status: a.status, created_at: a.createdAt, decided_at: a.decidedAt ?? null, result: a.result ?? null, chat_id: a.chatId ?? null, supersedes: a.supersedes ?? null, risk: a.risk ?? null, decided_by: a.decidedBy ?? null };
@@ -117,21 +189,572 @@ function migrateLegacyActions(db: Database.Database, root: string): void {
   importAll(data);
   renameSync(file, file + ".migrated");
 }
+// Failure visibility (gap found 2026-11-14, hourly run
+// 17:04 EST): the action store is the ONE approval gate's own
+// store - every proposal, decision, and auto-settle rides it -
+// and every touch opened it raw. listActions is the one read
+// door (dashboard status + Approvals block, the CLI actions
+// views, decideAction, settleAutoApprovals, the re-proposal
+// path); insertAction is proposeAction's write; updateAction
+// is every decision's write. A dead actions.db threw into
+// whichever catch happened to wrap the call with the seam
+// unnamed, and no action-store failure kind existed (the
+// self-work "action-failed" class is gated EXECUTION failures,
+// kind "failed" - a different seam), so the gate itself could
+// be blind and uncountable. Now the store's touches own their
+// failure (the contacts / drafts precedent): a failed touch
+// ledgers ONE action-store-failed line (phase read for
+// listActions, write for insertAction / updateAction; actor
+// sam; the verbatim reason collapsed and capped; never any
+// proposal record - titles and details are the owner's gated
+// words, not failure data), tags the error, and rethrows
+// exactly, so every caller's handling is unchanged and reads
+// still fail closed (never folded as no proposals, which
+// would hide pending cards the owner still must decide).
+// Validation errors in proposeAction and the never-list
+// refusal are not store failures and ledger nothing at this
+// seam - they throw before any store touch; the status
+// shape grade (assertActionStatus above) throws DURING the
+// read fold, so it rides ACTION_STORE_VALIDATION instead:
+// a shape failure is not a store failure and ledgers no
+// action-store-failed line either - and an executor
+// failure inside a decision keeps its existing kind "failed"
+// line, gaining an action-store line only when the decision's
+// own update touch is what dies. An absent store still reads
+// as no proposals with no line and creates nothing.
+export type ActionStorePhase = "read" | "write";
+
+export function actionStoreFailureSummary(phase: ActionStorePhase, reason: string): string {
+  const clean = reason.replace(/\s+/g, " ").trim() || "unknown error";
+  return ("Action store " + phase + " failed: " + clean).slice(0, 200);
+}
+
+/**
+ * The reason a action-store-failed line carries (census sprint
+ * 2026-11-17): recordActionStoreFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function actionStoreFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
+export function recordActionStoreFailure(root: string, phase: ActionStorePhase, error: unknown): void {
+  const reason = actionStoreFailureReason(error);
+  recordActivity(root, "sam", "action-store-failed", actionStoreFailureSummary(phase, reason));
+}
+
+function tagActionStoreLedgered(error: unknown): void {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    (error as { actionStoreLedgered?: boolean }).actionStoreLedgered = true;
+  }
+}
+
+export function isActionStoreLedgered(error: unknown): boolean {
+  return error !== null && (typeof error === "object" || typeof error === "function")
+    && (error as { actionStoreLedgered?: boolean }).actionStoreLedgered === true;
+}
+
+const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/];
+
+function isActionStoreValidation(error: unknown): boolean {
+  return error instanceof Error && ACTION_STORE_VALIDATION.some(re => re.test(error.message));
+}
+
+function failActionStore(root: string, phase: ActionStorePhase, error: unknown): never {
+  if (!isActionStoreLedgered(error) && !isActionStoreValidation(error)) recordActionStoreFailure(root, phase, error);
+  if (!isActionStoreValidation(error)) tagActionStoreLedgered(error);
+  throw error;
+}
+// The approval-gate queue as a plain-text scorecard - the
+// trending surface a daily script job P3-diffs (2026-11-18,
+// the measured-proof series): the worthiness scorecard
+// trends the delivery gate's verdicts and the outbox
+// scorecard trends the queue downstream of it, but the ONE
+// gate's own queue - proposals waiting on the owner - had no
+// trending surface; the only folds counting pending
+// proposals were the overview (never P3-silent) and the
+// brief's needs-you section (the brief job is not installed
+// everywhere). Counts only: totals per status and the
+// pending count per kind (kinds are a fixed in-code enum,
+// never free text) - never a stamp, a title, a detail, an
+// actor, or a result, so a day nothing is proposed or
+// decided is byte-identical and P3-silent, and the first
+// new pending proposal - or the day the backlog clears -
+// is the news. A pure read over the same fold listActions
+// performs: it creates nothing (listActions on an install
+// with no store returns [] without opening one), approves
+// nothing, rejects nothing, and executes nothing.
+export function actionScorecardText(root: string): string {
+  const all = listActions(root);
+  const count = (status: ActionStatus) => all.filter(a => a.status === status).length;
+  const pending = count("pending");
+  const pendingKinds = [...new Set(all.filter(a => a.status === "pending").map(a => a.kind))].sort();
+  const lines: string[] = [];
+  lines.push("Approval gate: " + (pending > 0 ? "attention" : "clear"));
+  lines.push("Pending: " + String(pending));
+  lines.push("Done: " + String(count("done")));
+  lines.push("Rejected: " + String(count("rejected")));
+  lines.push("Failed: " + String(count("failed")));
+  lines.push("Pending by kind: " + (pendingKinds.length ? pendingKinds.map(k => k + " " + String(all.filter(a => a.status === "pending" && a.kind === k).length)).join(", ") : "none"));
+  lines.push("Note: counts only - the scorecard never approves, rejects, or executes a proposal; deciding stays the owner's act");
+  return lines.join("\n");
+}
+
+// The action-failure scorecard (2026-11-18, the measured-proof
+// series): when an approved action's execution throws, the
+// decision seam ledgers one "failed" line ("<kind>: <title> -
+// <reason>") and the proposal lands failed. The gate scorecard
+// above counts failed proposals as a status, but no daily
+// surface ever folded the ledger lines themselves, so an
+// install source failing for every skill was invisible until
+// the owner watched an install die. This text folds the whole
+// ledger's failed lines to counts only: the total, counts per
+// action kind (the summary's prefix, validated against the
+// fixed ACTION_KINDS enum - an unknown prefix is "other",
+// never printed as free text), and counts per fixed reason
+// bucket folded from the reason half (the text after the
+// first " - "). No stamp, no title, no detail, no actor, no
+// URL, and no verbatim reason enters the text, so a day no
+// action fails is byte-identical and P3-silent, and the first
+// new failed action is the news. A pure read: it creates
+// nothing, spends no model call, and retries nothing - the
+// ledger and the gate are untouched, and re-executing a
+// failed action stays the owner's act.
+export type ActionFailureBucket = "http" | "not-found" | "other";
+export function actionFailureKind(summary: string): string {
+  const i = summary.indexOf(": ");
+  if (i <= 0) return "other";
+  const kind = summary.slice(0, i);
+  return (KINDS as string[]).includes(kind) ? kind : "other";
+}
+export function actionFailureReasonPart(summary: string): string {
+  const i = summary.indexOf(" - ");
+  return i < 0 ? "" : summary.slice(i + 3);
+}
+export function actionFailureBucket(reason: string): ActionFailureBucket {
+  if (/fetch failed|http \d{3}/i.test(reason)) return "http";
+  if (/no skill\.md found|not found/i.test(reason)) return "not-found";
+  return "other";
+}
+export function actionFailureScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "failed" });
+  const kinds = new Map<string, number>();
+  const buckets = new Map<ActionFailureBucket, number>();
+  for (const line of lines) {
+    const kind = actionFailureKind(line.summary);
+    kinds.set(kind, (kinds.get(kind) ?? 0) + 1);
+    const bucket = actionFailureBucket(actionFailureReasonPart(line.summary));
+    buckets.set(bucket, (buckets.get(bucket) ?? 0) + 1);
+  }
+  const byKind = [...kinds.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  const byBucket = [...buckets.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  const out: string[] = [];
+  out.push("Action failures: " + (lines.length > 0 ? "attention" : "clear"));
+  out.push("Failed actions: " + String(lines.length));
+  out.push("By kind: " + (byKind.length ? byKind.map(([kind, n]) => kind + " " + String(n)).join(", ") : "none"));
+  out.push("By reason: " + (byBucket.length ? byBucket.map(([bucket, n]) => bucket + " " + String(n)).join(", ") : "none"));
+  out.push("Note: counts only, cumulative over the activity ledger - the scorecard never retries or re-executes an action or prints a title, detail, or reason; a new failed action is the news");
+  return out.join("\n");
+}
+// The ONE writer for the proposal activity line, so the
+// scorecard's parser below can never drift from the seam it
+// counts. Its shape is byte-identical to what proposeAction
+// wrote inline before this writer existed.
+export function proposalLedgerSummary(kind: string, title: string): string {
+  return "Proposed " + kind + ": " + title;
+}
+// The proposal scorecard (2026-11-20, the measured-proof
+// series): every proposal through the ONE gate has ledgered
+// as a "proposal" line since the gate landed, but the class
+// was never folded: the gate scorecard above reads the
+// action STORE (the queue's current state) and the failure
+// scorecard folds the ledger's "failed" lines, yet the
+// proposal lines themselves - the inflow record of
+// everything SAM has ever asked the owner to approve - had
+// no trending surface, so the proposal mix over time (which
+// kinds SAM reaches for, and how often) was invisible in
+// aggregate. Proposing is the gate working as designed, so
+// the verdict is attention only when a line is unparseable
+// (the ONE writer's shape broken or the ledger tampered),
+// else clear; the gate scorecard already carries the
+// pending backlog's attention. The parser validates the
+// kind against the fixed ACTION_KINDS enum - an unknown
+// kind folds to "other", never printed as free text (the
+// action-failure precedent). This text folds the class to
+// counts only, on ONE line: the total and the counts per
+// kind. No stamp, no actor, no title, and no verbatim
+// summary enters the text - the summary carries the
+// proposal's title, which a fold must never print. A pure
+// read: it creates nothing, spends no model call, and
+// proposes, approves, and executes nothing - the gate seam
+// itself is untouched.
+export function parseProposalSummary(summary: string): { kind: string } | null {
+  const m = /^Proposed ([a-z][a-z0-9-]*): (.+)$/.exec(summary);
+  if (!m) return null;
+  return { kind: (KINDS as string[]).includes(m[1]) ? m[1] : "other" };
+}
+export function proposalScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "proposal" });
+  const byKind = new Map<string, number>();
+  let unparseable = 0;
+  for (const line of lines) {
+    const parsed = parseProposalSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    byKind.set(parsed.kind, (byKind.get(parsed.kind) ?? 0) + 1);
+  }
+  const kinds = [...KINDS, "other"].filter(k => (byKind.get(k) ?? 0) > 0).map(k => k + " " + String(byKind.get(k)));
+  const parts: string[] = [];
+  parts.push("Proposals: " + (unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(lines.length) + " total");
+  parts.push("kinds " + (kinds.length ? kinds.join(" / ") : "none"));
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
+}
+// The ONE writers for the gate decision activity lines, so
+// the scorecard's parser below can never drift from the
+// seams it counts. Their shapes are byte-identical to what
+// applyDecision wrote inline before these writers existed:
+// a rejection is "<kind>: <title>", an approval is
+// "<kind>: <title> - <result>", and an auto approval (by is
+// the auto via stamp, never "owner") appends " [<by>]".
+export function approvedLedgerSummary(kind: string, title: string, result: string, by: string): string {
+  return kind + ": " + title + " - " + result + (by === "owner" ? "" : " [" + by + "]");
+}
+export function rejectedLedgerSummary(kind: string, title: string): string {
+  return kind + ": " + title;
+}
+// The gate decision scorecard (2026-11-20, the
+// measured-proof series): every decision through the ONE
+// gate has ledgered as an "approved", "auto-approved", or
+// "rejected" line since the gate landed, but the classes
+// were never folded: the proposal scorecard folds the
+// gate's inflow, the gate scorecard reads the action STORE
+// (the queue's current state), and the failure scorecard
+// folds the ledger's "failed" lines, yet the decision
+// lines themselves - the outflow record of everything the
+// owner and the approvals engine have ever decided - had
+// no trending surface, so the decision mix over time (how
+// much the owner decides by hand versus how much the
+// engine settles, and which kinds get rejected) was
+// invisible in aggregate. Deciding is the gate working as
+// designed, so the verdict is attention only when a line
+// is unparseable (a writer's shape broken or the ledger
+// tampered), else clear; the gate scorecard already
+// carries the pending backlog's attention. The parser
+// validates the kind against the fixed ACTION_KINDS enum -
+// an unknown kind folds to "other", never printed as free
+// text (the action-failure precedent) - and folds an auto
+// approval's trailing via stamp to the fixed smart / off /
+// other buckets. This text folds the classes to counts
+// only, on ONE line: the total, the counts per decision,
+// the counts per kind, and the counts per auto via. No
+// stamp, no actor, no title, no result, and no verbatim
+// summary enters the text - the summary carries the
+// proposal's title and its execution result, which a fold
+// must never print. A pure read: it creates nothing, spends
+// no model call, and decides, approves, rejects, and
+// executes nothing - the decision seams themselves are
+// untouched.
+export function parseDecisionSummary(summary: string, ledgerKind: string): { kind: string; via: string | null } | null {
+  const m = /^([a-z][a-z0-9-]*): (.+)$/.exec(summary);
+  if (!m) return null;
+  const kind = (KINDS as string[]).includes(m[1]) ? m[1] : "other";
+  if (ledgerKind !== "auto-approved") return { kind, via: null };
+  const viaMatch = /\[(auto:[a-z]+)\]$/.exec(m[2]);
+  const via = viaMatch && (viaMatch[1] === "auto:smart" || viaMatch[1] === "auto:off") ? viaMatch[1].slice(5) : "other";
+  return { kind, via };
+}
+export function decisionScorecardText(root: string): string {
+  const approved = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "approved" });
+  const autoApproved = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "auto-approved" });
+  const rejected = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "rejected" });
+  const byKind = new Map<string, number>();
+  const byVia = new Map<string, number>();
+  let unparseable = 0;
+  for (const [lines, ledgerKind] of [[approved, "approved"], [autoApproved, "auto-approved"], [rejected, "rejected"]] as const) {
+    for (const line of lines) {
+      const parsed = parseDecisionSummary(line.summary, ledgerKind);
+      if (!parsed) { unparseable += 1; continue; }
+      byKind.set(parsed.kind, (byKind.get(parsed.kind) ?? 0) + 1);
+      if (parsed.via) byVia.set(parsed.via, (byVia.get(parsed.via) ?? 0) + 1);
+    }
+  }
+  const total = approved.length + autoApproved.length + rejected.length;
+  const kinds = [...KINDS, "other"].filter(k => (byKind.get(k) ?? 0) > 0).map(k => k + " " + String(byKind.get(k)));
+  const vias = ["smart", "off", "other"].filter(v => (byVia.get(v) ?? 0) > 0).map(v => v + " " + String(byVia.get(v)));
+  const parts: string[] = [];
+  parts.push("Gate decisions: " + (unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(total) + " total");
+  parts.push("owner-approved " + String(approved.length) + " / auto-approved " + String(autoApproved.length) + " / rejected " + String(rejected.length));
+  parts.push("kinds " + (kinds.length ? kinds.join(" / ") : "none"));
+  parts.push("auto via " + (vias.length ? vias.join(" / ") : "none"));
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
+}
+// The ONE writers for the never-list activity lines, so the
+// scorecard's parser below can never drift from the seams it
+// counts. Their shapes are byte-identical to what the two
+// seams wrote inline before these writers existed: a proposal
+// refusal is "Refused a <kind> proposal (<hit>): <title>" and
+// a decision-time block is "Blocked execution of <kind> <id>
+// (<hit>): <title>", the title sliced to 120 chars at both.
+export function neverListRefusedLedgerSummary(kind: string, hitId: string, title: string): string {
+  return "Refused a " + kind + " proposal (" + hitId + "): " + title.slice(0, 120);
+}
+export function neverListBlockedLedgerSummary(kind: string, id: string, hitId: string, title: string): string {
+  return "Blocked execution of " + kind + " " + id + " (" + hitId + "): " + title.slice(0, 120);
+}
+// The never-list history scorecard (2026-11-21, the
+// measured-proof series): the hardline never-list ledgers one
+// "never-list" line per hit - at proposal time, when a
+// command-form payload is refused outright and never becomes
+// a card, and at decision time, when a legacy or tampered
+// record is blocked from executing - but the class was never
+// folded, so how many hardline payloads were ever refused or
+// blocked, and which of the five hardline classes they hit,
+// was invisible in aggregate. The proposal-time half has no
+// other witness at all: a refused proposal is never stored,
+// so this ledger line is the only record the refusal ever
+// happened; a decision-time block lands on its record as an
+// ordinary failure, indistinguishable in the gate folds. A
+// recorded hit is itself the signal, so the verdict is
+// attention when any hit was ever recorded or any line is
+// unparseable, else clear (the delivery-failure precedent).
+// The parser validates the fixed shapes exactly: the hit id
+// against the approval-policy module's own five-class
+// neverListSummary vocabulary (a hit id outside it is drift,
+// never a new class), the kind against the fixed
+// ACTION_KINDS enum with an unknown kind folding to "other",
+// never printed as free text (the proposal precedent), and
+// the blocked shape's proposal id as a non-space token,
+// consumed and never printed. This text folds the class to
+// counts only, on ONE line: the refused and blocked counts,
+// the counts per fixed hit class, the counts per kind, and
+// the total. No stamp, no actor, no proposal id, no title,
+// and no verbatim summary enters the text - the summary
+// carries the proposal's title, which a fold must never
+// print. A pure read: it creates nothing, spends no model
+// call, and proposes, decides, and executes nothing - the
+// never-list seams themselves are untouched.
+export function parseNeverListSummary(summary: string): { stage: "refused" | "blocked"; kind: string; hit: string } | null {
+  const hits = new Set(neverListSummary().map(h => h.id));
+  const refused = /^Refused a ([a-z][a-z0-9-]*) proposal \(([a-z0-9-]+)\): (.+)$/.exec(summary);
+  if (refused) {
+    if (!hits.has(refused[2] as string)) return null;
+    return { stage: "refused", kind: (KINDS as string[]).includes(refused[1] as string) ? (refused[1] as string) : "other", hit: refused[2] as string };
+  }
+  const blocked = /^Blocked execution of ([a-z][a-z0-9-]*) (\S+) \(([a-z0-9-]+)\): (.+)$/.exec(summary);
+  if (blocked) {
+    if (!hits.has(blocked[3] as string)) return null;
+    return { stage: "blocked", kind: (KINDS as string[]).includes(blocked[1] as string) ? (blocked[1] as string) : "other", hit: blocked[3] as string };
+  }
+  return null;
+}
+export function neverListHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "never-list" });
+  let refused = 0;
+  let blocked = 0;
+  let unparseable = 0;
+  const byHit = new Map<string, number>();
+  const byKind = new Map<string, number>();
+  for (const line of lines) {
+    const parsed = parseNeverListSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    if (parsed.stage === "refused") refused += 1; else blocked += 1;
+    byHit.set(parsed.hit, (byHit.get(parsed.hit) ?? 0) + 1);
+    byKind.set(parsed.kind, (byKind.get(parsed.kind) ?? 0) + 1);
+  }
+  const hitOrder = neverListSummary().map(h => h.id);
+  const hits = hitOrder.filter(h => (byHit.get(h) ?? 0) > 0).map(h => h + " " + String(byHit.get(h)));
+  const kinds = [...KINDS, "other"].filter(k => (byKind.get(k) ?? 0) > 0).map(k => k + " " + String(byKind.get(k)));
+  const parts: string[] = [];
+  parts.push("Never-list history: " + (refused + blocked > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(refused) + " refused");
+  parts.push(String(blocked) + " blocked");
+  parts.push("hits " + (hits.length ? hits.join(" / ") : "none"));
+  parts.push("kinds " + (kinds.length ? kinds.join(" / ") : "none"));
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
+}
+// The ONE writer for the skill-scan-hold activity line, so
+// the scorecard's parser below can never drift from the seam
+// it counts. Its shape is byte-identical to what the
+// decideAction seam wrote inline before this writer existed:
+// "<kind>: <title> - <scan message>", where the scan message
+// is the SkillScanHold error's own fixed shape ("flagged skill
+// content: <name> [<hit id>, ...]; ...").
+export function skillScanHoldLedgerSummary(kind: string, title: string, scanMessage: string): string {
+  return kind + ": " + title + " - " + scanMessage;
+}
+// The skill scan hold history scorecard (2026-11-24, the
+// measured-proof series): when an auto-approved skill
+// install's content scan flags the skill, the ONE gate holds
+// it - the decision reverts to a pending card for the owner -
+// and ledgers one "skill-scan-hold" line, but the class was
+// never folded, so how often the scan caught a flagged skill
+// an approval mode would otherwise have installed silently,
+// and which of the scan's classes it caught, was invisible in
+// aggregate. The held card itself reads as an ordinary
+// pending card in the gate folds, indistinguishable from a
+// never-decided one; this ledger line is the only witness
+// that the scan ever fired. A recorded hold is itself the
+// signal, so the verdict is attention when any hold was ever
+// recorded or any line is unparseable, else clear (the
+// never-list precedent). The parser validates the fixed shape
+// exactly: the kind against the fixed ACTION_KINDS enum with
+// an unknown kind folding to "other", never printed as free
+// text; the flagged entries as skill names (consumed, counted
+// as a distinct number only, never printed) each carrying at
+// least one hit id validated against the scan's own five-class
+// vocabulary (an id outside it is drift, never a new class);
+// the free title is consumed and never printed. This text
+// folds the class to counts only, on ONE line: the held
+// count, the distinct-skill count as a number only, the
+// counts per fixed hit class, the counts per kind, and the
+// total. No stamp, no actor, no title, no skill name, and no
+// verbatim summary enters the text. A pure read: it creates
+// nothing, spends no model call, and proposes, decides, and
+// executes nothing - the hold seam itself is untouched.
+export function parseSkillScanHoldSummary(summary: string): { kind: string; skills: string[]; hits: string[] } | null {
+  const m = /^([a-z][a-z0-9-]*): (.+) - flagged skill content: (.+)$/.exec(summary);
+  if (!m) return null;
+  const vocab = new Set(skillScanHitIds());
+  const skills: string[] = [];
+  const hits: string[] = [];
+  for (const entry of (m[3] as string).split("; ")) {
+    const e = /^([a-z0-9][a-z0-9._-]*) \[([a-z0-9-]+(?:, [a-z0-9-]+)*)\]$/.exec(entry);
+    if (!e) return null;
+    skills.push(e[1] as string);
+    for (const id of (e[2] as string).split(", ")) {
+      if (!vocab.has(id)) return null;
+      hits.push(id);
+    }
+  }
+  if (!skills.length || !hits.length) return null;
+  return { kind: (KINDS as string[]).includes(m[1] as string) ? (m[1] as string) : "other", skills, hits };
+}
+export function skillScanHoldHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "skill-scan-hold" });
+  let held = 0;
+  let unparseable = 0;
+  const skillSet = new Set<string>();
+  const byHit = new Map<string, number>();
+  const byKind = new Map<string, number>();
+  for (const line of lines) {
+    const parsed = parseSkillScanHoldSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    held += 1;
+    for (const s of parsed.skills) skillSet.add(s);
+    for (const h of parsed.hits) byHit.set(h, (byHit.get(h) ?? 0) + 1);
+    byKind.set(parsed.kind, (byKind.get(parsed.kind) ?? 0) + 1);
+  }
+  const hits = skillScanHitIds().filter(h => (byHit.get(h) ?? 0) > 0).map(h => h + " " + String(byHit.get(h)));
+  const kinds = [...KINDS, "other"].filter(k => (byKind.get(k) ?? 0) > 0).map(k => k + " " + String(byKind.get(k)));
+  const parts: string[] = [];
+  parts.push("Skill scan hold history: " + (held > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(held) + " held");
+  parts.push(String(skillSet.size) + " distinct skills");
+  parts.push("hits " + (hits.length ? hits.join(" / ") : "none"));
+  parts.push("kinds " + (kinds.length ? kinds.join(" / ") : "none"));
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
+}
+// The ONE writer for the reproposal activity line, so the
+// scorecard's parser below can never drift from the seam it
+// counts. Its shape is byte-identical to what the
+// decideAction seam wrote inline before this writer existed:
+// "Corrected re-proposal for failed <kind>: <title> ->
+// profile <fix>", where the fix is the one unambiguous
+// corrected profile name (correctedProfileName - a known
+// profile or nothing is ever written).
+export function reproposalLedgerSummary(kind: string, title: string, fix: string): string {
+  return "Corrected re-proposal for failed " + kind + ": " + title + " -> profile " + fix;
+}
+// The reproposal history scorecard (2026-11-24, the
+// measured-proof series): when a heartbeat proposal dies at
+// execution on an unknown profile and the correction is
+// unambiguous, the ONE gate creates a corrected re-proposal
+// aimed at the fixed profile and ledgers one "reproposal"
+// line - but the class was never folded, so how often the
+// gate has re-aimed a dead card at a different profile was
+// invisible in aggregate. The new card's own proposal line
+// names only kind and title, never that it is a correction
+// or which profile it now targets, and the failed line is
+// written before the corrected profile joins the failed
+// record's result; this ledger line is the only witness of
+// the correction itself. A recorded correction is itself
+// the signal (a card SAM proposed was unexecutable as
+// written), so the verdict is attention when any correction
+// was ever recorded or any line is unparseable, else clear.
+// The parser validates the fixed shape exactly: the kind
+// against the fixed ACTION_KINDS enum with an unknown kind
+// folding to "other", never printed as free text; the free
+// title consumed and never printed; the fix as a profile
+// name in the registry's own alphabet (consumed, counted as
+// a distinct number only, never printed). This text folds
+// the class to counts only, on ONE line: the corrected
+// count, the distinct-profile count as a number only, the
+// counts per kind, and the total. No stamp, no actor, no
+// title, no profile name, and no verbatim summary enters
+// the text. A pure read: it creates nothing, spends no
+// model call, and proposes, decides, and executes nothing -
+// the reproposal seam itself is untouched beyond naming
+// its writer.
+export function parseReproposalSummary(summary: string): { kind: string; profile: string } | null {
+  const m = /^Corrected re-proposal for failed ([a-z][a-z0-9-]*): (.+) -> profile ([a-z][a-z0-9._-]*)$/.exec(summary);
+  if (!m) return null;
+  return { kind: (KINDS as string[]).includes(m[1] as string) ? (m[1] as string) : "other", profile: m[3] as string };
+}
+export function reproposalHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "reproposal" });
+  let corrected = 0;
+  let unparseable = 0;
+  const profileSet = new Set<string>();
+  const byKind = new Map<string, number>();
+  for (const line of lines) {
+    const parsed = parseReproposalSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    corrected += 1;
+    profileSet.add(parsed.profile);
+    byKind.set(parsed.kind, (byKind.get(parsed.kind) ?? 0) + 1);
+  }
+  const kinds = [...KINDS, "other"].filter(k => (byKind.get(k) ?? 0) > 0).map(k => k + " " + String(byKind.get(k)));
+  const parts: string[] = [];
+  parts.push("Reproposal history: " + (corrected > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(corrected) + " corrected");
+  parts.push(String(profileSet.size) + " distinct profiles");
+  parts.push("kinds " + (kinds.length ? kinds.join(" / ") : "none"));
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
+}
 export function listActions(root: string): ActionProposal[] {
   if (!existsSync(actionsDbFile(root)) && !existsSync(actionsFile(root))) return [];
-  const db = openActionStore(root);
-  try { return (db.prepare("SELECT " + ACTION_COLUMNS + " FROM actions ORDER BY rowid").all() as ActionRow[]).map(rowToProposal); }
-  finally { db.close(); }
+  let db: Database.Database;
+  try { db = openActionStore(root); } catch (error) { failActionStore(root, "read", error); }
+  try { return (db!.prepare("SELECT " + ACTION_COLUMNS + " FROM actions ORDER BY rowid").all() as ActionRow[]).map(rowToProposal); }
+  catch (error) { failActionStore(root, "read", error); }
+  finally { db!.close(); }
 }
 function insertAction(root: string, item: ActionProposal): void {
-  const db = openActionStore(root);
-  try { db.prepare("INSERT INTO actions (" + ACTION_COLUMNS + ") VALUES (@id, @actor, @kind, @title, @detail, @status, @created_at, @decided_at, @result, @chat_id, @supersedes, @risk, @decided_by)").run(proposalParams(item)); }
-  finally { db.close(); }
+  let db: Database.Database;
+  try { db = openActionStore(root); } catch (error) { failActionStore(root, "write", error); }
+  try { db!.prepare("INSERT INTO actions (" + ACTION_COLUMNS + ") VALUES (@id, @actor, @kind, @title, @detail, @status, @created_at, @decided_at, @result, @chat_id, @supersedes, @risk, @decided_by)").run(proposalParams(item)); }
+  catch (error) { failActionStore(root, "write", error); }
+  finally { db!.close(); }
 }
 function updateAction(root: string, item: ActionProposal): void {
-  const db = openActionStore(root);
-  try { db.prepare("UPDATE actions SET actor=@actor, kind=@kind, title=@title, detail=@detail, status=@status, created_at=@created_at, decided_at=@decided_at, result=@result, chat_id=@chat_id, supersedes=@supersedes, risk=@risk, decided_by=@decided_by WHERE id=@id").run(proposalParams(item)); }
-  finally { db.close(); }
+  let db: Database.Database;
+  try { db = openActionStore(root); } catch (error) { failActionStore(root, "write", error); }
+  try { db!.prepare("UPDATE actions SET actor=@actor, kind=@kind, title=@title, detail=@detail, status=@status, created_at=@created_at, decided_at=@decided_at, result=@result, chat_id=@chat_id, supersedes=@supersedes, risk=@risk, decided_by=@decided_by WHERE id=@id").run(proposalParams(item)); }
+  catch (error) { failActionStore(root, "write", error); }
+  finally { db!.close(); }
 }
 // Profile-reference validation (found live 2026-11-09 on Dip's PC): a
 // heartbeat proposal named profile "Second Shift" - the connector's DISPLAY
@@ -147,16 +770,24 @@ export function knownProfileNames(root: string): string[] {
   try { return ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; }
   finally { db.close(); }
 }
-function normalizeProfileName(name: string): string {
+// The fold for a profile name (case and separators): a stored
+// profile whose name is not a string never folds - the caller
+// value dies named here ("Profile name is not a string") instead
+// of throwing raw on toLowerCase, and the fold filter in
+// correctedProfileName skips non-string stored names, so one
+// misshapen row cannot wedge the correction for the well-formed
+// profiles (the 21:04 heartbeat-profile-name-shape precedent).
+export function normalizeProfileName(name: string): string {
+  if (typeof name !== "string") throw new Error("Profile name is not a string");
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 }
 // The one unambiguous correction for a bad profile name: exactly one known
 // profile matches it once case and separators are folded ("Second Shift"
 // -> "second-shift"). Anything else is a guess and is never applied.
 export function correctedProfileName(root: string, bad: string): string | null {
-  const target = normalizeProfileName(bad ?? "");
+  const target = normalizeProfileName(bad);
   if (!target) return null;
-  const matches = knownProfileNames(root).filter(n => normalizeProfileName(n) === target);
+  const matches = knownProfileNames(root).filter(n => typeof n === "string" && normalizeProfileName(n) === target);
   return matches.length === 1 ? matches[0] : null;
 }
 function validateHeartbeatDetail(root: string, detail: string): void {
@@ -165,12 +796,19 @@ function validateHeartbeatDetail(root: string, detail: string): void {
   if (!spec || typeof spec !== "object" || Array.isArray(spec)) throw new Error("Invalid heartbeat detail: expected JSON {name, minutes, profile, prompt}");
   const s = spec as { name?: unknown; minutes?: unknown; profile?: unknown; prompt?: unknown; schedule?: unknown; timezone?: unknown; script?: unknown; channelId?: unknown };
   const profile = typeof s.profile === "string" ? s.profile : "";
-  const names = knownProfileNames(root);
-  if (!names.includes(profile)) {
-    const fix = correctedProfileName(root, profile);
-    throw new Error("Unknown profile \"" + profile + "\" in heartbeat detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : ""));
-  }
+  const profileBlocker = heartbeatProfileBlocker(root, profile);
+  if (profileBlocker) throw new Error(profileBlocker);
   if (typeof s.name !== "string" || !/^[a-zA-Z0-9 _-]{1,80}$/.test(s.name)) throw new Error("Invalid heartbeat name in detail");
+  // The creation precondition, at proposal time: the store's job
+  // limit and the name's freshness are deterministic the moment
+  // the card would be shown (the live store sits at the limit),
+  // so a heartbeat that can only fail on approval is refused
+  // here, in the ONE source's own words - the same text
+  // createJob throws if the store fills between proposal and
+  // approval, where execution re-checks through addHeartbeatJob /
+  // addScheduledJob.
+  const creationBlocker = heartbeatCreationBlocker(root, s.name);
+  if (creationBlocker) throw new Error(creationBlocker);
   // A named delivery channel must be a real channel on this
   // install: a job created for a channel that does not exist
   // would deliver nowhere and read as done. Refused here, at
@@ -178,8 +816,8 @@ function validateHeartbeatDetail(root: string, detail: string): void {
   // as the profile check above.
   if (s.channelId !== undefined && s.channelId !== null && s.channelId !== "") {
     if (typeof s.channelId !== "string") throw new Error("Invalid channelId in heartbeat detail");
-    const known = channels(root);
-    if (!known.some(c => c.id === s.channelId)) throw new Error("Unknown channel \"" + s.channelId + "\" in heartbeat detail. Valid channels: " + (known.length ? known.map(c => c.name + " (" + c.id + ")").join(", ") : "none registered"));
+    const channelBlocker = heartbeatChannelBlocker(root, s.channelId);
+    if (channelBlocker) throw new Error(channelBlocker);
   }
   // Real cron (Phase C item 1): a detail may carry a schedule
   // phrase (interval, wall-clock, 5-field cron, natural language,
@@ -202,14 +840,139 @@ function validateHeartbeatDetail(root: string, detail: string): void {
   } else if (!Number.isSafeInteger(Number(s.minutes)) || Number(s.minutes) < 5 || Number(s.minutes) > 10080) throw new Error("Invalid heartbeat minutes in detail (5 to 10080)");
   if (typeof s.prompt !== "string" || !s.prompt.trim() || s.prompt.length > 2000) throw new Error("Invalid heartbeat prompt in detail");
 }
+// The law kind's execution precondition, at proposal time: the
+// approved execution writes the detail through
+// PreferenceStore.note, which refuses a statement that is empty
+// or over the cap once normalized - while the gate's own detail
+// bound is far looser, so an over-long law (the tool contract
+// itself says max 200 chars) was a card that could only fail on
+// approval. The gate now throws preferenceStatementBlocker, the
+// ONE source note() also throws, before any card or proposal
+// ledger line exists; execution re-checks through note() as
+// before, so a statement is measured the same way at both seams.
+function validateLawDetail(detail: string): void {
+  const blocker = preferenceStatementBlocker(detail);
+  if (blocker) throw new Error(blocker);
+}
+// The say and draft kinds' execution preconditions, at
+// proposal time. Neither kind had any: a say detail is parsed
+// only at execution, where ChatStore.add refuses a chat that
+// does not exist ("Chat not found") or a blank text ("Invalid
+// chat message"), and a draft detail only where createDraft
+// refuses on shape alone - so a non-JSON detail, a say naming
+// no real chat, or a draft breaking a shape rule was a card
+// that could only fail on approval. The draft check rides
+// draftShapeBlocker, the ONE source createDraft also throws;
+// the no-drafts contact fence is deliberately NOT checked
+// here (a contact can be marked between proposal and
+// approval, and that refusal stays an execution-time landing,
+// pinned by drafts.test.ts). Execution re-validates say
+// through this same function, as the other kinds re-validate.
+function validateSayDetail(root: string, detail: string): { chatId: string; text: string } {
+  let spec: unknown;
+  try { spec = JSON.parse(detail); } catch { throw new Error("Invalid say detail: expected JSON {chatId, text}"); }
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) throw new Error("Invalid say detail: expected JSON {chatId, text}");
+  const s = spec as { chatId?: unknown; text?: unknown };
+  if (typeof s.chatId !== "string" || !s.chatId.trim()) throw new Error("Invalid say chatId in detail");
+  if (typeof s.text !== "string" || !s.text.trim()) throw new Error("Invalid say text in detail");
+  const db = new ChatStore(root);
+  try { if (!db.get(s.chatId)) throw new Error("Chat not found"); }
+  finally { db.close(); }
+  return { chatId: s.chatId, text: s.text };
+}
+// The note kind's supersedes precondition, at proposal time
+// (hourly run 2026-11-24 13:04 EST): the gate sweep audited
+// kind details, but a note proposal's supersedes target was
+// checked only by the note doors (patchNote / saveNote
+// pre-validate through validatePatchTarget) and again at
+// execution - proposeAction itself checked nothing, so a
+// proposal written straight through the gate naming a
+// missing, archived, or other-scope record carded cleanly
+// and could only fail on approval. The gate now reads the
+// target back through MemoryStore and throws notePatchBlocker,
+// the ONE source in memory.ts that execution and
+// validatePatchTarget also throw, before any card or proposal
+// ledger line exists. A note naming no supersedes target has
+// no target precondition and is not read against the store.
+function validateNotePatch(root: string, actor: string, supersedes: string): void {
+  const scope = actor === "sam" ? "core" : "profile:" + actor;
+  const store = new MemoryStore(join(resolve(root), ".sam", "missions.db"));
+  try {
+    const blocker = notePatchBlocker(store.get(supersedes), supersedes, scope);
+    if (blocker) throw new Error(blocker);
+  } finally { store.close(); }
+}
+// The skill kind's execution precondition, at proposal time
+// (hourly run 2026-11-24 14:04 EST): kind skill was the ONLY
+// kind with no proposal-time validation at all - its detail
+// is a registry skill reference, parsed only at execution,
+// where installSkill rides fetchSkillCandidates into
+// parseSkillRef, which refuses deterministically and locally
+// (no network) on a malformed ref and on a dotted owner (a
+// skill hosted outside GitHub, the exact shape whose
+// sam_search_skills installRef is null). A malformed or
+// non-GitHub ref was therefore a dead card: shown,
+// approvable, guaranteed to fail on approval. The gate now
+// throws parseSkillRef, the ONE source the install fetch
+// also throws, before any card or proposal ledger line
+// exists. Everything past the ref shape in an install (the
+// repo exists, it carries a SKILL.md, the tree fits) is
+// network truth, not a deterministic precondition, and is
+// deliberately NOT gated; execution re-checks the shape
+// through fetchSkillCandidates as before.
+function validateSkillDetail(detail: string): void {
+  parseSkillRef(detail);
+}
+function validateDraftDetail(detail: string): void {
+  let spec: unknown;
+  try { spec = JSON.parse(detail); } catch { throw new Error("Invalid draft detail: expected JSON {to, channel, subject, body}"); }
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) throw new Error("Invalid draft detail: expected JSON {to, channel, subject, body}");
+  const blocker = draftShapeBlocker(spec as { to?: unknown; channel?: unknown; subject?: unknown; body?: unknown });
+  if (blocker) throw new Error(blocker);
+}
+function normalizeActionProfileName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+/** The ONE source for why a proposal cannot be made for
+ *  this actor profile: the name is not in the profile registry
+ *  ("sam", the implicit core profile, plus every registered
+ *  agent), so a card bound to it would be accounted to no one -
+ *  the card sits on the ONE gate under an actor that is no
+ *  profile, its proposal ledger line carries that same phantom
+ *  actor, and on approval its execution runs under that actor.
+ *  The generic terminal propose door (CLI `actions propose
+ *  <profile>`) rides this source and refuses before proposing
+ *  anything. When exactly one valid profile matches the bad
+ *  name folded for case and separators, the refusal names it
+ *  ("Second Shift" -> "second-shift"). Null means the profile
+ *  can be named. proposeAction itself stays permissive by
+ *  design: chat tools name their actor by construction (the
+ *  speaking chat's own profile), the domain propose doors ride
+ *  their own ONE sources, and push doors carry a stored task's
+ *  actor, so proposeAction is NOT gated here. */
+export function actionProfileBlocker(root: string, profile: string): string | null {
+  const db = new ChatStore(root);
+  let names: string[];
+  try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+  if (names.includes(profile)) return null;
+  const target = normalizeActionProfileName(profile ?? "");
+  const matches = target ? names.filter(n => normalizeActionProfileName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown profile \"" + profile + "\" in action detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
 export function proposeAction(root: string, input: { actor: string; kind: string; title: string; detail: string; chatId?: string | null; supersedes?: string | null }): ActionProposal {
-  if (!KINDS.includes(input.kind as ActionKind)) throw new Error("Invalid action kind");
+  { const kindBlocker = actionKindBlocker(input.kind); if (kindBlocker) throw new Error(kindBlocker); }
   const title = (input.title ?? "").trim();
   let detail = (input.detail ?? "").trim();
   if (!title || title.length > 200) throw new Error("Invalid action title");
   if (!detail || detail.length > 4000) throw new Error("Invalid action detail");
   if (!/^[a-z][a-z0-9._-]{0,63}$/.test(input.actor) && input.actor !== "sam") throw new Error("Invalid actor");
+  if (input.kind === "note" && input.supersedes) validateNotePatch(root, input.actor, input.supersedes);
   if (input.kind === "heartbeat") validateHeartbeatDetail(root, detail);
+  if (input.kind === "law") validateLawDetail(detail);
+  if (input.kind === "say") validateSayDetail(root, detail);
+  if (input.kind === "draft") validateDraftDetail(detail);
+  if (input.kind === "skill") validateSkillDetail(detail);
   // Channel inheritance (Telegram reminder gaps, 2026-11-10): a
   // heartbeat proposed from inside a channel-bound chat (the
   // owner asked on Telegram) inherits that channel as the job's
@@ -220,10 +983,21 @@ export function proposeAction(root: string, input: { actor: string; kind: string
   // nothing. The inherited id is written into the stored detail,
   // so the card the owner approves already shows where the job
   // will deliver.
-  if (input.kind === "heartbeat" && input.chatId) {
+  if (input.kind === "heartbeat") {
     try {
       const spec = JSON.parse(detail) as { channelId?: unknown };
-      if (spec.channelId === undefined || spec.channelId === null || spec.channelId === "") {
+      // Channel resolution (the heartbeat channel gate): a
+      // detail may name its delivery channel by registered
+      // name or id (validateHeartbeatDetail's ONE source
+      // accepts both); the stored card detail carries the
+      // resolved id, so execution - which reads the stored
+      // detail - delivers exactly as an id-named proposal
+      // does, and the card the owner approves already shows
+      // the id the job will deliver to.
+      if (typeof spec.channelId === "string" && spec.channelId !== "") {
+        const resolved = heartbeatChannelId(root, spec.channelId);
+        if (resolved && resolved !== spec.channelId) detail = JSON.stringify({ ...spec, channelId: resolved });
+      } else if (input.chatId) {
         const inherited = channelForChat(root, input.chatId);
         if (inherited) detail = JSON.stringify({ ...spec, channelId: inherited });
       }
@@ -267,7 +1041,7 @@ export function proposeAction(root: string, input: { actor: string; kind: string
   // itself is not stored.
   const neverHit = scanNeverList(title + "\n" + detail);
   if (neverHit) {
-    recordActivity(root, input.actor, "never-list", "Refused a " + input.kind + " proposal (" + neverHit.id + "): " + title.slice(0, 120));
+    recordActivity(root, input.actor, "never-list", neverListRefusedLedgerSummary(input.kind, neverHit.id, title));
     throw new Error("Refused by the never-list: this proposal contains " + neverHit.label + ". That can never be proposed or executed in any approval mode; reword it as prose if you only meant to discuss it.");
   }
   const item: ActionProposal = {
@@ -279,7 +1053,7 @@ export function proposeAction(root: string, input: { actor: string; kind: string
     decidedBy: null,
   };
   insertAction(root, item);
-  recordActivity(root, input.actor, "proposal", "Proposed " + item.kind + ": " + title);
+  recordActivity(root, input.actor, "proposal", proposalLedgerSummary(item.kind, title));
   return item;
 }
 async function execute(root: string, a: ActionProposal): Promise<string> {
@@ -293,9 +1067,8 @@ async function execute(root: string, a: ActionProposal): Promise<string> {
       let old: ReturnType<MemoryStore["get"]> = null;
       if (a.supersedes) {
         old = store.get(a.supersedes);
-        if (!old) throw new Error("Cannot patch: record " + a.supersedes + " no longer exists");
-        if (old.archived_at) throw new Error("Cannot patch: record " + a.supersedes + " is already archived");
-        if (old.scope !== scope) throw new Error("Cannot patch: record " + a.supersedes + " is not in this profile's scope");
+        const blocker = notePatchBlocker(old, a.supersedes, scope);
+        if (blocker) throw new Error(blocker);
       }
       const rec = store.add({ kind: "observation", content: a.detail, source: "owner-approved action " + a.id, scope });
       if (a.supersedes && old) {
@@ -320,7 +1093,7 @@ async function execute(root: string, a: ActionProposal): Promise<string> {
     return "Heartbeat job created (" + job.id + ")";
   }
   if (a.kind === "say") {
-    const spec = JSON.parse(a.detail) as { chatId: string; text: string };
+    const spec = validateSayDetail(root, a.detail);
     const db = new ChatStore(root);
     try { db.add(spec.chatId, "assistant", spec.text); return "Message posted to chat " + spec.chatId; }
     finally { db.close(); }
@@ -377,7 +1150,7 @@ async function execute(root: string, a: ActionProposal): Promise<string> {
     try {
       const group = createLink(root, a.actor + " + " + spec.name, [a.actor, spec.name]);
       linkNote = "; linked to " + a.actor + " ('" + group.name + "') so they can work together through the link";
-    } catch (e) { linkNote = "; the agent exists but linking it to " + a.actor + " failed: " + (e instanceof Error ? e.message : "unknown error"); }
+    } catch (e) { linkNote = "; the agent exists but linking it to " + a.actor + " failed: " + (e instanceof Error ? errorReason(e) : "unknown error"); }
     return "Agent " + mini.name + " created for " + mini.person + " (profile + welcome chat 'Meet " + mini.person + "'" + (spec.starterHeartbeat ? " + a starter daily digest" : "") + ")" + linkNote;
   }
   if (a.kind === "pair") {
@@ -420,6 +1193,28 @@ async function execute(root: string, a: ActionProposal): Promise<string> {
   if (!summary.installed.length) throw new Error("Nothing installed: " + (summary.skipped.join("; ") || "no skills found"));
   return "Installed skill(s): " + summary.installed.map(i => i.name).join(", ") + (summary.skipped.length ? " (skipped: " + summary.skipped.join("; ") + ")" : "");
 }
+// Action execution failures carry their cause (gap found
+// 2026-11-16, hourly run 15:04 EST): applyDecision's catch took
+// e.message alone over execute(), and that one bare message fed
+// two records - the failed card's stored result (the text the
+// owner reads on the card and in approval history) and the
+// "failed" activity line. Execution includes the skill install,
+// which rides fetch to skills.sh and the GitHub API, so an
+// install dying on transport read the bare undici wrapper
+// "fetch failed" in both records and named nothing (DNS vs
+// connect vs socket vs TLS indistinguishable, the real reason
+// rides error.cause). The reason now composes through
+// errorReason (the 04:04 bridge seam): the cause chain is
+// walked bounded and deduped, errno-style codes are appended,
+// and bot-token segments are redacted, so a failure dying on a
+// DNS lookup names the lookup in both records in the same
+// shape. Causeless errors read byte-identically, a non-Error
+// throw keeps the existing "Execution failed" fallback, and
+// the proposal's detail never enters any failure record.
+export function actionFailureReason(error: unknown): string {
+  return error instanceof Error ? errorReason(error) : "Execution failed";
+}
+
 // One decision path for every decider: the owner (dashboard / CLI)
 // and the approvals engine's auto modes. `by` is "owner" or the auto
 // via stamp ("auto:smart" / "auto:off"); it lands on the record as
@@ -432,7 +1227,7 @@ async function applyDecision(root: string, a: ActionProposal, approve: boolean, 
   if (!approve) {
     a.status = "rejected"; a.result = by === "owner" ? "Rejected by owner" : "Rejected by " + by;
     updateAction(root, a);
-    recordActivity(root, decider, "rejected", a.kind + ": " + a.title);
+    recordActivity(root, decider, "rejected", rejectedLedgerSummary(a.kind, a.title));
     return a;
   }
   // The never-list binds again at DECISION time: a record written
@@ -443,7 +1238,7 @@ async function applyDecision(root: string, a: ActionProposal, approve: boolean, 
     a.status = "failed";
     a.result = "Refused by the never-list at decision time (" + neverHit.id + "): " + neverHit.label + " can never execute in any approval mode";
     updateAction(root, a);
-    recordActivity(root, decider, "never-list", "Blocked execution of " + a.kind + " " + a.id + " (" + neverHit.id + "): " + a.title.slice(0, 120));
+    recordActivity(root, decider, "never-list", neverListBlockedLedgerSummary(a.kind, a.id, neverHit.id, a.title));
     return a;
   }
   try { a.result = await execute(root, a); a.status = "done"; }
@@ -456,10 +1251,10 @@ async function applyDecision(root: string, a: ActionProposal, approve: boolean, 
       a.status = "pending"; a.decidedAt = null; a.decidedBy = null;
       a.result = "Auto-install held by the skill content scan (" + e.message + ") - waiting for the owner, who can approve it as-is or install it from the CLI";
       updateAction(root, a);
-      recordActivity(root, a.actor, "skill-scan-hold", a.kind + ": " + a.title + " - " + e.message);
+      recordActivity(root, a.actor, "skill-scan-hold", skillScanHoldLedgerSummary(a.kind, a.title, e.message));
       return a;
     }
-    a.status = "failed"; a.result = e instanceof Error ? e.message : "Execution failed";
+    a.status = "failed"; a.result = actionFailureReason(e);
     // A failed card must not be a dead end. A heartbeat that died on an
     // unknown profile (a legacy proposal written before proposal-time
     // validation, or a profile removed after proposing) gets a corrected
@@ -475,7 +1270,7 @@ async function applyDecision(root: string, a: ActionProposal, approve: boolean, 
         if (bad && !names.includes(bad)) {
           const fix = correctedProfileName(root, bad);
           if (fix) reproposal = { detail: JSON.stringify({ ...(spec as object), profile: fix }), fix };
-          else a.result += ". Valid profiles: " + names.join(", ");
+          else a.result += ". Valid profiles: " + names.map(n => heartbeatProfileFailureName(n)).join(", ");
         }
       } catch { /* detail was not JSON; the failure result stands as-is */ }
     }
@@ -490,14 +1285,74 @@ async function applyDecision(root: string, a: ActionProposal, approve: boolean, 
           self.result = (self.result ?? "") + " Corrected re-proposal pending approval: " + np.id + " (profile " + reproposal.fix + ")";
           updateAction(root, self); a.result = self.result;
         }
-        if (!existing) recordActivity(root, decider, "reproposal", "Corrected re-proposal for failed " + a.kind + ": " + a.title + " -> profile " + reproposal.fix);
+        if (!existing) recordActivity(root, decider, "reproposal", reproposalLedgerSummary(a.kind, a.title, reproposal.fix));
       } catch { /* a re-proposal that itself refuses (e.g. the never-list) leaves the failure result standing */ }
     }
     return a;
   }
   updateAction(root, a);
-  recordActivity(root, decider, by === "owner" ? "approved" : "auto-approved", a.kind + ": " + a.title + " - " + (a.result ?? "") + (by === "owner" ? "" : " [" + by + "]"));
+  recordActivity(root, decider, by === "owner" ? "approved" : "auto-approved", approvedLedgerSummary(a.kind, a.title, a.result ?? "", by));
   return a;
+}
+
+function normalizeActionId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+function describeAction(a: ActionProposal): string {
+  return a.id + " (kind \"" + a.kind + "\")";
+}
+/** The action gate for the actions decide doors
+ *  (refusal-class sweep, 2026-11-28): every registry's
+ *  decision door now reads its registry through a
+ *  fold-corrected ONE source, but CLI `actions approve
+ *  <id>` and `actions reject <id>` rode decideAction
+ *  directly with a raw id and carried no description, so
+ *  an unknown id - or a real pending id typed folded
+ *  (upper-case, or without its hyphens, the two ways a
+ *  UUID gets copied out of `actions list`) - died on the
+ *  bare "Unknown action", naming nothing, at the doors
+ *  where the owner exercises the ONE approval gate: the
+ *  tap that executes. An already-decided id read the
+ *  same dead end ("Action already decided" never named
+ *  the status, so done, rejected, and failed proposals
+ *  were indistinguishable). actionDecideBlocker is now
+ *  the ONE source over the action registry alone for
+ *  these doors: an exact pending id reads no blocker; an
+ *  exact decided id refuses naming its status; anything
+ *  else refuses with the value echoed and the PENDING
+ *  actions named as the registry, each described ONLY
+ *  by id and kind via describeAction - a proposal's
+ *  title and detail are its maker's words and never
+ *  enter a refusal, this module's own failure
+ *  discipline - plus a fold correction when exactly one
+ *  action id matches folded for case and separators via
+ *  normalizeActionId. findActionToDecide resolves a
+ *  pending exact id or throws it, and both CLI decide
+ *  doors resolve through it before anything is decided.
+ *  decideAction keeps its bare-error contract for
+ *  internal callers (the dashboard route maps every
+ *  decision error to its generic 400 and the drain catch
+ *  swallows it) - the seam stays as it is by design. */
+export function actionDecideBlocker(root: string, id: string): string | null {
+  const items = listActions(root);
+  const exact = items.find(a => a.id === id);
+  const pending = items.filter(a => a.status === "pending");
+  const registry = pending.length ? pending.map(describeAction).join(", ") : "none pending";
+  if (exact) {
+    if (exact.status === "pending") return null;
+    return "Action \"" + id + "\" is already decided (status: " + exact.status + "). Pending actions: " + registry;
+  }
+  const target = normalizeActionId(id ?? "");
+  const matches = target ? items.filter(a => normalizeActionId(a.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown action \"" + id + "\". Pending actions: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+export function findActionToDecide(root: string, id: string): ActionProposal {
+  const blocker = actionDecideBlocker(root, id);
+  if (blocker) throw new Error(blocker);
+  const found = listActions(root).find(a => a.id === id);
+  if (!found) throw new Error(actionDecideBlocker(root, id) ?? "Unknown action \"" + id + "\"");
+  return found;
 }
 
 export async function decideAction(root: string, id: string, approve: boolean): Promise<ActionProposal> {

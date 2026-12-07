@@ -6,9 +6,10 @@ import { lineDiff, unifiedDiff } from "./line-diff.js";
 import { loadPatternCatalog, type PatternCatalog } from "./pattern-catalog.js";
 import { listChanges, verificationGate, verificationStatus, type PendingChange } from "./verification.js";
 import { codeRoot } from "./code.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
 import { OpenAICompatibleProvider } from "./openai-compatible.js";
 import type { EditModel } from "./model-edit.js";
+import { errorReason } from "./error-reason.js";
 
 /**
  * The goldfish verifier (Harness Implementation Order item 2, Dip
@@ -75,9 +76,87 @@ export function goldfishFailureSummary(phase: "read" | "append", eventLabel: str
   return ("Goldfish " + phase + " failed for " + eventLabel + ": " + clean).slice(0, 200);
 }
 
+/**
+ * The reason a goldfish-failed line carries (census sprint
+ * 2026-11-17): recordGoldfishFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function goldfishFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
 export function recordGoldfishFailure(root: string, phase: "read" | "append", eventLabel: string, error: unknown): void {
-  const reason = error instanceof Error ? error.message : String(error);
+  const reason = goldfishFailureReason(error);
   recordActivity(root, "sam", "goldfish-failed", goldfishFailureSummary(phase, eventLabel, reason));
+}
+
+// The goldfish failed history scorecard (2026-11-22, the
+// measured-proof series): a goldfish records read or append
+// that throws ledgers as a goldfish-failed line through the
+// ONE writer goldfishFailureSummary, and self-work ranks the
+// class as a defect keyed by phase - but the class was never
+// folded, so how often the reviewer's own ledger died (and
+// whether a PASS ever failed to persist, the fail-closed seam
+// this kind exists for) was invisible in aggregate. A recorded
+// failure is itself the signal, so the verdict is attention
+// when any failure was ever recorded or any line is
+// unparseable, else clear (the tick-failed precedent). This
+// text folds the whole ledger's goldfish-failed lines to
+// counts only, on ONE line: the failed count, the
+// distinct-phase count as a number only, the summed reviewed
+// changes (review-label lines only; a ledger line carries no
+// change count), and the total. No stamp, no actor, no phase
+// name, no verdict, and no verbatim reason enters the text:
+// the phase and label are consumed by the fold and never
+// printed. The writer caps its own line at 200 chars, so a
+// capped reason still parses from its fixed head. A summary
+// matching neither fixed shape, with an unknown phase or
+// label, or with an empty reason, counts toward the total
+// and the unparseable count only, and is never printed. A
+// pure read: it creates nothing, sends nothing, retries
+// nothing, and runs no review.
+export function parseGoldfishFailedSummary(summary: string): { phase: string; changes: number } | null {
+  const m = /^Goldfish (read|append) failed for ([\s\S]+?): ([\s\S]+)$/.exec(summary);
+  if (!m) return null;
+  const phase = m[1] ?? "";
+  const label = m[2] ?? "";
+  const reason = m[3] ?? "";
+  if (!reason.trim()) return null;
+  if (label === "ledger") return { phase, changes: 0 };
+  const review = /^review (PASS|BLOCK) over (\d+) change\(s\)$/.exec(label);
+  if (!review) return null;
+  const changes = Number(review[2] ?? "0");
+  if (!Number.isSafeInteger(changes) || changes < 0) return null;
+  return { phase, changes };
+}
+export function goldfishFailedHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "goldfish-failed" });
+  let failed = 0;
+  let unparseable = 0;
+  let reviewed = 0;
+  const phases = new Set<string>();
+  for (const line of lines) {
+    const parsed = parseGoldfishFailedSummary(line.summary);
+    if (parsed) {
+      failed += 1;
+      phases.add(parsed.phase);
+      reviewed += parsed.changes;
+      continue;
+    }
+    unparseable += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Goldfish failed history: " + (failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(failed) + " failed");
+  parts.push(String(phases.size) + " distinct phases");
+  parts.push(String(reviewed) + " reviewed changes");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 
 function reviewLabel(record: GoldfishRecord): string {
@@ -93,6 +172,48 @@ function appendRecord(root: string, record: GoldfishRecord): void {
   }
 }
 
+// Goldfish changeCount grading (gap found 2026-12-05,
+// hourly run 11:04 EST): the fold below cast each stored
+// line straight to GoldfishRecord and admitted it only on
+// verdict PASS / BLOCK and an Array changeHashes - the
+// changeCount field was never graded, while goldfishStatus
+// rides it through the coverage arithmetic raw (the
+// covered offset slice, the tail slice through Math.min,
+// the strict changeCount === changes.length covers test,
+// and uncoveredChanges = changes.length - Math.min(...)),
+// and runGoldfishReview rides the latest record's
+// changeCount as its covered offset. A stored count
+// carried as anything else therefore corrupted the
+// reviewer's coverage while the graded fields stayed
+// true: "abc" read uncoveredChanges as NaN, -5 read an
+// impossible 8 uncovered over a total of 3, "3" read
+// exact coverage as stale on type alone, and 2.5 read
+// uncovered 0.5. runGoldfishReview writes changeCount =
+// changes.length by construction, so a stored record
+// exists only with a whole non-negative count - a string,
+// a fraction, a negative, NaN, null, a boolean, or an
+// object is misshapen here. The fold now grades every
+// ADMITTED record (the verdict / changeHashes filter
+// keeps its standing contract: a record whose verdict or
+// hashes are misshapen is not admitted, unchanged)
+// through this seam: the first misshapen count dies on a
+// named plain Error (the shape only, never the value). A
+// non-negative safe integer passes, however large: the
+// grade is shape only, never a value ruling. A grade
+// failure rides the read seam's standing fail-closed
+// handling exactly (one goldfish-failed "read" line for
+// "ledger" through recordGoldfishFailure and a rethrow):
+// per-record isolation is impossible here by arithmetic -
+// a coverage offset cannot be skipped without misstating
+// which changes a review covered, and a goldfish verdict
+// is a permission, so the surfaces surface the error
+// instead of a false coverage state. Torn lines keep
+// their ignore contract (a line that does not parse was
+// never a record).
+export function assertGoldfishChangeCount(record: GoldfishRecord): void {
+  if (typeof record.changeCount !== "number" || !Number.isSafeInteger(record.changeCount) || record.changeCount < 0) throw Error("Goldfish changeCount is not a non-negative integer");
+}
+
 function readRecords(root: string): GoldfishRecord[] {
   const path = recordsPath(root);
   if (!existsSync(path)) return [];
@@ -104,12 +225,19 @@ function readRecords(root: string): GoldfishRecord[] {
     throw error;
   }
   const records: GoldfishRecord[] = [];
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      const parsed = JSON.parse(line) as GoldfishRecord;
-      if (parsed && (parsed.verdict === "PASS" || parsed.verdict === "BLOCK") && Array.isArray(parsed.changeHashes)) records.push(parsed);
-    } catch { /* torn line ignored */ }
+  try {
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      let parsed: GoldfishRecord | null = null;
+      try { parsed = JSON.parse(line) as GoldfishRecord; } catch { /* torn line ignored */ }
+      if (parsed && (parsed.verdict === "PASS" || parsed.verdict === "BLOCK") && Array.isArray(parsed.changeHashes)) {
+        assertGoldfishChangeCount(parsed);
+        records.push(parsed);
+      }
+    }
+  } catch (error) {
+    recordGoldfishFailure(root, "read", "ledger", error);
+    throw error;
   }
   return records;
 }
@@ -232,7 +360,7 @@ export async function runGoldfishReview(root: string, spec: string, model: strin
     malformed = true;
     review = {
       verdict: "BLOCK",
-      summary: "Goldfish verifier output was malformed (" + (error instanceof Error ? error.message : "unknown") + "); fail-closed block. Raw output excerpt: " + String(response.message.content ?? "").slice(0, 300),
+      summary: "Goldfish verifier output was malformed (" + (error instanceof Error ? errorReason(error) : "unknown") + "); fail-closed block. Raw output excerpt: " + String(response.message.content ?? "").slice(0, 300),
       findings: [{ severity: "BLOCKER", detail: "Verifier output could not be validated; the change cannot be reported done on an unreadable review.", evidence: "validateReview refused the model response", patternId: null }],
     };
   }
@@ -291,6 +419,41 @@ export function sessionGate(root: string): { closable: boolean; outcome: "done" 
   return { closable: false, outcome: null, reasons: ["Goldfish review has not covered the current changes (" + goldfish.uncoveredChanges + " uncovered); same-context self-review does not count."] };
 }
 
+/**
+ * The verify-on-stop scorecard (2026-11-18, the measured-proof
+ * series' next instrument): `verify status` was a JSON read
+ * nobody trended, so the harness's own done-discipline - the
+ * verification ledger, goldfish coverage, and the combined
+ * session gate - could sit unverified and unreviewed for days
+ * with nothing surfacing it (the box's live ledger did exactly
+ * that from 2026-11-14). This folds the same three reads
+ * `verify status` performs into a P3-stable plain-text
+ * scorecard for a daily script job: states and counts only -
+ * never a clock reading, a pending path, a hash, a gate
+ * reason, a finding, or a spec, each free text or a moving
+ * value. The scorecard is a pure read over the folds: it
+ * records nothing, runs no build or test, spends no model
+ * call, and never reviews - verifying through the approved
+ * test runner and `goldfish review` stay the operator's
+ * acts, exactly as doctor's --fix stayed the operator's in
+ * the 00:04 split.
+ */
+export function verifyScorecardText(root: string): string {
+  const status = verificationStatus(root);
+  const goldfish = goldfishStatus(root);
+  const session = sessionGate(root);
+  const lines: string[] = [];
+  lines.push("Verification: " + status.state);
+  lines.push("Pending changes: " + String(status.pendingChanges.length));
+  lines.push("Build after change: " + (status.buildPassedAfterChange ? "passed" : "not passed"));
+  lines.push("Test after change: " + (status.testPassedAfterChange ? "passed" : "not passed"));
+  lines.push("Goldfish: " + goldfish.state);
+  lines.push("Goldfish changes: " + String(goldfish.totalChanges) + " total, " + String(goldfish.uncoveredChanges) + " uncovered");
+  lines.push("Session: " + (session.closable ? "closable" : "not closable") + ", outcome " + (session.outcome ?? "open"));
+  lines.push("Review: none run - the scorecard never verifies or reviews; the approved test runner and `sam goldfish review` stay the operator's acts");
+  return lines.join("\n");
+}
+
 /** The diff-carrying sibling of runGoldfishReview (Program E,
  *  2026-11-14): the parallel coding coordinator's merged result
  *  never enters the workspace change ledger - its changes live on
@@ -324,7 +487,7 @@ export async function runGoldfishDiffReview(root: string, spec: string, changes:
     malformed = true;
     review = {
       verdict: "BLOCK",
-      summary: "Goldfish verifier output was malformed (" + (error instanceof Error ? error.message : "unknown") + "); fail-closed block. Raw output excerpt: " + String(response.message.content ?? "").slice(0, 300),
+      summary: "Goldfish verifier output was malformed (" + (error instanceof Error ? errorReason(error) : "unknown") + "); fail-closed block. Raw output excerpt: " + String(response.message.content ?? "").slice(0, 300),
       findings: [{ severity: "BLOCKER", detail: "Verifier output could not be validated; the change cannot be reported done on an unreadable review.", evidence: "validateReview refused the model response", patternId: null }],
     };
   }

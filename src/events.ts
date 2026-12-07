@@ -5,9 +5,10 @@ import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
 import { ChatStore } from "./chats.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
 import { runChatTurn } from "./agent-turn.js";
 import type { TurnRoute } from "./budgets.js";
+import { errorReason } from "./error-reason.js";
 
 // Event door (sprint item 6). A local webhook accepts a signed event
 // (lead arrived, deploy finished, email received) and wakes the bound
@@ -59,6 +60,90 @@ function eventsDbFile(root: string): string { return join(dir(root), "events.db"
 // creates nothing. The P9 backup snapshots every .sam/*.db
 // generically, so the migrated store is carried with no backup
 // change.
+// Failure visibility (gap found 2026-11-14, hourly run
+// 20:04 EST): the event store holds the signed-webhook
+// door's bindings - each naming a profile and the env NAME
+// holding its HMAC secret - plus the seen-id dedupe set that
+// stops a signed event waking a profile twice, and every
+// touch opened it raw. eventBindings is read on every accept
+// (the door server and the CLI accept ride it), readEventStore
+// is the snapshot door, bindEvent / unbindEvent /
+// updateEventBinding are the writes, and the seenIds read +
+// rememberId write ride every accepted event. A dead
+// events.db threw into whichever catch wrapped the call - the
+// door server's catch dresses it as a generic 502 "Event turn
+// failed", indistinguishable from a model failure - and no
+// event-failed kind existed, so the class was uncountable,
+// and any reader folding a dead store as "no bindings" would
+// silently close every signed door dressed as an empty
+// registry. Now the store's touches own their failure (the
+// connectors / channels precedent): a failed touch ledgers
+// ONE event-failed line (phase read for readEventStore /
+// eventBindings / seenIds, write for the mutation doors and
+// rememberId; actor sam; the verbatim reason collapsed and
+// capped; never any binding record - profile names and
+// secret env NAMES are door data, not failure data), tags
+// the error, and rethrows exactly, so every caller's handling
+// is unchanged and the door still fails closed. A touch
+// already ledgered by an inner door keeps its one line and
+// gains no second. Validation errors (bad name / profile /
+// secretEnv shape, duplicate, limit) are not store failures
+// and ledger nothing. An absent store still reads empty with
+// no line and creates nothing, and torn row payloads still
+// parse forgiving - only the store touch is guarded.
+export type EventPhase = "read" | "write";
+
+export function eventFailureSummary(phase: EventPhase, reason: string): string {
+  const clean = reason.replace(/\s+/g, " ").trim() || "unknown error";
+  return ("Event " + phase + " failed: " + clean).slice(0, 200);
+}
+
+/**
+ * The reason a event-failed line carries (census sprint
+ * 2026-11-17): recordEventFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function eventFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
+export function recordEventFailure(root: string, phase: EventPhase, error: unknown): void {
+  const reason = eventFailureReason(error);
+  recordActivity(root, "sam", "event-failed", eventFailureSummary(phase, reason));
+}
+
+function tagEventLedgered(error: unknown): void {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    (error as { eventLedgered?: boolean }).eventLedgered = true;
+  }
+}
+
+export function isEventLedgered(error: unknown): boolean {
+  return error !== null && (typeof error === "object" || typeof error === "function")
+    && (error as { eventLedgered?: boolean }).eventLedgered === true;
+}
+
+const EVENT_VALIDATION = [/^Invalid event name$/, /^Invalid profile$/, /^secretEnv must be/, /^Event binding already exists:/, /^Event binding limit reached$/];
+
+function isEventValidation(error: unknown): boolean {
+  return error instanceof Error && EVENT_VALIDATION.some(re => re.test(error.message));
+}
+
+function failEvent(root: string, phase: EventPhase, error: unknown): never {
+  if (!isEventLedgered(error) && !isEventValidation(error)) recordEventFailure(root, phase, error);
+  if (!isEventValidation(error)) tagEventLedgered(error);
+  throw error;
+}
+
+function openEventsGuarded(root: string, phase: EventPhase): Database.Database {
+  try { return openEventsStore(root); }
+  catch (error) { failEvent(root, phase, error); }
+}
+
 function openEventsStore(root: string): Database.Database {
   const d = dir(root);
   mkdirSync(d, { recursive: true, mode: 0o700 });
@@ -138,16 +223,82 @@ function readSeenIds(db: Database.Database): string[] {
 // creates nothing.
 export function readEventStore(root: string): { bindings: EventBinding[]; seenIds: string[] } {
   if (!storeExists(root)) return { bindings: [], seenIds: [] };
-  const db = openEventsStore(root);
+  const db = openEventsGuarded(root, "read");
   try { return { bindings: readBindings(db), seenIds: readSeenIds(db) }; }
+  catch (error) { failEvent(root, "read", error); }
   finally { db.close(); }
 }
 
 export function eventBindings(root: string): EventBinding[] {
   if (!storeExists(root)) return [];
-  const db = openEventsStore(root);
+  const db = openEventsGuarded(root, "read");
   try { return readBindings(db); }
+  catch (error) { failEvent(root, "read", error); }
   finally { db.close(); }
+}
+
+function normalizeEventProfileName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+/** The profile gate for the event bind door (per-field audit,
+ *  2026-11-25): every other profile-naming creation door reads
+ *  the profile registry through a ONE source in its owning
+ *  module before writing anything, but CLI `events bind
+ *  <profile>` carried a one-off inline check in cli.ts whose
+ *  refusal was the bare "Unknown profile: X" - it named no
+ *  registry (no valid-profiles list) and offered no fold
+ *  correction, so a folded name ("Second Shift" for
+ *  "second-shift") was refused with nothing to act on while
+ *  every sibling door names the correction. eventProfileBlocker
+ *  is now the ONE source carrying the refusal text (valid
+ *  profiles listed, fold correction when exactly one matches);
+ *  the CLI bind door throws it before binding anything.
+ *  bindEvent stays permissive by design: a profile removed
+ *  after a binding names it keeps its stored binding, and
+ *  the CLI is its only creation caller, so the gate lives
+ *  at the door. */
+export function eventProfileBlocker(root: string, profile: string): string | null {
+  const db = new ChatStore(root);
+  let names: string[];
+  try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+  if (names.includes(profile)) return null;
+  const target = normalizeEventProfileName(profile ?? "");
+  const matches = target ? names.filter(n => normalizeEventProfileName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown profile \"" + profile + "\" in event binding. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+function normalizeEventBindingName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+/** The binding-name gate for the CLI event accept door
+ *  (refusal-class sweep, 2026-11-26): every other naming
+ *  door reads its registry through a ONE source in its
+ *  owning module before acting, but CLI `events accept
+ *  <name>` resolved the name through its own inline find
+ *  and on a miss threw the bare "Unknown event" - it did
+ *  not even echo the name it was given, named no registry,
+ *  and offered no fold correction, so a folded name
+ *  ("Lead Arrived" for "lead-arrived") dead-ended with
+ *  nothing to act on. eventBindingBlocker is now the ONE
+ *  source carrying the refusal text (bound events listed,
+ *  fold correction when exactly one matches); the CLI
+ *  accept door throws it before reading the secret env or
+ *  signing anything. acceptEvent's webhook 404 keeps the
+ *  bare text BY DESIGN: that door answers unauthenticated
+ *  network callers and must not enumerate the binding
+ *  registry to them. eventBindings and the event store
+ *  stay permissive by design - only this door's refusal
+ *  shape changes. */
+export function eventBindingBlocker(root: string, name: string): string | null {
+  const names = eventBindings(root).map(b => b.name);
+  if (names.includes(name)) return null;
+  const target = normalizeEventBindingName(name ?? "");
+  const matches = target ? names.filter(n => normalizeEventBindingName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown event \"" + name + "\". Bound events: " + (names.length ? names.join(", ") : "none") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
 }
 
 export function bindEvent(root: string, input: EventBinding): EventBinding {
@@ -155,23 +306,88 @@ export function bindEvent(root: string, input: EventBinding): EventBinding {
   if (!NAME_RE.test(input.profile)) throw new Error("Invalid profile");
   if (!ENV_RE.test(input.secretEnv)) throw new Error("secretEnv must be an environment variable NAME, never a secret value");
   const row: EventBinding = { name: input.name, profile: input.profile, secretEnv: input.secretEnv };
-  const db = openEventsStore(root);
+  const db = openEventsGuarded(root, "write");
   try {
     if (findBindingRow(db, row.name)) throw new Error("Event binding already exists: " + row.name);
     const { n } = db.prepare("SELECT COUNT(*) AS n FROM event_bindings").get() as { n: number };
     if (n >= MAX_BINDINGS) throw new Error("Event binding limit reached");
     db.prepare("INSERT INTO event_bindings (name, data) VALUES (?, ?)").run(row.name, JSON.stringify(row));
     return row;
-  } finally { db.close(); }
+  } catch (error) { failEvent(root, "write", error); }
+  finally { db.close(); }
 }
 
 export function unbindEvent(root: string, name: string): boolean {
   if (!storeExists(root)) return false;
-  const db = openEventsStore(root);
+  const db = openEventsGuarded(root, "write");
+  let removed = false;
+  let profile: string | null = null;
   try {
+    const existing = findBindingRow(db, name);
     const result = db.prepare("DELETE FROM event_bindings WHERE name = ?").run(name);
-    return result.changes > 0;
-  } finally { db.close(); }
+    removed = result.changes > 0;
+    if (removed) profile = existing?.profile ?? null;
+  } catch (error) { failEvent(root, "write", error); }
+  finally { db.close(); }
+  // The door's close is a lifecycle act and ledgers like its
+  // open (event history fold, 2026-11-21): before this, a
+  // binding that was set, fired, and unbound left a history
+  // that could never show the door was ever closed.
+  if (removed) recordActivity(root, profile ?? "sam", "event-unbind", eventUnbindLedgerSummary(name));
+  return removed;
+}
+
+function describeEventBinding(binding: EventBinding): string {
+  return binding.name + " (profile " + binding.profile + ")";
+}
+
+/** The event gate for the events unbind door (refusal-class
+ *  census, 2026-11-28): every other registry's remove door
+ *  reads its registry through a fold-corrected ONE source
+ *  before removing anything, but CLI `events unbind <name>`
+ *  rode unbindEvent alone and carried no description, so an
+ *  unknown name - or a real binding name typed folded
+ *  ("Lead Arrived" for "lead-arrived") - silently returned
+ *  {removed:false}, naming nothing, at the door that closes
+ *  a signed webhook door: an unbind the owner believes
+ *  landed leaves the door open, and one that never existed
+ *  reads exactly the same. The accept door on this same
+ *  registry already carries eventBindingBlocker, but that
+ *  refusal names the bound events by name alone and speaks
+ *  for the accept act; the removal door names the registry
+ *  the way its sibling remove doors do, in the facts the
+ *  owner recognises (the binding's name and the profile it
+ *  wakes). A binding's secret env NAME never enters the
+ *  refusal: this module's failure discipline already holds
+ *  secret env names as door data, not refusal data.
+ *  eventUnbindBlocker is now the ONE source over the event
+ *  bindings registry alone for this door (an exact name
+ *  reads no blocker; anything else refuses with the value
+ *  echoed, the bindings named as the registry via
+ *  describeEventBinding, and a fold correction when exactly
+ *  one binding name matches folded for case and separators
+ *  via normalizeEventBindingName); findEventBinding
+ *  resolves an exact name or throws it, and the CLI unbind
+ *  door resolves through findEventBinding before anything
+ *  is removed. unbindEvent keeps its boolean contract for
+ *  internal callers - the store seam stays permissive by
+ *  design. */
+export function eventUnbindBlocker(root: string, name: string): string | null {
+  const items = eventBindings(root);
+  if (items.some(b => b.name === name)) return null;
+  const registry = items.length ? items.map(describeEventBinding).join(", ") : "none registered";
+  const target = normalizeEventBindingName(name ?? "");
+  const matches = target ? items.filter(b => normalizeEventBindingName(b.name) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Event binding not found: \"" + name + "\". Event bindings: " + registry + (fix ? ". Did you mean \"" + fix.name + "\"?" : "");
+}
+
+export function findEventBinding(root: string, name: string): EventBinding {
+  const blocker = eventUnbindBlocker(root, name);
+  if (blocker) throw new Error(blocker);
+  const found = eventBindings(root).find(b => b.name === name);
+  if (!found) throw new Error(eventUnbindBlocker(root, name) ?? "Event binding not found: \"" + name + "\"");
+  return found;
 }
 
 // The store's update door (the providers precedent): patch one
@@ -181,7 +397,7 @@ export function unbindEvent(root: string, name: string): boolean {
 // when no such binding exists.
 export function updateEventBinding(root: string, name: string, patch: { profile?: string; secretEnv?: string }): EventBinding | null {
   if (!storeExists(root)) return null;
-  const db = openEventsStore(root);
+  const db = openEventsGuarded(root, "write");
   try {
     const current = findBindingRow(db, name);
     if (!current) return null;
@@ -194,7 +410,8 @@ export function updateEventBinding(root: string, name: string, patch: { profile?
     if (!ENV_RE.test(next.secretEnv)) throw new Error("secretEnv must be an environment variable NAME, never a secret value");
     db.prepare("UPDATE event_bindings SET data = ? WHERE name = ?").run(JSON.stringify(next), name);
     return next;
-  } finally { db.close(); }
+  } catch (error) { failEvent(root, "write", error); }
+  finally { db.close(); }
 }
 
 export function signEvent(secret: string, rawBody: string): string {
@@ -223,12 +440,13 @@ export function eventPrompt(event: InboundEvent): string {
 
 function seenIds(root: string): string[] {
   if (!storeExists(root)) return [];
-  const db = openEventsStore(root);
+  const db = openEventsGuarded(root, "read");
   try { return readSeenIds(db); }
+  catch (error) { failEvent(root, "read", error); }
   finally { db.close(); }
 }
 function rememberId(root: string, id: string): void {
-  const db = openEventsStore(root);
+  const db = openEventsGuarded(root, "write");
   try {
     const apply = db.transaction((seenId: string) => {
       // Dedupe move: re-inserting an existing id moves it to the
@@ -241,7 +459,8 @@ function rememberId(root: string, id: string): void {
       }
     });
     apply(id);
-  } finally { db.close(); }
+  } catch (error) { failEvent(root, "write", error); }
+  finally { db.close(); }
 }
 
 function parseEvent(rawBody: string): InboundEvent {
@@ -279,7 +498,7 @@ export async function acceptEvent(root: string, input: { name: string; rawBody: 
   const run = input.runTurn ?? ((id, content, route) => runChatTurn(root, id, content, { route }));
   const reply = await run(chatId, prompt, "heartbeat");
   if (event.id) rememberId(root, binding.name + ":" + event.id);
-  recordActivity(root, binding.profile, "event", "Event " + event.type + (event.id ? " " + event.id : "") + " woke profile " + binding.profile);
+  recordActivity(root, binding.profile, "event", eventWokeLedgerSummary(event.type, event.id, binding.profile));
   return { status: 200, reply, chatId, profile: binding.profile };
 }
 
@@ -301,6 +520,154 @@ export async function serveEvents(root: string, port: number, env: NodeJS.Proces
   });
   await new Promise<void>((done, fail) => { server.once("error", fail); server.listen(port, "127.0.0.1", () => { server.off("error", fail); done(); }); });
   return server;
+}
+
+// The ONE writers for the event door lifecycle's activity
+// lines, so the history scorecard's parsers below can never
+// drift from the seams they count. The bind and woke shapes
+// are byte-identical to what the CLI bind command and
+// acceptEvent wrote inline before these writers existed.
+// (The event-failed line already rides its ONE writer,
+// eventFailureSummary above.) The unbind shape is NEW: before
+// this fold, unbindEvent removed a binding silently, so a
+// door that was bound, fired, and closed left a history that
+// could never show it was closed.
+export function eventBindLedgerSummary(name: string, profile: string, secretEnv: string): string {
+  return "Event " + name + " bound to " + profile + " (secret env " + secretEnv + ")";
+}
+export function eventWokeLedgerSummary(type: string, id: string | null, profile: string): string {
+  return "Event " + type + (id ? " " + id : "") + " woke profile " + profile;
+}
+export function eventUnbindLedgerSummary(name: string): string {
+  return "Event " + name + " unbound";
+}
+
+// The event door history scorecard (2026-11-21, the
+// measured-proof series): every event door lifecycle act
+// ledgers as an event-bind / event / event-failed line since
+// the signed webhook door landed, and unbind joins them with
+// this fold - the bind and woke lines as inline concatenation
+// with no ONE writer until now, and with no fold, so how many
+// doors were ever bound or closed, how many signed events
+// ever woke a profile, across how many profiles, and whether
+// an event-store touch ever failed, was invisible in
+// aggregate (eventBindings reads only the current store - a
+// binding that was set, fired, and unbound leaves no surface
+// remembering it happened). A store failure is the signal of
+// the family - the door fails closed dressed as a generic 502
+// on the webhook leg, indistinguishable from a model failure
+// without the ledger - so the verdict is attention only when
+// any event-failed was ever recorded or a line is
+// unparseable, else clear. This text folds the four classes
+// to counts only, on ONE line: the bound, woke, with-id,
+// unbound, and failed counts with the failed read / write
+// split, the distinct-binding-name, distinct-event-type, and
+// distinct-profile counts as numbers only, and the total. No
+// stamp, no actor, no binding name, no event type, no event
+// id, no profile name, no secret env name, no reason, and no
+// verbatim summary enters the text - the summaries carry
+// binding names, event ids, secret env NAMES, and failure
+// reasons, which the fold consumes and never prints. The
+// parsers validate each line's fixed shape: the binding
+// name, event type, and profile against the door's own
+// NAME_RE, and the secret env name against ENV_RE, so a line
+// whose shape drifted counts as unparseable rather than
+// surfacing as free text. A woke line's id is free-form
+// (the sender's id, trimmed and capped at the door), so the
+// parser counts its presence and never its value. A pure
+// read: it creates nothing, binds nothing, unbinds nothing,
+// and accepts nothing - the event seams themselves are
+// untouched beyond riding their ONE writers, plus the new
+// unbind line.
+export function parseEventBindSummary(summary: string): { name: string; profile: string; secretEnv: string } | null {
+  const m = /^Event (\S+) bound to (\S+) \(secret env (\S+)\)$/.exec(summary);
+  if (!m) return null;
+  if (!NAME_RE.test(m[1]) || !NAME_RE.test(m[2]) || !ENV_RE.test(m[3])) return null;
+  return { name: m[1], profile: m[2], secretEnv: m[3] };
+}
+export function parseEventWokeSummary(summary: string): { type: string; id: string | null; profile: string } | null {
+  const m = /^Event (.+) woke profile (\S+)$/.exec(summary);
+  if (!m) return null;
+  if (!NAME_RE.test(m[2])) return null;
+  const head = m[1];
+  const split = head.indexOf(" ");
+  const type = split < 0 ? head : head.slice(0, split);
+  const id = split < 0 ? null : head.slice(split + 1).trim();
+  if (!NAME_RE.test(type)) return null;
+  if (split >= 0 && !id) return null;
+  return { type, id, profile: m[2] };
+}
+export function parseEventUnbindSummary(summary: string): { name: string } | null {
+  const m = /^Event (\S+) unbound$/.exec(summary);
+  if (!m) return null;
+  if (!NAME_RE.test(m[1])) return null;
+  return { name: m[1] };
+}
+export function parseEventFailedSummary(summary: string): { phase: EventPhase } | null {
+  const m = /^Event (read|write) failed: (.+)$/.exec(summary);
+  if (!m) return null;
+  if (!m[2].trim()) return null;
+  return { phase: m[1] as EventPhase };
+}
+export function eventHistoryScorecardText(root: string): string {
+  const bindLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "event-bind" });
+  const wokeLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "event" });
+  const unbindLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "event-unbind" });
+  const failedLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "event-failed" });
+  let bound = 0;
+  let woke = 0;
+  let withId = 0;
+  let unbound = 0;
+  let failed = 0;
+  let reads = 0;
+  let writes = 0;
+  let unparseable = 0;
+  const nameSet = new Set<string>();
+  const typeSet = new Set<string>();
+  const profileSet = new Set<string>();
+  for (const line of bindLines) {
+    const parsed = parseEventBindSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    bound += 1;
+    nameSet.add(parsed.name);
+    profileSet.add(parsed.profile);
+  }
+  for (const line of wokeLines) {
+    const parsed = parseEventWokeSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    woke += 1;
+    if (parsed.id) withId += 1;
+    typeSet.add(parsed.type);
+    profileSet.add(parsed.profile);
+  }
+  for (const line of unbindLines) {
+    const parsed = parseEventUnbindSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    unbound += 1;
+    nameSet.add(parsed.name);
+  }
+  for (const line of failedLines) {
+    const parsed = parseEventFailedSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    failed += 1;
+    if (parsed.phase === "read") reads += 1; else writes += 1;
+  }
+  const total = bindLines.length + wokeLines.length + unbindLines.length + failedLines.length;
+  const parts: string[] = [];
+  parts.push("Event history: " + (failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(bound) + " bound");
+  parts.push(String(woke) + " woke");
+  parts.push(String(withId) + " with id");
+  parts.push(String(unbound) + " unbound");
+  parts.push(String(failed) + " failed");
+  parts.push(String(reads) + " read");
+  parts.push(String(writes) + " write");
+  parts.push(String(nameSet.size) + " distinct names");
+  parts.push(String(typeSet.size) + " distinct types");
+  parts.push(String(profileSet.size) + " distinct profiles");
+  parts.push(String(total) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 
 export function newEventId(): string { return randomUUID(); }

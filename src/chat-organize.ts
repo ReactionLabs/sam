@@ -1,7 +1,7 @@
 import { ChatStore, type ChatRecord } from "./chats.js";
-import { archiveManagedChat, isManagedChat } from "./chat-manage.js";
+import { archiveManagedChat, chatProfileRefusal, isManagedChat } from "./chat-manage.js";
 import { autotitleChat, provisionalTitle, type TitleCompleter } from "./chat-title.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
 
 /**
  * The chat organize pass (Dip ask 2026-11-14: "clean up the chats and
@@ -89,6 +89,63 @@ export function organizeSummary(scanned: number, renamed: OrganizeRenamed[], arc
   return lines.join("\n");
 }
 
+/** The ONE source for why a chats organize pass cannot run
+ *  for this acting profile: the name is not in the profile
+ *  registry ("sam", the implicit core profile, plus every
+ *  registered agent), so it manages no chats - yet the raw
+ *  pass's honest answer for a name that manages no chats is
+ *  a "nothing to do" summary over scanned 0 with exit 0,
+ *  byte-identical to a registered profile whose chats are
+ *  all tidy, and WORSE than the list doors this census has
+ *  closed: the pass is an act, so it also writes its ONE
+ *  chat-organize ledger line under the phantom or folded
+ *  actor, minting a history for a profile that does not
+ *  exist (scratch proof 2026-12-01: --profile nosuchprofile
+ *  and --profile SAM each printed the scanned-0 summary,
+ *  exit 0, and each ledgered a chat-organize line under
+ *  that exact actor; the live box was not probed with this
+ *  door, because the probe itself would ledger the phantom
+ *  pass it proves). This blocker is the shared
+ *  chatProfileRefusal in chat-manage.ts with this door's
+ *  name - the same registry the chats managed door reads.
+ *  The writer set graded: every stored chat's binding was
+ *  registry-validated at creation (CLI chats new rides
+ *  chatProfileBlocker, the dashboard chat door checks the
+ *  agent against the registry, mini spawn and team leads
+ *  name registered profiles, the chat tool names its actor
+ *  by construction), unbound chats resolve to coreActor -
+ *  "sam" by default, or a dashboard-saved defaultAgent
+ *  that dashboardAgentBlocker validated against the same
+ *  registry at save time - and profiles are never deleted
+ *  (no agent-removal path exists), so no stored chat's
+ *  profile is phantomed out by gating this door. When
+ *  exactly one valid profile matches the bad name folded
+ *  for case and separators, the refusal names it. Null
+ *  means the profile can be named. organizeChats itself
+ *  keeps its permissive contract for internal callers (the
+ *  sam_manage_chats own tool names its actor by
+ *  construction) - it is NOT gated here. */
+export function chatOrganizeProfileBlocker(root: string, profile: string): string | null {
+  return chatProfileRefusal(root, profile, "chats organize");
+}
+
+/** The CLI chats organize door's gated pass: the acting
+ *  profile resolves through chatOrganizeProfileBlocker
+ *  FIRST and only a resolved name is organized, so its
+ *  scanned-0 summary then truly means that profile's chats
+ *  are all tidy. A refused pass organizes nothing and
+ *  ledgers nothing - no rename, no archive, and no
+ *  chat-organize line under a name that is no profile. */
+export async function organizeChatsForProfile(
+  root: string,
+  profile: string,
+  opts?: { now?: Date; currentChatId?: string; env?: NodeJS.ProcessEnv; complete?: TitleCompleter },
+): Promise<OrganizeResult> {
+  const blocker = chatOrganizeProfileBlocker(root, profile);
+  if (blocker) throw new Error(blocker);
+  return organizeChats(root, profile, opts);
+}
+
 export async function organizeChats(
   root: string,
   actor: string,
@@ -133,8 +190,64 @@ export async function organizeChats(
   }
 
   const summary = organizeSummary(scanned, renamed, archived);
-  recordActivity(root, actor, "chat-organize",
-    "Organized chats: scanned " + scanned + ", renamed " + renamed.length + ", archived " + archived.length +
-    " (stale threshold " + ORGANIZE_STALE_DAYS + " days; nothing deleted, nothing pinned)");
+  recordActivity(root, actor, "chat-organize", chatOrganizeLedgerSummary(scanned, renamed.length, archived.length));
   return { scanned, renamed, archived, kept: scanned - archived.length, summary };
+}
+
+// The chat-organize ledger shape has ONE writer here (the
+// measured-proof series, 2026-11-21): the line lived as inline
+// concatenation at the organizeChats seam, and any drift was
+// invisible. The shape is byte-identical to what that seam
+// wrote inline before this writer existed.
+export function chatOrganizeLedgerSummary(scanned: number, renamed: number, archived: number): string {
+  return "Organized chats: scanned " + scanned + ", renamed " + renamed + ", archived " + archived +
+    " (stale threshold " + ORGANIZE_STALE_DAYS + " days; nothing deleted, nothing pinned)";
+}
+
+// Organize history fold (2026-11-21): an organize pass is an
+// act, not a store - nothing persists its outcome except this
+// ledger line (the chats it archived read back as ordinary
+// archived chats, indistinguishable from single-chat
+// archives), so the ledger is the only place the history of
+// passes survives. This family has no failure class of its
+// own (a failed pass surfaces through the chat tool's error
+// path, not a ledger kind), so the verdict is attention only
+// when a line is unparseable. The parser validates the stale
+// threshold against the module's own ORGANIZE_STALE_DAYS, so
+// a threshold change in code reads older lines as drift,
+// never silently as the new shape.
+export function parseChatOrganizeSummary(summary: string): { scanned: number; renamed: number; archived: number } | null {
+  const m = /^Organized chats: scanned (\d+), renamed (\d+), archived (\d+) \(stale threshold (\d+) days; nothing deleted, nothing pinned\)$/.exec(summary);
+  if (!m) return null;
+  if (Number(m[4]) !== ORGANIZE_STALE_DAYS) return null;
+  return { scanned: Number(m[1]), renamed: Number(m[2]), archived: Number(m[3]) };
+}
+
+export function chatOrganizeHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "chat-organize" });
+  let passes = 0;
+  let unparseable = 0;
+  let scanned = 0;
+  let renamed = 0;
+  let archived = 0;
+  const actorSet = new Set<string>();
+  for (const line of lines) {
+    const parsed = parseChatOrganizeSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    passes += 1;
+    scanned += parsed.scanned;
+    renamed += parsed.renamed;
+    archived += parsed.archived;
+    actorSet.add(line.actor);
+  }
+  const parts: string[] = [];
+  parts.push("Chat organize history: " + (unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(passes) + " passes");
+  parts.push(String(scanned) + " scanned");
+  parts.push(String(renamed) + " renamed");
+  parts.push(String(archived) + " archived");
+  parts.push(String(actorSet.size) + " distinct actors");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }

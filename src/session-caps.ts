@@ -1,7 +1,8 @@
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { TurnRoute } from "./budgets.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
+import { errorReason } from "./error-reason.js";
 
 /**
  * Cheap session caps (Harness Implementation Order item 3, Dip
@@ -74,11 +75,68 @@ function ledgerPath(root: string): string {
 // catch ledgers (noteCapTrip) can tell a read failure - already
 // ledgered here, under the seam that actually died - from a
 // failure of its own write, and never records it twice.
+// Turn tokens grading (gap found 2026-12-05, hourly run
+// 08:04 EST): the fold below casts each stored line
+// straight to CapsEvent and filters only on type / at /
+// chatId - the turn event's tokens was never graded,
+// while both consumers sum it raw (sessionCapStatus, the
+// turn-entry gate, and sessionUsageToday, the status
+// surface). A stored turn carried with tokens as anything
+// else therefore failed the spend bound OPEN through
+// arithmetic: a string concatenated ("900000" + "abc"
+// reads as the string "900000abc", the cap comparison
+// never fires, and the usage surface prints the garbage
+// as truth), a negative silently erased real spend
+// (900,000 real beside a stored -500,000 read as
+// 400,000), and a numeric string folded digit-wise
+// ("05000"). This ledger is a spend BOUND, and its read
+// seam already rules fail-closed for a dead read - a
+// misshapen summand reaches the same unbounded place a
+// dead read would, with no ledger line anywhere. The
+// fold now grades every admitted turn event's tokens
+// through this seam: a stored tokens that is not a
+// non-negative integer dies on this named plain Error
+// (the shape only, never the value). recordSessionTurn
+// writes max(0, floor(tokens)) by construction, so a
+// stored event exists only with a whole non-negative
+// count - a string, a fraction, a negative, NaN, null,
+// a boolean, or an object is misshapen here. A
+// non-negative integer passes, however large: the grade
+// is shape only, never a value ruling; whether a count
+// is plausible for a chat is not this seam's call. A
+// grade failure rides the read seam's standing handling
+// exactly (one session-caps-failed "ledger read" line,
+// the error tagged, a rethrow): per-record isolation is
+// impossible here by arithmetic - a summand cannot be
+// skipped without understating the bound - so the gate
+// fails the turn closed and the status surface surfaces
+// the error instead of a false number. Torn lines keep
+// their ignore contract (a line that does not parse was
+// never a record); cap events carry no tokens and are
+// not graded.
+export function assertSessionCapsTurnTokens(event: TurnEvent): void {
+  if (typeof event.tokens !== "number" || !Number.isInteger(event.tokens) || event.tokens < 0) throw Error("Session caps turn tokens is not a non-negative integer");
+}
+
 function readEvents(root: string, chatId = ""): CapsEvent[] {
   let raw: string | null;
   try {
     const path = ledgerPath(root);
     raw = existsSync(path) ? readFileSync(path, "utf8") : null;
+    if (raw === null) return [];
+    const events: CapsEvent[] = [];
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      let parsed: CapsEvent;
+      try {
+        parsed = JSON.parse(line) as CapsEvent;
+      } catch { continue; /* torn line ignored */ }
+      if (parsed && (parsed.type === "turn" || parsed.type === "cap") && typeof parsed.at === "string" && typeof parsed.chatId === "string") {
+        if (parsed.type === "turn") assertSessionCapsTurnTokens(parsed);
+        events.push(parsed);
+      }
+    }
+    return events;
   } catch (error) {
     recordSessionCapsFailure(root, "ledger read", chatId, error);
     if (error !== null && (typeof error === "object" || typeof error === "function")) {
@@ -86,16 +144,6 @@ function readEvents(root: string, chatId = ""): CapsEvent[] {
     }
     throw error;
   }
-  if (raw === null) return [];
-  const events: CapsEvent[] = [];
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      const parsed = JSON.parse(line) as CapsEvent;
-      if (parsed && (parsed.type === "turn" || parsed.type === "cap") && typeof parsed.at === "string" && typeof parsed.chatId === "string") events.push(parsed);
-    } catch { /* torn line ignored */ }
-  }
-  return events;
 }
 
 const dayOf = (iso: string): string => iso.slice(0, 10);
@@ -121,8 +169,77 @@ export function sessionCapsFailureSummary(what: string, chatId: string, reason: 
   return ("Session caps " + what + " failed" + chat + ": " + clean).slice(0, 200);
 }
 
+/**
+ * The reason a session-caps-failed line carries (census sprint
+ * 2026-11-17): recordSessionCapsFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function sessionCapsFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
+export type SessionCapsWhat = "ledger read" | "turn record" | "cap trip";
+
+// The session caps failed history scorecard (2026-11-22, the
+// measured-proof series): the caps ledger ledgers every failed
+// touch as a "session-caps-failed" line through the ONE writer
+// sessionCapsFailureSummary above, ridden by the one seam
+// recordSessionCapsFailure - but the class was never folded,
+// so how often the spend bound's own ledger died was invisible
+// in aggregate; the caps status folds the successful events,
+// never these failure lines. The parser learns only the
+// writer's fixed shapes: one of the three whats (ledger read /
+// turn record / cap trip), the chat segment (the chat id's
+// first 8 chars; present always on the two writes, and on a
+// ledger read only when the reader knew the chat), and a
+// non-empty reason, consumed and never printed. A line from
+// any other kind never parses. The fold is counts only: no
+// stamp, no actor, no what name, no chat prefix, no reason,
+// no verbatim summary - distinct operations and distinct
+// chats surface as numbers only.
+export function parseSessionCapsFailedSummary(summary: string): { what: SessionCapsWhat; chat: string | null } | null {
+  const m = /^Session caps (ledger read|turn record|cap trip) failed(?: for chat (\S{1,8}))?: ([\s\S]+)$/.exec(summary);
+  if (!m) return null;
+  const what = m[1] as SessionCapsWhat;
+  const chat = m[2] ?? null;
+  if (what !== "ledger read" && chat === null) return null;
+  const reason = m[3] ?? "";
+  if (!reason.trim()) return null;
+  return { what, chat };
+}
+
+export function sessionCapsFailedHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "session-caps-failed" });
+  let failed = 0;
+  let unparseable = 0;
+  const whats = new Set<string>();
+  const chats = new Set<string>();
+  for (const line of lines) {
+    const parsed = parseSessionCapsFailedSummary(line.summary);
+    if (parsed) {
+      failed += 1;
+      whats.add(parsed.what);
+      if (parsed.chat !== null) chats.add(parsed.chat);
+      continue;
+    }
+    unparseable += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Session caps failed history: " + (failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(failed) + " failed");
+  parts.push(String(whats.size) + " distinct operations");
+  parts.push(String(chats.size) + " distinct chats");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
+}
+
 export function recordSessionCapsFailure(root: string, what: string, chatId: string, error: unknown): void {
-  const reason = error instanceof Error ? error.message : String(error);
+  const reason = sessionCapsFailureReason(error);
   recordActivity(root, "sam", "session-caps-failed", sessionCapsFailureSummary(what, chatId, reason));
 }
 

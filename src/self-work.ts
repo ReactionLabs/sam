@@ -5,12 +5,13 @@ import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
 import { listActions, proposeAction } from "./actions.js";
 import { readActivity, recordActivity, type ActivityLine } from "./activity.js";
-import { channels } from "./channels.js";
 import { ChatStore } from "./chats.js";
 import { codeRoot } from "./code.js";
+import { codeRootGitBlocker } from "./git-work.js";
 import { getCodingTask, listCodingTasks, queueCodingTask, type CodingTask } from "./coding.js";
-import { addScheduledJob, heartbeatJobs, type HeartbeatJob } from "./heartbeat.js";
+import { addScheduledJob, heartbeatChannelBlocker, heartbeatChannelId, heartbeatJobs, type HeartbeatJob } from "./heartbeat.js";
 import { readSelfAudit, type SelfAudit } from "./self-audit.js";
+import { errorReason } from "./error-reason.js";
 
 /**
  * The self-work spec picker (SELF-WORK program, Dip 2026-11-11,
@@ -433,6 +434,293 @@ function templateFor(key: string, label: string, count: number): SpecTemplate {
      "Pairing still fails closed exactly as before: a failed touch rethrows instead of folding the store as no codes / no guards (which would silently erase a live code and reset a lockout), a touch already ledgered by the store is never recorded twice, and a failure line never carries a pairing record (code hashes and guard counts are security data, not failure data)",
      "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as the empty snapshot with no line",
      "The full suite is green, including the pairing failure-ledger tests"]);
+  if (key.startsWith("contact-failed:")) return base(
+    ["contacts.ts", "drafts.ts", "status.ts", "cli.ts"],
+    "Contact store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the contact store (.sam/contacts.db) must open, read, and write instead of dying at that seam - this store holds the per-person permission notes and the noDraft hard rule, so while it is dead the status payload dies raw, every draft creation's block check dies with the seam unnamed, and an owner's permission write can fail uncounted.",
+    ["The next status reads, draft block checks, and contact writes resolve their notes again instead of contact-failed lines",
+     "Exactly one contact-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "Permissions still fail closed exactly as before: a failed read rethrows instead of folding the store as no contacts (which would silently drop a noDraft mark and let a draft be created to the person the owner marked never), a touch already ledgered by the store is never recorded twice, and a failure line never carries a contact record (a note is the owner's words about a person, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no contacts with no line",
+     "The full suite is green, including the contact failure-ledger tests"]);
+  if (key.startsWith("draft-failed:")) return base(
+    ["drafts.ts", "contacts.ts", "actions.ts", "status.ts", "cli.ts"],
+    "Draft store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the draft store (.sam/drafts.db) must open, read, and write instead of dying at that seam - this store holds SAM's outbound drafts (P12: stored text the owner copies out and sends with their own hand; there is no send surface), so while it is dead the status payload dies raw, an approved draft proposal lands failed with the seam unnamed, and a discard can fail uncounted.",
+    ["The next status reads, draft creations, updates, and discards resolve their drafts again instead of draft-failed lines",
+     "Exactly one draft-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "Drafting still fails closed exactly as before: a failed read rethrows instead of folding the store as no drafts (which would hide drafts the owner still means to send), a touch already ledgered by the store is never recorded twice, the contact block check keeps its own single contact-failed line with no second draft line for the same touch, and a failure line never carries a draft record (a draft's recipient, subject, and body are the owner's outbound words, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no drafts with no line",
+     "The full suite is green, including the draft failure-ledger tests"]);
+  if (key.startsWith("action-store-failed:")) return base(
+    ["actions.ts", "status.ts", "cli.ts"],
+    "Action store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the action store (.sam/actions.db) must open, read, and write instead of dying at that seam - this store is the ONE approval gate itself, so while it is dead no proposal can be listed, proposed, or decided, the status payload dies raw, and a chat's proposal returns the raw store error to the model as an ordinary tool error.",
+    ["The next status reads, proposals, decisions, and auto-settles resolve their cards again instead of action-store-failed lines",
+     "Exactly one action-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The gate still fails closed exactly as before: a failed read rethrows instead of folding the store as no proposals (which would hide pending cards the owner still must decide), a touch already ledgered by the store is never recorded twice, an executor failure keeps its own kind 'failed' line with an action-store line only when the decision's update touch itself dies, and a failure line never carries a proposal record (titles and details are the owner's gated words, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no proposals with no line",
+     "The full suite is green, including the action store failure-ledger tests"]);
+  if (key.startsWith("approval-policy-failed:")) return base(
+    ["approval-policy.ts", "actions.ts", "status.ts", "cli.ts"],
+    "Approval policy store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the approval policy store (.sam/approval-policy.db) must open, read, and write instead of dying at that seam - this store is the ONE gate's own posture (the mode and smart auto list that decide how every proposal is decided), so while it is dead the status payload dies raw, a settle dies mid-propose with the seam unnamed, and an owner's mode write can fail uncounted. NOTE: this class's likely files touch SAM's own policy machinery, so this spec is owner-only by the hard boundary - it is recorded for the owner, never queued for SAM's hands.",
+    ["The next status reads, settles, self-audits, and mode writes resolve their policy again instead of approval-policy-failed lines",
+     "Exactly one approval-policy-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The gate still fails closed exactly as before: a failed read rethrows instead of folding the store as the manual default (which would silently revert a smart/off posture the owner set), a touch already ledgered by the store is never recorded twice (a save whose internal read died keeps its one read line), and a failure line never carries any policy content (the mode and auto list are the owner's gate posture, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as the manual default with no line, a malformed legacy file still imports nothing silently, and a torn row payload still parses forgiving to manual",
+     "The full suite is green, including the approval policy failure-ledger tests"]);
+  if (key.startsWith("connector-failed:")) return base(
+    ["connectors.ts", "status.ts", "agent-turn.ts", "connector-chat.ts", "connector-pairing.ts"],
+    "Connector store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the connector store (.sam/connectors.db) must open, read, and write instead of dying at that seam - this store is the MCP connector registry (every connector's URL, credential name, enabled flag, and allowedTools set, the fields the turn loops authorize from), so while it is dead turns die with the seam unnamed, the status payload dies raw, and a pairing can die mid-flow.",
+    ["The next status reads, turns, stack watches, and connector writes resolve their registry again instead of connector-failed lines",
+     "Exactly one connector-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "Authorization still fails closed exactly as before: a failed read rethrows instead of folding the store as no connectors (which would silently strip every connector pin and tool authorization dressed as an empty registry), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a connector record (URLs, credential names, and allowedTools are authorization data, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no connectors with no line, while validation errors (bad name, URL allowlist refusals, duplicates, not-found) still ledger nothing",
+     "The full suite is green, including the connector failure-ledger tests"]);
+  if (key.startsWith("event-failed:")) return base(
+    ["events.ts", "cli.ts"],
+    "Event store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the event store (.sam/events.db) must open, read, and write instead of dying at that seam - this store is the signed-webhook door's registry (every binding's profile and secret env name, plus the seen-id dedupe set), so while it is dead every accept dies at the read with the seam unnamed (the door server dresses it as a generic 502), and a lost dedupe write is how the same signed event wakes a profile twice.",
+    ["The next accepts, binding reads, and binding writes resolve their registry again instead of event-failed lines",
+     "Exactly one event-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The door still fails closed exactly as before: a failed read rethrows instead of folding the store as no bindings (which would silently close every signed door dressed as an empty registry), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a binding record (profile names and secret env names are door data, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no bindings with no line, while validation errors (bad name / profile / secretEnv shape, duplicates, limit) still ledger nothing",
+     "The full suite is green, including the event failure-ledger tests"]);
+  if (key.startsWith("failover-failed:")) return base(
+    ["failover.ts", "providers.ts", "agent-turn.ts", "cli.ts"],
+    "Failover store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the failover store (.sam/fallbacks.db) must open, read, and write instead of dying at that seam - this store holds each profile's ordered fallback provider+model routes, read on every turn's route build, so while it is dead turns die with the seam unnamed and the CLI fallbacks view dies raw.",
+    ["The next turns, route builds, and fallback writes resolve their routes again instead of failover-failed lines",
+     "Exactly one failover-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "Routing still fails closed exactly as before: a failed read rethrows instead of folding the store as no fallbacks (which would silently drop a profile's fallback routes dressed as an empty list, so a dead primary becomes fatal instead of failing over), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a route record (provider and model names are routing data, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no fallbacks with no line, while validation errors (bad profile / provider / model shape, unknown provider, fallback limit) still ledger nothing",
+     "The full suite is green, including the failover failure-ledger tests"]);
+  if (key.startsWith("loop-store-failed:")) return base(
+    ["loops.ts", "loop-revisit.ts", "recall.ts", "status.ts", "cli.ts"],
+    "Loop store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the loop store (.sam/loops.db) must open, read, and write instead of dying at that seam - this store is the SECOND ANSWERS record (each open loop's question, answer, watchFor, and revisit cadence), read by recall into every new session's prompt and by the status payload, so while it is dead sessions greet cold with the seam unnamed, the status payload dies raw, and the revisit's mutations can fail uncounted.",
+    ["The next session greetings, status reads, revisits, and loop writes resolve their loops again instead of loop-store-failed lines",
+     "Exactly one loop-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "Loops still fail closed exactly as before: a failed read rethrows instead of folding the store as no loops (which would silently drop every open loop dressed as an empty list, and a resolved loop's close could be lost), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a loop record (questions and answers are the owner's words, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no loops with no line, while validation errors (missing question / watchFor) still ledger nothing",
+     "The full suite is green, including the loop store failure-ledger tests"]);
+  if (key.startsWith("mini-store-failed:")) return base(
+    ["minis.ts", "status.ts", "mini-door.ts", "cli.ts"],
+    "Mini store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the mini store (.sam/minis.db) must open, read, and write instead of dying at that seam - this store is the scoped-SAM registry (one row per person: id, profile name, person), read by the status payload, the door handler, self-audit, and spawn validation, so while it is dead the status payload dies raw, doors refuse with the seam unnamed, and a spawn or removal can fail uncounted.",
+    ["The next status reads, door checks, spawns, and registry writes resolve their minis again instead of mini-store-failed lines",
+     "Exactly one mini-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The registry still fails closed exactly as before: a failed read rethrows instead of folding the store as no minis (which would silently drop every scoped SAM dressed as an empty registry, orphaning profiles no console lists and no door serves), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a mini record (names and persons are people's data, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no minis with no line, while validation errors (invalid mini name / person, Mini already exists, spawn-detail refusals) still ledger nothing",
+     "The full suite is green, including the mini store failure-ledger tests"]);
+  if (key.startsWith("chat-store-failed:")) return base(
+    ["chats.ts", "agent-turn.ts", "dashboard.ts", "cli.ts"],
+    "Chat store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the chat store (.sam/chats.db) must open, read, and write instead of dying at that seam - this store holds every conversation (chats, messages, team events, agent profiles, and compactions behind the one ChatStore class), read and written on every turn's context assembly and persistence and by the dashboard, the doors, and the CLI, so while it is dead turns die with the seam unnamed and a reader folding it as no chats would silently empty every conversation dressed as a fresh install.",
+    ["The next turns, dashboard reads, door turns, and CLI chat views resolve their chats again instead of chat-store-failed lines",
+     "Exactly one chat-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The store still fails closed exactly as before: a failed read rethrows instead of folding the store as no chats (which would silently empty every conversation dressed as a fresh install), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a chat record (titles, message content, and profile instructions are the owner's words, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, while validation and data errors (bad title / profile / message / reaction / compaction / event shapes, Chat not found, Parent chat not found, Agent limit reached) still ledger nothing",
+     "The full suite is green, including the chat store failure-ledger tests"]);
+  if (key.startsWith("provider-store-failed:")) return base(
+    ["providers.ts", "failover.ts", "agent-turn.ts", "cli.ts"],
+    "Provider store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the provider store (.sam/providers.db) must open, read, and write instead of dying at that seam - this store is the model provider registry (one row per file-configured provider: endpoint, key env name, and models), and a profile's provider pin resolves its turns through it, so while it is dead pinned turns die with the seam unnamed, auth status and the CLI providers view die raw, and failover validation can die mid-check.",
+    ["The next pinned turns, auth status reads, failover validations, and provider writes resolve their registry again instead of provider-store-failed lines",
+     "Exactly one provider-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "Routing still fails closed exactly as before: a failed read rethrows instead of folding the store as no file providers (which would silently drop every provider pin dressed as an empty registry, and the env provider alone is never dressed as the whole registry), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a provider record (endpoints, key env names, and model names are routing data, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as the env provider alone with no line, while validation errors (bad id / keyEnv / endpoint / model shape, reserved id, already exists, limit, env-provider removal refusal) still ledger nothing",
+     "The full suite is green, including the provider store failure-ledger tests"]);
+  if (key.startsWith("preference-store-failed:")) return base(
+    ["preferences.ts", "agent-turn.ts", "heartbeat.ts", "cli.ts"],
+    "Preference store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the preference store (.sam/preferences.db) must open, read, and write instead of dying at that seam - this store holds every profile's noted preferences and standing law (law is injected into that profile's system prompt on every turn and listed in the dashboard status), so while it is dead turns assemble their prompts with the seam unnamed, preference capture and heartbeat promotion can fail uncounted, and the dashboard status and CLI law views die raw.",
+    ["The next turns, prompt assemblies, captures, promotions, and law reads resolve their preferences again instead of preference-store-failed lines",
+     "Exactly one preference-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The store still fails closed exactly as before: a failed read rethrows instead of folding the store as no preferences (which would silently drop every profile's standing law dressed as an empty store, so SAM would answer without its law), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a preference record (statements are the owner's words, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, while validation errors (Invalid preference statement, Invalid profile) still ledger nothing",
+     "The full suite is green, including the preference store failure-ledger tests"]);
+  if (key.startsWith("capture-guard-failed:")) return base(
+    ["capture-guard.ts", "memory.ts", "episodes.ts", "compaction.ts", "cli.ts"],
+    "Capture guard store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the capture guard store (the CaptureGuardStore riding preferences.db under its own capture_suppressions table: the owner's standing do-not-store instructions) must open, read, and write instead of dying at that seam - while it is dead new suppressions stop being recorded (the capture seams swallow throws by design, so without this line nothing would count it), the episode and compaction flushes cannot consult the active list, and the MemoryStore backstop read dies on every memory write, with the seam unnamed.",
+    ["The next suppressions, active-list reads, revocations, and backstop checks resolve their guard again instead of capture-guard-failed lines",
+     "Exactly one capture-guard-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The guard still fails closed exactly as before: a failed read rethrows instead of folding the store as no suppressions (which would silently unbind the owner's standing do-not-store instruction dressed as an empty list), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a suppression record (needles are the owner's secret words, not failure data)",
+     "The backstop door's absent-file and no-table-yet shapes still read as no suppressions with no line, exactly as a fresh install expects, while validation errors (Invalid profile, Invalid suppression phrase) still ledger nothing, and the guard's own memory-suppressed and memory-suppression lines stay unclassified (the guard holding is the system working)",
+     "The full suite is green, including the capture guard store failure-ledger tests"]);
+  if (key.startsWith("answer-judge-failed:")) return base(
+    ["answer-judge.ts", "cli.ts", "status.ts"],
+    "Answer judge ledger touches stop failing: '" + label + "' has ledgered " + n + " failures, and the answer judge ledger (.sam/answer-judge.jsonl: the per-turn rubric scores the Q2 summary, status payload, and battery drop check quote as truth) must append and read instead of dying at that seam - while it is dead judged turns lose their verdicts and a read folded as no scores would report a false empty history.",
+    ["The next judge runs record their per-turn verdicts again instead of answer-judge-failed lines, and the summary reads them back",
+     "Exactly one answer-judge-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The ledger still fails closed exactly as before: a failed read rethrows instead of folding the store as no scores, and a failure line never carries a turn record (asks and answers are the owner's words, not failure data)",
+     "The full suite is green, including the answer judge failure-ledger tests"]);
+  if (key.startsWith("task-store-failed:")) return base(
+    ["tasks.ts", "offline-runner.ts", "cli.ts"],
+    "Task store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the task store (the TaskScheduler riding missions.db: the mission task plan with dependency ordering, fenced leases, heartbeat, and completion) must create its schema, read, and write instead of dying at that seam - while it is dead the CLI task doors and the offline runner die with the seam unnamed, and a leased task's completion can be lost with nothing counted.",
+    ["The next task adds, lists, claims, heartbeats, and completions resolve their plan again instead of task-store-failed lines",
+     "Exactly one task-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The store still fails closed exactly as before: a failed read rethrows instead of folding the store as no tasks (which would silently drop the mission's whole plan dressed as an empty list), a touch already ledgered is never recorded twice, and a failure line never carries a task record (objectives are the owner's plan words, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, while validation and data errors (Task objective required, Mission does not exist, Mission is terminal, Dependency must belong to mission, Invalid worker, the lease / completion timestamp refusals) still ledger nothing, and a handle-only construction with no install root still rethrows bare, never dressed as ledgered",
+     "The full suite is green, including the task store failure-ledger tests"]);
+  if (key.startsWith("task-battery-failed:")) return base(
+    ["task-battery.ts", "cli.ts"],
+    "Task battery store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the task battery store (.sam/task-battery.db: the versioned Sprint 4 scorecards the `sam battery` doors quote as the record of whether Sam's job performance improved or held) must open, read, and write instead of dying at that seam - while it is dead a battery run's scorecard is lost at the final insert with the seam unnamed, and the show / versions doors die raw.",
+    ["The next battery runs record their scorecards again instead of task-battery-failed lines, and the show / versions reads return them",
+     "Exactly one task-battery-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The store still fails closed exactly as before: a failed read rethrows instead of folding the store as no runs (which would silently empty the battery's whole score history dressed as a version that never ran), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a scorecard record (case evidence can carry the owner's words, not failure data)",
+     "An absent store still reads as no runs with no line and creates nothing, exactly as a fresh install expects, and torn rows still parse forgiving (skipped, never fatal)",
+     "The full suite is green, including the task battery store failure-ledger tests"]);
+  if (key.startsWith("chat-queue-failed:")) return base(
+    ["chat-queue.ts", "turn-control.ts", "chat-queue-failure.ts", "dashboard.ts"],
+    "Chat queue store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the chat queue store (.sam/chat-queue.db: the burst queue every owner message is accounted in, the turn claims, and the reset generations two modules share) must open, read, and write instead of dying at that seam - while it is dead owner messages strand queued with the dashboard folding the failure as no queue and no active turn, restart resume reads it as nothing to resume, and every turn's generation and claim checks die raw at their round boundaries.",
+    ["The next enqueues, drains, steers, resets, and generation checks resolve their queue again instead of chat-queue-failed lines",
+     "Exactly one chat-queue-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The store still fails closed exactly as before: a failed touch rethrows instead of folding the store as an empty queue (which would silently drop the owner's queued messages dressed as nothing pending, the one loss this store exists to prevent), a touch already ledgered by an inner door is never recorded twice across either module's handle, and a failure line never carries a queue record (message content is the owner's words, not failure data)",
+     "A fresh install still reads as an empty queue with no line (this store's reads create the file by design, schema on every open), exactly as before",
+     "The full suite is green, including the chat queue store failure-ledger tests"]);
+  if (key.startsWith("audit-store-failed:")) return base(
+    ["audit-store-failure.ts", "self-audit.ts", "prompt-audit.ts", "context-audit.ts", "loop-audit.ts", "eval-battery.ts", "cli.ts"],
+    "Audit store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the singleton audit stores (.sam/self-audit.db, prompt-audit.db, context-audit.db, loop-audit.db, eval-battery.db: one row each, the latest scorecard of SAM's measuring instruments - the capability map self-work picks rest on, the prompt / context / loop scorecards, and the eval battery's ship verdict) must open, read, and write instead of dying at that seam - while one is dead its audit run loses its scorecard at the save with the seam unnamed, and the status payload and CLI audit views that read it die raw or fold it as no audit recorded.",
+    ["The next audit runs record their scorecards again instead of audit-store-failed lines, and the status and CLI reads return them",
+     "Exactly one audit-store-failed ledger line still lands per genuinely failed touch, naming the store, the phase, and the verbatim reason, so the class stays countable",
+     "The stores still fail closed exactly as before: a failed read rethrows instead of folding the store as no audit recorded (which would silently empty an instrument's history dressed as a version that never ran), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries an audit record (findings can quote the owner's surfaces, not failure data)",
+     "An absent store still reads as no audit with no line and creates nothing, exactly as a fresh install expects, and torn rows still parse forgiving (null, never fatal)",
+     "The full suite is green, including the audit store failure-ledger tests"]);
+  if (key.startsWith("memory-store-failed:")) return base(
+    ["memory.ts", "recall.ts", "notes.ts", "cli.ts"],
+    "Memory store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the memory store (the MemoryStore riding missions.db: every curated memory record with its scope and topic aliases, behind recall, saved notes, episode and compaction flushes, patch validation, and the memory own-tools) must open, read, and write instead of dying at that seam - while it is dead recall degrades to an empty block with the seam unnamed, flushes lose what they captured, and a reader folding it as no memory would silently empty SAM's memory dressed as an install that remembers nothing.",
+    ["The next recalls, note saves, flushes, and memory reads resolve their records again instead of memory-store-failed lines",
+     "Exactly one memory-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The store still fails closed exactly as before: a failed read rethrows instead of folding the store as no memory (which would silently empty every profile's curated memory dressed as a fresh install), a touch already ledgered by an inner door (the capture-guard backstop inside add, an inner get inside setAliases) is never recorded twice, and a failure line never carries a memory record (content is the owner's words, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, while validation and data errors (bad kind / scope / alias shapes, the size and hot-budget refusals, the invalid search limit) and a capture-guard suppression still ledger nothing, and a bare-path construction with no install root still rethrows bare, never dressed as ledgered",
+     "The full suite is green, including the memory store failure-ledger tests"]);
+  if (key.startsWith("code-store-failed:")) return base(
+    ["code.ts", "coding.ts", "engine.ts", "own-tools.ts"],
+    "Code store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the code store (.sam/code.db: the designated code root, the one row that decides which tree SAM's coder hands may write in at all - the C1 fence) must open, read, and write instead of dying at that seam - while it is dead every sam_code call, coding task, engine validation, and status build rides a dying codeRoot read with the seam unnamed, or a folding caller reads the dead fence store as no root designated, indistinguishable from an operator who never set one.",
+    ["The next code reads, coding tasks, engine runs, and status builds resolve the designated root again instead of code-store-failed lines, and a designation through the CLI lands",
+     "Exactly one code-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The store still fails closed exactly as before: a failed direct read rethrows instead of folding the store as no designation (which would silently un-fence or mis-fence the coder hands dressed as an unset root), a touch already ledgered by the store is never recorded twice by a catching caller, and a failure line never carries any config content (the designated path is fence data, not failure data)",
+     "An absent store still reads as no designation with no line and creates nothing, exactly as a fresh install expects, torn rows still parse forgiving, and setCodeRoot's validation refusals (missing / non-directory / SAM-home fences) still ledger nothing",
+     "The full suite is green, including the code store failure-ledger tests"]);
+  if (key.startsWith("coding-store-failed:")) return base(
+    ["coding.ts", "heartbeat.ts", "status.ts", "cli.ts"],
+    "Coding store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the coding store (.sam/coding.db) must open, read, and write instead of dying at that seam - this store is the C3 coding loop's queue (one row per task: spec, status, iterations, verification, review, and C4 git state), read by the dashboard status payload, the CLI overview, and the heartbeat drain, so while it is dead queued work dies with the seam unnamed, the drain can fail uncounted, and a reader folding it as no tasks would silently empty the queue dressed as an idle loop.",
+    ["The next queues, drains, status reads, and CLI coding views resolve their tasks again instead of coding-store-failed lines",
+     "Exactly one coding-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The queue still fails closed exactly as before: a failed read rethrows instead of folding the store as no tasks (which would silently drop every queued and running task dressed as an empty queue, stranding work whose writes sit in the code root), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a task record (specs and results are the owner's words, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no tasks with no line, while validation errors (invalid actor / spec, missing chat, no code root designated, queue full) still ledger nothing",
+     "The full suite is green, including the coding store failure-ledger tests"]);
+  if (key.startsWith("background-store-failed:")) return base(
+    ["background.ts", "heartbeat.ts", "status.ts", "cli.ts"],
+    "Background store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the background store (.sam/background.db) must open, read, and write instead of dying at that seam - this store is the P5 legs queue (one row per handed-off task: actor, chat, title, prompt, status, and result), read by the dashboard status payload, the morning brief, and the UNIFICATION census, and drained by the heartbeat tick, so while it is dead handed-off work dies with the seam unnamed, the drain can fail uncounted, and a reader folding it as no tasks would silently empty the queue dressed as an idle install.",
+    ["The next handoffs, drains, status reads, and CLI background views resolve their tasks again instead of background-store-failed lines",
+     "Exactly one background-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The queue still fails closed exactly as before: a failed read rethrows instead of folding the store as no tasks (which would silently drop every queued and running task dressed as an empty queue, stranding a handed-off task whose chat waits for a result that can now never land), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a task record (prompts, titles, and results are the owner's words, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no tasks with no line, while validation errors (invalid actor / prompt, missing chat, queue full) still ledger nothing",
+     "The full suite is green, including the background store failure-ledger tests"]);
+  if (key.startsWith("engine-store-failed:")) return base(
+    ["engine.ts", "heartbeat.ts", "status.ts", "cli.ts"],
+    "Engine store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the engine store (.sam/engine.db) must open, read, and write instead of dying at that seam - this store is the managed coding-engine queue (one row per run: actor, chat, spec, status, engine output, recorded changes, verification, review, and C4 git state), read by engineStatus (the dashboard status payload, the morning brief, the CLI overview, self-audit, and the eval battery) and drained by the heartbeat tick, so while it is dead managed runs die with the seam unnamed, the drain can fail uncounted, and a reader folding it as no tasks would silently empty the queue dressed as an idle engine.",
+    ["The next queues, drains, status reads, and CLI engine views resolve their runs again instead of engine-store-failed lines",
+     "Exactly one engine-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The queue still fails closed exactly as before: a failed read rethrows instead of folding the store as no tasks (which would silently drop every queued and running run dressed as an empty queue, stranding work whose branch sandbox and approval assume it still waits), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a task record (specs, outputs, and results are the owner's words, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no tasks with no line, while validation errors (invalid actor / spec, missing chat, queue full) still ledger nothing",
+     "The full suite is green, including the engine store failure-ledger tests"]);
+  if (key.startsWith("parallel-store-failed:")) return base(
+    ["parallel-coding.ts", "heartbeat.ts", "status.ts", "cli.ts"],
+    "Parallel store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the parallel store (.sam/parallel.db) must open, read, and write instead of dying at that seam - this store is the parallel coding queue (one row per job: actor, chat, spec, survey, slices, merges, verification, review, and result), read by parallelSummary (the dashboard status payload and the CLI overview) and drained by the heartbeat tick, so while it is dead parallel jobs die with the seam unnamed, the drain can fail uncounted, and a reader folding it as no jobs would silently empty the queue dressed as an idle install.",
+    ["The next queues, drains, status reads, and CLI parallel views resolve their jobs again instead of parallel-store-failed lines",
+     "Exactly one parallel-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The queue still fails closed exactly as before: a failed read rethrows instead of folding the store as no jobs (which would silently drop every queued and running job dressed as an empty queue, stranding work whose slice branches and approval assume it still waits), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a job record (specs, slice tasks, and results are the owner's words, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no jobs with no line, while validation errors (invalid actor / spec, missing chat, queue full) still ledger nothing",
+     "The full suite is green, including the parallel store failure-ledger tests"]);
+  if (key.startsWith("skill-installs-store-failed:")) return base(
+    ["skill-registry.ts", "skill-author.ts", "status.ts", "cli.ts"],
+    "Skill installs store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the skill installs store (.sam/skill-installs.db) must open, read, and write instead of dying at that seam - this store is the registry provenance registry (one row per installed skill: name, source, ref, file count, install time, and actor), read by the dashboard status payload, the CLI overview, the CLI skills views, and the skill curator, so while it is dead installs die with the seam unnamed, the curator can fail uncounted, and a reader folding it as no installs would silently empty the provenance registry dressed as a fresh install.",
+    ["The next installs, removes, status reads, and CLI skills views resolve their provenance again instead of skill-installs-store-failed lines",
+     "Exactly one skill-installs-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The registry still fails closed exactly as before: a failed read rethrows instead of folding the store as no installs (which would silently orphan every installed skill's files from the registry the curator checks, or resurrect a removed skill's record), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries an install record (sources and refs are the install's data, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no installs with no line, while validation errors (skill-ref shape refusals) still ledger nothing",
+     "The full suite is green, including the skill installs store failure-ledger tests"]);
+  if (key.startsWith("skill-authors-store-failed:")) return base(
+    ["skill-author.ts", "status.ts", "cli.ts"],
+    "Skill authors store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the skill authors store (.sam/skill-authors.db) must open, read, and write instead of dying at that seam - this store is the authored-skill provenance registry (one row per sam-authored skill: name, source, actor, version, and creation/update stamps), read by the dashboard status payload, the CLI overview, the CLI skills views, and the skill curator, and written by the approved skill-author executor, so while it is dead authored skills die with the seam unnamed, the curator can fail uncounted, and a reader folding it as no authored skills would silently empty the provenance registry dressed as a fresh install, orphaning SAM's own skills from the one registry that lets SAM patch them.",
+    ["The next authorings, patches, status reads, and CLI skills views resolve their provenance again instead of skill-authors-store-failed lines",
+     "Exactly one skill-authors-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The registry still fails closed exactly as before: a failed read rethrows instead of folding the store as no authored skills (which would silently orphan SAM's own skills from the registry that alone lets SAM patch them, so the next patch proposal would refuse SAM's own playbook as someone else's), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries an authored record (names, actors, and stamps are the install's data, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no authored skills with no line, while validation errors (skill-draft shape and secret-scan refusals) still ledger nothing",
+     "The full suite is green, including the skill authors store failure-ledger tests"]);
+  if (key.startsWith("skill-curator-store-failed:")) return base(
+    ["skill-author.ts", "heartbeat.ts", "status.ts", "cli.ts"],
+    "Skill curator store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the skill curator store (.sam/skill-curator.db) must open, read, and write instead of dying at that seam - this store is the curator's findings state (one row: lastRun, the changed-set hash, and the findings), read by the dashboard status payload and the CLI overview and written by every heartbeat consolidation tick, the CLI curator verb, and the sam-curator script job, so while it is dead curator reads die with the seam unnamed on the direct paths, and a reader folding it as no findings would silently hide standing findings dressed as a clean library, or reset the prior hash every tick so a standing set re-ledgers every 15 minutes.",
+    ["The next curator runs, status reads, and CLI skills views resolve their findings state again instead of skill-curator-store-failed lines",
+     "Exactly one skill-curator-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The store still fails closed exactly as before: a failed read rethrows instead of folding the store as no findings (which would silently hide standing findings dressed as a clean library), consolidation still ledgers its own consolidate-failed:curator sub-step line when a tick hits the dead store (one line at each seam, each exactly once), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a finding record (details and suggested patches quote skill descriptions, the install's data, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no state with no line and creates nothing, while torn rows still parse forgiving",
+     "The full suite is green, including the skill curator store failure-ledger tests"]);
+  if (key.startsWith("skill-allowlists-store-failed:")) return base(
+    ["skills.ts", "status.ts", "self-audit.ts", "cli.ts"],
+    "Skill allowlists store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the skill allowlists store (.sam/skill-allowlists.db) must open, read, and write instead of dying at that seam - this store is the per-profile skill fence registry (one row per profile holding the skill names that profile may hold; no entry means unrestricted, an entry fences that profile's catalog, skill list, and skill reads), read by the dashboard status payload, the CLI overview, self-audit, the CLI skills views, and every chat turn's skill catalog and reads, and written by the owner's allow and allow-clear verbs, so while it is dead fences die with the seam unnamed, and a reader folding it as no allowlists would silently unrestrict every fenced profile dressed as the pre-allowlist behavior, the exact widening this store exists to prevent.",
+    ["The next fence sets, clears, status reads, and chat-turn catalogs resolve their allowlists again instead of skill-allowlists-store-failed lines",
+     "Exactly one skill-allowlists-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The fence still fails closed exactly as before: a failed read rethrows instead of folding the store as no allowlists (which would silently unrestrict every fenced profile dressed as the pre-allowlist behavior), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries an allowlist record (profile names and skill lists are fence data, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no allowlists with no line and creates nothing, while validation errors (Invalid profile, Unknown skill(s)) still ledger nothing and torn rows still parse forgiving",
+     "The full suite is green, including the skill allowlists store failure-ledger tests"]);
+  if (key.startsWith("tool-loads-store-failed:")) return base(
+    ["tool-tiers.ts", "own-tools.ts", "connector-chat.ts"],
+    "Tool loads store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the tool loads store (.sam/tool-loads.db) must open, read, and write instead of dying at that seam - this store is the per-chat loaded set for deferred tool tiering (one row per chat holding that chat's loaded-names JSON, so a tool loaded once stays loaded for that chat's session), read by every tiered chat turn on both loops for its current loaded set and written when the loader records a load or rotates a re-load, so while it is dead tiered turns die with the seam unnamed, and a reader folding it as no loads would silently unload every tool a chat already loaded dressed as a fresh session, so the model pays loader rounds again and windowed tools fall out with no trace it happened.",
+    ["The next tiered turns, loader records, and re-load rotations resolve their loaded sets again instead of tool-loads-store-failed lines",
+     "Exactly one tool-loads-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The store still fails closed exactly as before: a failed read rethrows instead of folding the store as no loads (which would silently unload every tool a chat already loaded dressed as a fresh session), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a loaded-set record (chat ids and tool names are session data, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no loads with no line and creates nothing, while torn rows still parse forgiving and a malformed legacy file still imports nothing and ledgers nothing",
+     "The full suite is green, including the tool loads store failure-ledger tests"]);
+  if (key.startsWith("subagents-store-failed:")) return base(
+    ["subagents.ts", "status.ts", "cli.ts"],
+    "Subagents store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the subagents store (.sam/subagent-registry.db) must open, read, and write instead of dying at that seam - this store is the sub-agent registry (one row per helper holding its full record: profile, parent, depth, prompt, tools, budget, status, result, loop id, and spawn-pool scope), read by the dashboard status payload, the CLI overview and subagent verbs, the run inspector, and orchestration, and written by every spawn, finish, cancel, and orphan-sweep fencing, so while it is dead hire doors die with the seam unnamed, and a reader folding it as no helpers would silently empty the registry dressed as an idle install, so running helpers vanish, their carved spawn-pool budget reads as unspent and can be double-carved, and finished results revert to nothing.",
+    ["The next spawns, finishes, cancels, status reads, and orphan sweeps resolve their registry again instead of subagents-store-failed lines",
+     "Exactly one subagents-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The registry still fails closed exactly as before: a failed read rethrows instead of folding the store as no helpers (which would silently empty the registry dressed as an idle install and free budget already carved), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a sub-agent record (prompts, results, and tool lists are the helper's data, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no helpers with no line and creates nothing, while torn rows still parse forgiving, a malformed legacy file still imports nothing and ledgers nothing, and validation errors (unknown sub-agent, invalid profile, tool-widening and budget refusals) still ledger nothing",
+     "The full suite is green, including the subagents store failure-ledger tests"]);
+  if (key.startsWith("heartbeat-jobs-store-failed:")) return base(
+    ["heartbeat.ts", "status.ts", "cli.ts"],
+    "Heartbeat jobs store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the heartbeat jobs store (.sam/heartbeat-jobs.db) must open, read, and write instead of dying at that seam - this store is the standing-job registry (one row per job holding its full record: name, minutes or cron schedule, profile, prompt, channel, enabled flag, and last run), read by the heartbeat tick, consolidation, the dashboard status payload, the CLI overview and heartbeat verbs, the brief, and self-audit, and written by every job create, the tick's lastRun advances and one-shot retirements, updates, and removes, so while it is dead standing work dies with the seam unnamed, and a reader folding it as no jobs would silently retire every standing job dressed as an install that never had any.",
+    ["The next ticks, job creates, updates, removes, and status reads resolve their jobs again instead of heartbeat-jobs-store-failed lines",
+     "Exactly one heartbeat-jobs-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The store still fails closed exactly as before: a failed read rethrows instead of folding the store as no jobs (which would silently retire every standing job dressed as an install that never had any), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a job record (names, prompts, and schedules are the jobs' data, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as no jobs with no line and creates nothing, while a malformed legacy file still imports nothing and ledgers nothing, and caller-input validations (duplicate name, the createJob shape rules) still ledger nothing beyond the store touch that carries them",
+     "The full suite is green, including the heartbeat jobs store failure-ledger tests"]);
+  if (key.startsWith("heartbeat-state-store-failed:")) return base(
+    ["heartbeat.ts"],
+    "Heartbeat state store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the heartbeat state store (.sam/heartbeat-state.db) must open, read, and write instead of dying at that seam - this store is the heartbeat diff and watermark state (keyed rows holding the tick watermark, one consolidation watermark per chat, and one P3 diff record per job), read and written by every tick and every consolidation, so while it is dead ticks and consolidations die with the seam unnamed, and a reader folding it as empty state would revert every consolidation watermark (captured messages re-scanned and re-noted) and every P3 diff baseline (an unchanged job re-announces as changed, the exact noise P3 killed).",
+    ["The next ticks and consolidations resolve their state again instead of heartbeat-state-store-failed lines",
+     "Exactly one heartbeat-state-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The store still fails closed exactly as before: a failed read rethrows instead of folding the store as empty state (which would revert every watermark and diff baseline), a touch already ledgered by an inner door is never recorded twice, and a failure line never carries a state record (watermarks and diff baselines are the jobs' data, not failure data)",
+     "A failed direct read still fails closed (one ledger line, then the rethrow) exactly as its readers expect, and an absent store still reads as empty state with no line and creates nothing, while torn rows still parse forgiving and a malformed legacy file still imports nothing and ledgers nothing",
+     "The full suite is green, including the heartbeat state store failure-ledger tests"]);
+  if (key.startsWith("engine-connection-store-failed:")) return base(
+    ["engine-connect.ts", "engine.ts", "engine-connection-failure.ts"],
+    "Engine connection store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the engine connection store (.sam/engine-connection.db: the non-secret route marker and the provider choice for the managed coding engine) must open, read, and write instead of dying at that seam - while it is dead every status surface and engine verb rides a dying read with the seam unnamed, or the run layer's mirror silently folds the dead store to the Claude Code default, running the wrong provider on a Codex-selected install dressed as no choice ever recorded.",
+    ["The next status reads, engine connects, provider choices, and engine runs resolve their marker and provider again instead of engine-connection-store-failed lines",
+     "Exactly one engine-connection-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The store still fails closed exactly as before: a failed direct read rethrows instead of folding the store as no connection (which would silently un-connect a verified engine route dressed as never-connected), the run layer's mirror still folds to the default provider on a failed resolve exactly as before, a touch already ledgered by the store is never recorded twice, and a failure line never carries any marker or provider content (the recorded binary path and provider are fence data, not failure data)",
+     "An absent store still reads as no connection / the default provider with no line and creates nothing, torn rows still parse forgiving, and setEngineProvider's invalid-provider refusal still ledgers nothing",
+     "The full suite is green, including the engine connection store failure-ledger tests"]);
+  if (key.startsWith("telegram-state-failed:")) return base(
+    ["telegram.ts", "heartbeat.ts", "actions.ts", "loop-revisit.ts"],
+    "Telegram state store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the telegram state store (.sam/telegram-state.db: the bridge's one row holding the poll offset, the telegram-chat to SAM-chat map, and the pairing candidate) must open, read, and write instead of dying at that seam - while it is dead the bridge dies at its first load on start, the heartbeat tick's channel delivery rides a dying read, and channelForChat folds the failure to null, silently stripping a heartbeat proposal's inherited delivery channel and every loop's channel leg dressed as a chat that lives on no channel.",
+    ["The next bridge loads and saves, heartbeat channel deliveries, and channel resolutions resolve their bridge state again instead of telegram-state-failed lines",
+     "Exactly one telegram-state-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The store still fails closed exactly as before: a failed direct read rethrows instead of folding the store as the empty bridge state (which would silently reset the poll offset and lose the chat map dressed as a bridge that never ran), channelForChat still folds to null on a failed read exactly as before, a touch already ledgered by the store is never recorded twice, and a failure line never carries any state content (chat ids and the pairing candidate's identity are the owner's data, not failure data)",
+     "An absent store still reads as the empty bridge state with no line and creates nothing, exactly as a fresh install expects, and torn rows still parse forgiving (the empty state, never fatal)",
+     "The full suite is green, including the telegram state store failure-ledger tests"]);
+  if (key.startsWith("setup-store-failed:")) return base(
+    ["config-wizard.ts", "auth-status.ts", "status.ts", "setup.ts"],
+    "Setup store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the setup store (.sam/setup.db: the verified setup baseline, the one row recording that this install's model route was proven with a real completion) must open, read, and write instead of dying at that seam - while it is dead auth status, the dashboard status payload, the CLI overview, and the config views ride a dying read with the seam unnamed, and a dead store after a successful verification kills the setup flow with no record the verification ever passed, or a reader folding it as no baseline silently un-verifies a verified install dressed as a first run.",
+    ["The next status reads, auth reads, config views, and verified setup saves resolve their baseline again instead of setup-store-failed lines",
+     "Exactly one setup-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The store still fails closed exactly as before: a failed read rethrows instead of folding the store as no baseline (which would silently un-verify a verified install dressed as a first run), a touch already ledgered by the store is never recorded twice by a catching caller, and a failure line never carries any record content (the recorded endpoint and the verification reply are the install's data, not failure data)",
+     "An absent store still reads as no baseline with no line and creates nothing, exactly as a fresh install expects, torn rows still parse forgiving (null, never fatal), and verify-before-save is untouched (a failed verification still saves nothing and ledgers nothing)",
+     "The full suite is green, including the setup store failure-ledger tests"]);
+  if (key.startsWith("auth-probes-store-failed:")) return base(
+    ["auth-status.ts", "status.ts"],
+    "Auth probes store touches stop failing: '" + label + "' has ledgered " + n + " failures, and the auth probes store (.sam/auth-probes.db: the one row holding the last probe run's verdicts) must open, read, and write instead of dying at that seam - while it is dead auth status, the dashboard status payload, and the CLI overview ride a dying read with the seam unnamed, and a reader folding it as no probes silently erases a failed chat route's latest verdict dressed as never-probed, so the --check contract passes a route it should fail.",
+    ["The next status reads, probe saves, and check verdicts resolve their probe verdicts again instead of auth-probes-store-failed lines",
+     "Exactly one auth-probes-store-failed ledger line still lands per genuinely failed touch, naming the phase and the verbatim reason, so the class stays countable",
+     "The store still fails closed exactly as before: a failed read rethrows instead of folding the store as no probes (which would silently erase a failed verdict dressed as never-probed), a touch already ledgered by the store is never recorded twice by a catching caller, and a failure line never carries any probe record content (the recorded models, buckets, and reasons are the install's data, not failure data)",
+     "An absent store still reads as no probes with no line and creates nothing, exactly as a fresh install expects, and torn rows still parse forgiving (null, never fatal)",
+     "The full suite is green, including the auth probes store failure-ledger tests"]);
   if (key.startsWith("correction-failed:")) return base(
     ["corrections.ts", "agent-turn.ts"],
     "Live-turn correction routing stops failing: '" + label + "' has ledgered " + n + " failures, and an owner's correction in a live chat must reach the P1 gate as a proposed law (and apply to that reply through the correction note) instead of dying at the routing - while it is dead SAM answers without following the correction and without acknowledging a proposal, the P6 contract failing with no trace; the consolidation scan can re-propose later but cannot restore the in-turn application that was lost.",
@@ -488,6 +776,12 @@ function templateFor(key: string, label: string, count: number): SpecTemplate {
     ["The failing child shape is reproduced in a test and the child either returns or fails once with its verbatim reason on the record",
      "Exactly one subagent-failed ledger line still lands per genuinely failed child, so the class stays countable",
      "The full suite is green, including the sub-agent drive tests"]);
+  if (key === "autotitle-failed") return base(
+    ["chat-title.ts"],
+    "Chat autotitling stops failing silently: " + n + " ledgered failures, and a title completion must either name the chat or fail with its true cause (transport, timeout, or auth) recorded instead of leaving every new chat provisionally named with no evidence.",
+    ["The failing completer shape is reproduced in a test and the failure ledgers exactly one autotitle-failed line naming its cause, while the provisional title stays in place",
+     "Non-failure returns stay silent: no model configured, an owner rename first, and a completion that sanitizes to no title ledger nothing",
+     "The full suite is green, including the chat-title tests"]);
   if (key === "delegate-failed") return base(
     ["coding-operatives.ts"],
     "Coding delegations stop closing failed: " + n + " ledgered failures, and an approved delegation must either finish its run with its diff and test record or close failed naming the exact cause (launch, lease, worktree, or the operative's own exit) instead of recurring.",
@@ -539,6 +833,8 @@ export function classifyDefect(line: ActivityLine): { key: string; label: string
     }
     case "turn-retry":
       return { key: "turn-retry", label: "turns needing a context-reset retry" };
+    case "malformed-completion":
+      return { key: "malformed-completion", label: "malformed model completions (tool calls failing validation; the summary names the check)" };
     case "heartbeat-failed": {
       const m = summary.match(/Heartbeat '([^']+)'/);
       const name = m ? m[1] : "unnamed";
@@ -683,6 +979,187 @@ export function classifyDefect(line: ActivityLine): { key: string; label: string
       const phase = m ? m[1] : "unknown";
       return { key: "pairing-failed:" + phase, label: "pairing store failures (" + phase + " step)" };
     }
+    case "contact-failed": {
+      const m = summary.match(/^Contact ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "contact-failed:" + phase, label: "contact store failures (" + phase + " step)" };
+    }
+    case "draft-failed": {
+      const m = summary.match(/^Draft ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "draft-failed:" + phase, label: "draft store failures (" + phase + " step)" };
+    }
+    case "action-store-failed": {
+      const m = summary.match(/^Action store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "action-store-failed:" + phase, label: "action store failures (" + phase + " step)" };
+    }
+    case "approval-policy-failed": {
+      const m = summary.match(/^Approval policy ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "approval-policy-failed:" + phase, label: "approval policy store failures (" + phase + " step)" };
+    }
+    case "connector-failed": {
+      const m = summary.match(/^Connector ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "connector-failed:" + phase, label: "connector store failures (" + phase + " step)" };
+    }
+    case "event-failed": {
+      const m = summary.match(/^Event ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "event-failed:" + phase, label: "event store failures (" + phase + " step)" };
+    }
+    case "failover-failed": {
+      const m = summary.match(/^Failover ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "failover-failed:" + phase, label: "failover store failures (" + phase + " step)" };
+    }
+    case "loop-store-failed": {
+      const m = summary.match(/^Loop store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "loop-store-failed:" + phase, label: "loop store failures (" + phase + " step)" };
+    }
+    case "mini-store-failed": {
+      const m = summary.match(/^Mini store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "mini-store-failed:" + phase, label: "mini store failures (" + phase + " step)" };
+    }
+    case "chat-store-failed": {
+      const m = summary.match(/^Chat store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "chat-store-failed:" + phase, label: "chat store failures (" + phase + " step)" };
+    }
+    case "provider-store-failed": {
+      const m = summary.match(/^Provider store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "provider-store-failed:" + phase, label: "provider store failures (" + phase + " step)" };
+    }
+    case "preference-store-failed": {
+      const m = summary.match(/^Preference store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "preference-store-failed:" + phase, label: "preference store failures (" + phase + " step)" };
+    }
+    case "capture-guard-failed": {
+      const m = summary.match(/^Capture guard store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "capture-guard-failed:" + phase, label: "capture guard store failures (" + phase + " step)" };
+    }
+    case "task-store-failed": {
+      const m = summary.match(/^Task store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "task-store-failed:" + phase, label: "task store failures (" + phase + " step)" };
+    }
+    case "task-battery-failed": {
+      const m = summary.match(/^Task battery store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "task-battery-failed:" + phase, label: "task battery store failures (" + phase + " step)" };
+    }
+    case "chat-queue-failed": {
+      const m = summary.match(/^Chat queue store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "chat-queue-failed:" + phase, label: "chat queue store failures (" + phase + " step)" };
+    }
+    case "audit-store-failed": {
+      const m = summary.match(/^Audit store ([a-z-]+) ([a-z]+) failed/);
+      const store = m ? m[1] : "unknown";
+      const phase = m ? m[2] : "unknown";
+      return { key: "audit-store-failed:" + store + ":" + phase, label: "audit store failures (" + store + ", " + phase + " step)" };
+    }
+    case "memory-store-failed": {
+      const m = summary.match(/^Memory store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "memory-store-failed:" + phase, label: "memory store failures (" + phase + " step)" };
+    }
+    case "code-store-failed": {
+      const m = summary.match(/^Code store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "code-store-failed:" + phase, label: "code store failures (" + phase + " step)" };
+    }
+    case "coding-store-failed": {
+      const m = summary.match(/^Coding store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "coding-store-failed:" + phase, label: "coding store failures (" + phase + " step)" };
+    }
+    case "background-store-failed": {
+      const m = summary.match(/^Background store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "background-store-failed:" + phase, label: "background store failures (" + phase + " step)" };
+    }
+    case "engine-store-failed": {
+      const m = summary.match(/^Engine store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "engine-store-failed:" + phase, label: "engine store failures (" + phase + " step)" };
+    }
+    case "parallel-store-failed": {
+      const m = summary.match(/^Parallel store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "parallel-store-failed:" + phase, label: "parallel store failures (" + phase + " step)" };
+    }
+    case "skill-installs-store-failed": {
+      const m = summary.match(/^Skill installs store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "skill-installs-store-failed:" + phase, label: "skill installs store failures (" + phase + " step)" };
+    }
+    case "skill-authors-store-failed": {
+      const m = summary.match(/^Skill authors store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "skill-authors-store-failed:" + phase, label: "skill authors store failures (" + phase + " step)" };
+    }
+    case "skill-curator-store-failed": {
+      const m = summary.match(/^Skill curator store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "skill-curator-store-failed:" + phase, label: "skill curator store failures (" + phase + " step)" };
+    }
+    case "skill-allowlists-store-failed": {
+      const m = summary.match(/^Skill allowlists store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "skill-allowlists-store-failed:" + phase, label: "skill allowlists store failures (" + phase + " step)" };
+    }
+    case "tool-loads-store-failed": {
+      const m = summary.match(/^Tool loads store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "tool-loads-store-failed:" + phase, label: "tool loads store failures (" + phase + " step)" };
+    }
+    case "subagents-store-failed": {
+      const m = summary.match(/^Subagents store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "subagents-store-failed:" + phase, label: "subagents store failures (" + phase + " step)" };
+    }
+    case "heartbeat-jobs-store-failed": {
+      const m = summary.match(/^Heartbeat jobs store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "heartbeat-jobs-store-failed:" + phase, label: "heartbeat jobs store failures (" + phase + " step)" };
+    }
+    case "heartbeat-state-store-failed": {
+      const m = summary.match(/^Heartbeat state store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "heartbeat-state-store-failed:" + phase, label: "heartbeat state store failures (" + phase + " step)" };
+    }
+    case "engine-connection-store-failed": {
+      const m = summary.match(/^Engine connection store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "engine-connection-store-failed:" + phase, label: "engine connection store failures (" + phase + " step)" };
+    }
+    case "telegram-state-failed": {
+      const m = summary.match(/^Telegram state store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "telegram-state-failed:" + phase, label: "telegram state store failures (" + phase + " step)" };
+    }
+    case "setup-store-failed": {
+      const m = summary.match(/^Setup store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "setup-store-failed:" + phase, label: "setup store failures (" + phase + " step)" };
+    }
+    case "auth-probes-store-failed": {
+      const m = summary.match(/^Auth probes store ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "auth-probes-store-failed:" + phase, label: "auth probes store failures (" + phase + " step)" };
+    }
+    case "answer-judge-failed": {
+      const m = summary.match(/^Answer judge ([a-z]+) failed/);
+      const phase = m ? m[1] : "unknown";
+      return { key: "answer-judge-failed:" + phase, label: "answer judge ledger failures (" + phase + " step)" };
+    }
     case "chat-citation-failed": {
       const m = summary.match(/^Chat citation ([a-z]+) failed/);
       const phase = m ? m[1] : "unknown";
@@ -720,6 +1197,8 @@ export function classifyDefect(line: ActivityLine): { key: string; label: string
       return { key: "engine-blocked", label: "engine runs closing blocked" };
     case "subagent-failed":
       return { key: "subagent-failed", label: "sub-agent runs closing failed" };
+    case "autotitle-failed":
+      return { key: "autotitle-failed", label: "chat autotitle failures" };
     case "delegate-failed":
       return { key: "delegate-failed", label: "coding delegations closing failed" };
     case "team-failed":
@@ -858,15 +1337,119 @@ function saveRun(root: string, run: SelfWorkRun): void {
   } finally { db.close(); }
 }
 
+// The ONE writers for the self-work activity lines, so the
+// scorecard's parsers below can never drift from the seams
+// they count. Their shapes are byte-identical to what the
+// seams wrote inline before these writers existed.
+export function selfWorkSpecLedgerSummary(spec: { id: string; defectKey: string; count: number; ownerOnly: boolean; blockedBy: string | null }, rankedCount: number): string {
+  return "Self-work spec " + spec.id + " written: " + spec.defectKey + " x" + String(spec.count) + (spec.ownerOnly ? " (owner-only)" : "") + (spec.blockedBy ? " (blocked)" : "") + " - " + String(rankedCount) + " defect class(es) ranked";
+}
+export function selfWorkNoSpecLedgerSummary(): string {
+  return "Self-work run: no ledgered defect classes found - no spec written";
+}
+export function selfWorkFixQueuedLedgerSummary(spec: { id: string; defectKey: string; count: number }, taskId: string): string {
+  return "Self-work fix queued: spec " + spec.id + " (" + spec.defectKey + " x" + String(spec.count) + ") -> coding task " + taskId + " in the designated code root; it lands only through the git-push approval gate";
+}
+export function selfWorkFixMissingTaskDigest(fix: { specId: string; defectKey: string; count: number }): string {
+  return "Self-fix " + fix.specId + " (" + fix.defectKey + " x" + String(fix.count) + "): coding task record no longer exists - nothing landed; re-spec from the ledger if the class still recurs";
+}
+// The self-work scorecard (2026-11-20, the measured-proof
+// series): the picker and the work bridge have ledgered as
+// "self-work" and "self-work-fix" lines since the loop
+// landed, but the classes were never folded: the coding
+// scorecard reads the coding tasks the fixes become and
+// the gate scorecards read the proposals finished fixes
+// land as, yet the loop's own record - how many specs the
+// picker wrote, how many were owner-only or blocked, how
+// many fixes queued, and how those fixes closed - had no
+// trending surface, so whether SAM's self-repair loop is
+// landing or stalling was invisible in aggregate. A fix
+// that closes blocked or failed is the loop stalling, so
+// the verdict is attention when any digest closed blocked,
+// failed, or other, or any line is unparseable (a writer's
+// shape broken or the ledger tampered), else clear (the
+// coding scorecard's precedent). The digest parser folds
+// the terminal status to the fixed done / blocked / failed
+// / other buckets - the missing-task digest and any novel
+// status fold to other, never printed as free text. This
+// text folds the classes to counts only, on ONE line: the
+// total, the run counts (specs / no-spec), the distinct
+// spec count as a number only, the owner-only and
+// blocked-spec counts, the peak ranked-class count, and
+// the fix counts (queued, and digests per terminal
+// status). No stamp, no actor, no spec id, no defect key,
+// no task id, no branch, no proposal id, and no verbatim
+// summary enters the text - the summaries carry all of
+// those, which a fold must never print. A pure read: it
+// creates nothing, spends no model call, and runs, queues,
+// and reconciles nothing - the seams themselves are
+// untouched beyond riding the writers above.
+export function parseSelfWorkSummary(summary: string): { specId: string; ownerOnly: boolean; blocked: boolean; ranked: number } | { specId: null } | null {
+  if (summary === selfWorkNoSpecLedgerSummary()) return { specId: null };
+  const m = /^Self-work spec (\S+) written: [\s\S]+ x\d+( \(owner-only\))?( \(blocked\))? - (\d+) defect class\(es\) ranked$/.exec(summary);
+  if (!m) return null;
+  return { specId: m[1], ownerOnly: m[2] !== undefined, blocked: m[3] !== undefined, ranked: Number(m[4]) };
+}
+export function parseSelfWorkFixSummary(summary: string): { type: "queued"; specId: string } | { type: "digest"; specId: string; status: string } | null {
+  const q = /^Self-work fix queued: spec (\S+) \([\s\S]+ x\d+\) -> coding task \S+ in the designated code root; it lands only through the git-push approval gate$/.exec(summary);
+  if (q) return { type: "queued", specId: q[1] };
+  const d = /^Self-fix (\S+) \([\s\S]+ x\d+\): ([\s\S]+)$/.exec(summary);
+  if (!d) return null;
+  const statusMatch = /^(done|blocked|failed) - /.exec(d[2]);
+  return { type: "digest", specId: d[1], status: statusMatch ? statusMatch[1] : "other" };
+}
+export function selfWorkScorecardText(root: string): string {
+  const runLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "self-work" });
+  const fixLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "self-work-fix" });
+  const specs = new Set<string>();
+  let specRuns = 0;
+  let noSpecRuns = 0;
+  let ownerOnly = 0;
+  let blockedSpecs = 0;
+  let peakRanked = 0;
+  let queued = 0;
+  const digests = new Map<string, number>();
+  let unparseable = 0;
+  for (const line of runLines) {
+    const parsed = parseSelfWorkSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    if (parsed.specId === null) { noSpecRuns += 1; continue; }
+    specRuns += 1;
+    specs.add(parsed.specId);
+    if (parsed.ownerOnly) ownerOnly += 1;
+    if (parsed.blocked) blockedSpecs += 1;
+    if (parsed.ranked > peakRanked) peakRanked = parsed.ranked;
+  }
+  for (const line of fixLines) {
+    const parsed = parseSelfWorkFixSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    specs.add(parsed.specId);
+    if (parsed.type === "queued") { queued += 1; continue; }
+    digests.set(parsed.status, (digests.get(parsed.status) ?? 0) + 1);
+  }
+  const digestTotal = [...digests.values()].reduce((a, b) => a + b, 0);
+  const bad = (digests.get("blocked") ?? 0) + (digests.get("failed") ?? 0) + (digests.get("other") ?? 0);
+  const parts: string[] = [];
+  parts.push("Self-work: " + (bad > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(runLines.length + fixLines.length) + " total");
+  parts.push("runs " + String(runLines.length) + " (specs " + String(specRuns) + " / no-spec " + String(noSpecRuns) + ")");
+  parts.push("distinct specs " + String(specs.size));
+  parts.push("owner-only " + String(ownerOnly) + " / blocked specs " + String(blockedSpecs));
+  parts.push("peak ranked " + String(peakRanked));
+  parts.push("fixes " + String(fixLines.length) + " (queued " + String(queued) + " / digests " + String(digestTotal) + ": done " + String(digests.get("done") ?? 0) + " / blocked " + String(digests.get("blocked") ?? 0) + " / failed " + String(digests.get("failed") ?? 0) + " / other " + String(digests.get("other") ?? 0) + ")");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
+}
+
 /** Run the picker: rank the ledger, write the top spec, record
  *  the run, and ledger one counts-only line. Returns the run. */
 export function runSelfWork(root: string, now: Date = new Date()): SelfWorkRun {
   const run = buildSelfWorkSpec(root, readSelfAudit(root), now);
   saveRun(root, run);
   if (run.spec) {
-    recordActivity(root, "sam", "self-work", "Self-work spec " + run.spec.id + " written: " + run.spec.defectKey + " x" + String(run.spec.count) + (run.spec.ownerOnly ? " (owner-only)" : "") + (run.spec.blockedBy ? " (blocked)" : "") + " - " + String(run.ranked.length) + " defect class(es) ranked");
+    recordActivity(root, "sam", "self-work", selfWorkSpecLedgerSummary(run.spec, run.ranked.length));
   } else {
-    recordActivity(root, "sam", "self-work", "Self-work run: no ledgered defect classes found - no spec written");
+    recordActivity(root, "sam", "self-work", selfWorkNoSpecLedgerSummary());
   }
   return run;
 }
@@ -976,6 +1559,15 @@ export function queueSelfWorkFix(root: string, now: Date = new Date()): SelfWork
   if (inFlight) throw new Error("A self-work fix is already in flight: spec " + inFlight.specId + " (" + inFlight.defectKey + "), coding task " + inFlight.taskId + " - one fix at a time; it closes through the coding loop before another queues.");
   if (fixes.some(f => f.specId === spec.id)) throw new Error("Spec " + spec.id + " (" + spec.defectKey + ") already has a fix record - a spec is worked once; the next recorded run's spec is the next candidate.");
   if (!codeRoot(root)) throw new Error("No code root is designated on this install, so a self-work fix has no workbench. The operator designates one with: sam code set-root <path>.");
+  // The coding runner refuses a git code root whose tree is dirty
+  // (or has no commits yet) at task start, deterministically - so
+  // queueing into that state mints a chat, a fix record, and a task
+  // whose only possible outcome is the identical block, every day,
+  // until the owner cleans the tree. Read the precondition here,
+  // before creating anything: the refusal rides advanceSelfWork's
+  // queue note, naming the one act that unblocks the loop.
+  const gitBlocker = codeRootGitBlocker(root);
+  if (gitBlocker) throw new Error("Spec " + spec.id + " (" + spec.defectKey + ") cannot queue yet: " + gitBlocker);
   const store = new ChatStore(root);
   let chatId: string;
   try { chatId = store.create(("Self-work: " + spec.label).slice(0, 120), "sam").id; } finally { store.close(); }
@@ -985,11 +1577,11 @@ export function queueSelfWorkFix(root: string, now: Date = new Date()): SelfWork
     taskId: task.id, chatId, queuedAt: now.toISOString(), proposalId: null, digest: null, digestedAt: null,
   };
   saveFix(root, fix);
-  recordActivity(root, "sam", "self-work-fix", "Self-work fix queued: spec " + spec.id + " (" + spec.defectKey + " x" + String(spec.count) + ") -> coding task " + task.id + " in the designated code root; it lands only through the git-push approval gate");
+  recordActivity(root, "sam", "self-work-fix", selfWorkFixQueuedLedgerSummary(spec, task.id));
   return fix;
 }
 
-function fixDigestLine(fix: SelfWorkFix, task: CodingTask, proposalId: string | null): string {
+export function fixDigestLine(fix: SelfWorkFix, task: CodingTask, proposalId: string | null): string {
   const head = "Self-fix " + fix.specId + " (" + fix.defectKey + " x" + String(fix.count) + "): " + task.status;
   if (task.status === "done") {
     const files = task.changes.length ? String(task.changes.length) + " file(s) changed" : "no files changed";
@@ -1019,7 +1611,7 @@ export function reconcileSelfWorkFixes(root: string, now: Date = new Date()): Se
     if (fix.digest) { out.push(fix); continue; }
     const task = getCodingTask(root, fix.taskId);
     if (!task) {
-      fix.digest = "Self-fix " + fix.specId + " (" + fix.defectKey + " x" + String(fix.count) + "): coding task record no longer exists - nothing landed; re-spec from the ledger if the class still recurs";
+      fix.digest = selfWorkFixMissingTaskDigest(fix);
       fix.digestedAt = now.toISOString();
       saveFix(root, fix);
       recordActivity(root, "sam", "self-work-fix", fix.digest);
@@ -1039,7 +1631,7 @@ export function reconcileSelfWorkFixes(root: string, now: Date = new Date()): Se
       else {
         try {
           proposalId = proposeAction(root, { actor: task.actor, kind: "git-push", title: "Push " + branch + " (self-work fix " + fix.specId + ": " + fix.defectKey + ")", detail: JSON.stringify({ branch }), chatId: task.chatId }).id;
-        } catch (e) { proposalNote = " (push proposal refused: " + (e instanceof Error ? e.message : "unknown") + ")"; }
+        } catch (e) { proposalNote = " (push proposal refused: " + (e instanceof Error ? errorReason(e) : "unknown") + ")"; }
       }
     }
     fix.proposalId = proposalId;
@@ -1062,7 +1654,7 @@ export function advanceSelfWork(root: string, now: Date = new Date()): { queued:
   let queued: SelfWorkFix | null = null;
   let queueNote: string | null = null;
   try { queued = queueSelfWorkFix(root, now); }
-  catch (e) { queueNote = e instanceof Error ? e.message : "queue refused"; }
+  catch (e) { queueNote = e instanceof Error ? errorReason(e) : "queue refused"; }
   return { queued, queueNote, fixes: reconcileSelfWorkFixes(root, now) };
 }
 
@@ -1072,15 +1664,22 @@ export function advanceSelfWork(root: string, now: Date = new Date()): { queued:
  *  fix lines when the work bridge has records (a fix in flight,
  *  a queue refusal worth naming, and the per-fix digests).
  *  Stable text when nothing changed is what Phase C diffing
- *  silences on. */
+ *  silences on, so the text carries NO clock reading: the
+ *  recorded run keeps at / auditAt / lastAt in full, but the
+ *  header, the capability line, and the ranked lines state
+ *  only the facts (counts, labels, the spec, the digests) -
+ *  a fresh run stamp, a fresh self-audit stamp, or a class's
+ *  last-sighting time would read as a changed date fact to
+ *  P3 every single day and the daily job could never be
+ *  silent, even on a perfectly quiet ledger. */
 export function selfWorkText(run: SelfWorkRun, opts: { fixes?: SelfWorkFixView[]; queueNote?: string | null } = {}): string {
-  const lines: string[] = ["Self-work - " + run.at];
-  lines.push("Capability map: " + (run.auditAt ? "self-audit recorded " + run.auditAt : "none recorded"));
+  const lines: string[] = ["Self-work"];
+  lines.push("Capability map: " + (run.auditAt ? "self-audit recorded" : "none recorded"));
   if (!run.ranked.length) {
     lines.push("", "No ledgered defect classes. Nothing to spec.");
   } else {
     lines.push("", "Defect queue (ranked; known defects seeded beside the ledger):");
-    for (const d of run.ranked.slice(0, 5)) lines.push("- " + d.key + ": " + String(d.count) + "x, last " + d.lastAt + " - " + d.label + (d.source === "known" ? " [known defect, seeded]" : ""));
+    for (const d of run.ranked.slice(0, 5)) lines.push("- " + d.key + ": " + String(d.count) + "x - " + d.label + (d.source === "known" ? " [known defect, seeded]" : ""));
     const spec = run.spec;
     if (spec) {
       lines.push("", "Top spec " + spec.id + " - " + spec.label + " (" + String(spec.count) + "x)");
@@ -1121,15 +1720,29 @@ export function selfWorkStatus(root: string): { installed: boolean; job: Heartbe
  *  worthiness gate and the delivery outbox when a channel is
  *  named. Installing twice refuses - there is one self-work
  *  loop, not a stack of them. A channel is named by id or by
- *  its registry name. */
+ *  its registry name, and the naming is judged by the ONE
+ *  source every heartbeat creation door uses
+ *  (heartbeatChannelBlocker in heartbeat.ts): an unknown
+ *  channel refuses before anything is created, naming the
+ *  registry with ids and the fold correction when exactly
+ *  one registered channel matches the bad name folded for
+ *  case and separators; a name that passes resolves to its
+ *  id through heartbeatChannelId, exactly as the CLI
+ *  heartbeat doors and the brief install door resolve it.
+ *  The self-work job IS a heartbeat job, so its channel
+ *  door carries no refusal text of its own. The already-
+ *  installed check fires first (the duplicate is the
+ *  owner's first problem either way). addScheduledJob and
+ *  the job store stay permissive by design - only this
+ *  door's refusal shape is gated. */
 export function installSelfWork(root: string, opts: { channelId?: string | null; schedule?: string; timezone?: string } = {}): HeartbeatJob {
   const existing = selfWorkJob(root);
   if (existing) throw new Error("The self-work loop is already installed as job '" + existing.name + "' (" + existing.id + ") - remove that heartbeat job first if it should move.");
   let channelId: string | null = null;
   if (opts.channelId) {
-    const found = channels(root).find(c => c.id === opts.channelId || c.name === opts.channelId);
-    if (!found) throw new Error("Unknown channel '" + opts.channelId + "'. Channels: " + (channels(root).map(c => c.name).join(", ") || "none"));
-    channelId = found.id;
+    const channelBlocker = heartbeatChannelBlocker(root, opts.channelId);
+    if (channelBlocker) throw new Error(channelBlocker);
+    channelId = heartbeatChannelId(root, opts.channelId);
   }
   return addScheduledJob(root, {
     name: SELF_WORK_JOB_NAME, profile: "sam",

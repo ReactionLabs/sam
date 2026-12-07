@@ -1,8 +1,8 @@
 import { join, resolve } from "node:path";
-import { MemoryStore, type MemoryKind, type MemoryRecord } from "./memory.js";
+import { MemoryStore, memoryKindBlocker, notePatchBlocker, type MemoryKind, type MemoryRecord } from "./memory.js";
 import { ChatStore } from "./chats.js";
 import { proposeAction, type ActionProposal } from "./actions.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
 
 // Two-tier note saves (Dip ruling 2026-11-09 14:10 EST, refined 14:11;
 // Plan Phase B item 1). SAM saves HELPFUL notes freely; HARD changes
@@ -84,14 +84,53 @@ export type SaveNoteResult =
 // record, not even by knowing its id.
 export function actorScope(actor: string): string { return actor === "sam" ? "core" : "profile:" + actor; }
 
+function normalizeNoteProfileName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+/** The ONE source for why a note cannot be created for this
+ *  profile: the name is not in the profile registry ("sam",
+ *  the implicit core profile, plus every registered agent),
+ *  so a note bound to it would be read back by no one - a
+ *  soft save writes a real memory record at scope
+ *  profile:<name>, and recall assembles per real profile, so
+ *  the record would sit in the store as memory serving
+ *  nobody; a hard save or a patch would mint a ONE-gate
+ *  proposal under an actor that does not exist (and patch
+ *  would first die misleadingly on its scope check against a
+ *  scope nobody owns). The terminal creation doors (CLI
+ *  `notes save` and `notes patch`) ride this source and
+ *  refuse before creating anything. When exactly one valid
+ *  profile matches the bad name folded for case and
+ *  separators, the refusal names it ("Second Shift" ->
+ *  "second-shift"). Null means the profile can be named.
+ *  saveNote / patchNote themselves stay permissive by
+ *  design: a profile removed after a note names it leaves
+ *  the record with its stored scope, and callers that name
+ *  a profile by construction (the chat tool's actor from
+ *  its own chat, the eval battery's scratch profile) are
+ *  not gated here, so saveNote / patchNote are NOT gated. */
+export function noteProfileBlocker(root: string, profile: string): string | null {
+  const db = new ChatStore(root);
+  let names: string[];
+  try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+  if (names.includes(profile)) return null;
+  const target = normalizeNoteProfileName(profile ?? "");
+  const matches = target ? names.filter(n => normalizeNoteProfileName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown profile \"" + profile + "\" in note detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
 export function validatePatchTarget(root: string, actor: string, id: string): MemoryRecord {
   const store = new MemoryStore(join(resolve(root), ".sam", "missions.db"));
   try {
     const rec = store.get(id);
-    if (!rec) throw new Error("Cannot patch: no memory record with id " + id);
-    if (rec.archived_at) throw new Error("Cannot patch: record " + id + " is already archived");
-    if (rec.scope !== actorScope(actor)) throw new Error("Cannot patch: record " + id + " belongs to scope " + rec.scope + ", not this profile's scope (" + actorScope(actor) + ")");
-    return rec;
+    // The ONE source (memory.ts notePatchBlocker): the gate and
+    // the executor throw the identical texts, so a refusal reads
+    // the same at every seam (this function's older, longer
+    // wordings retired 2026-11-24, hourly run 13:04 EST).
+    const blocker = notePatchBlocker(rec, id, actorScope(actor));
+    if (blocker) throw new Error(blocker);
+    return rec as MemoryRecord;
   } finally { store.close(); }
 }
 
@@ -117,7 +156,7 @@ export function patchNote(root: string, input: { actor: string; id: string; cont
     title: "Patch note: " + content.slice(0, 80),
     detail: content, chatId: input.chatId ?? null, supersedes: id,
   });
-  recordActivity(root, input.actor, "note-gated", "Note patch routed to owner approval (" + reason + ", was: " + old.content.slice(0, 80) + "): " + content.slice(0, 120));
+  recordActivity(root, input.actor, "note-gated", notePatchGatedLedgerSummary(reason, old.content.slice(0, 80), content.slice(0, 120)));
   return { status: "pending_owner_approval", tier: "hard", reason, proposal, supersedes: id };
 }
 
@@ -125,8 +164,15 @@ export function saveNote(root: string, input: { actor: string; content: string; 
   const content = (input.content ?? "").trim();
   if (!content || content.length > 2000) throw new Error("Invalid note content (1 to 2000 characters)");
   if (!/^[a-z][a-z0-9._-]{0,63}$/.test(input.actor) && input.actor !== "sam") throw new Error("Invalid actor");
+  // The kind refusal reads the registry through its ONE
+  // source (memoryKindBlocker in memory.ts, the module that
+  // owns MEMORY_KINDS): checked here, before the tier
+  // classification, because a hard-tier note routes to the
+  // gate without touching MemoryStore.add, the other seam
+  // that throws the same text.
+  const kindBlocker = memoryKindBlocker(input.kind ?? "observation");
+  if (kindBlocker) throw new Error(kindBlocker);
   const kind = (input.kind ?? "observation") as MemoryKind;
-  if (!["observation", "decision", "failure", "procedure"].includes(kind)) throw new Error("Invalid note kind. Choose observation, decision, failure, or procedure.");
   if (input.chatId) refuseVisitor(root, input.chatId);
   const { tier, reason } = classifyNote(content, { supersedes: input.supersedes ?? null });
   if (tier === "hard") {
@@ -142,14 +188,110 @@ export function saveNote(root: string, input: { actor: string; content: string; 
       title: "Note: " + content.slice(0, 80),
       detail: content, chatId: input.chatId ?? null, supersedes: input.supersedes ?? null,
     });
-    recordActivity(root, input.actor, "note-gated", "Hard note routed to owner approval (" + reason + "): " + content.slice(0, 120));
+    recordActivity(root, input.actor, "note-gated", noteGatedLedgerSummary(reason, content.slice(0, 120)));
     return { status: "pending_owner_approval", tier, reason: reason ?? "hard change", proposal };
   }
   const store = new MemoryStore(join(resolve(root), ".sam", "missions.db"));
   try {
     const scope = input.actor === "sam" ? "core" : "profile:" + input.actor;
     const record = store.add({ kind, content, source: "sam-saved", scope });
-    recordActivity(root, input.actor, "note-saved", "Saved note (" + record.id + ", " + scope + "): " + content.slice(0, 120));
+    recordActivity(root, input.actor, "note-saved", noteSavedLedgerSummary(record.id, scope, content.slice(0, 120)));
     return { status: "saved", tier, record };
   } finally { store.close(); }
+}
+
+// --- The ONE writers for the note ledger lines (2026-11-19, the
+// measured-proof series): each seam above ledgers exactly these
+// shapes, so the scorecard's parsers below read what the seams
+// have always written. The content arguments arrive pre-sliced
+// by the seams, exactly as the inline writers sliced them. A
+// saved line carries the record id and the scope; a gated line
+// carries the classifier's reason and the note's opening - the
+// scorecard surfaces none of it, counts only.
+export function noteSavedLedgerSummary(recordId: string, scope: string, content: string): string {
+  return "Saved note (" + recordId + ", " + scope + "): " + content;
+}
+export function noteGatedLedgerSummary(reason: string | null, content: string): string {
+  return "Hard note routed to owner approval (" + reason + "): " + content;
+}
+export function notePatchGatedLedgerSummary(reason: string, was: string, content: string): string {
+  return "Note patch routed to owner approval (" + reason + ", was: " + was + "): " + content;
+}
+
+// The note scorecard (2026-11-19, the measured-proof series):
+// the two-tier note system's two ledger classes have folded
+// nowhere, so how many notes SAM saved freely, how many it
+// gated, and why they gated was invisible in aggregate. The
+// verdict is attention ONLY on an unparseable line, else
+// clear: a soft save and a hard gate are both the two-tier
+// ruling working, never a defect. This text folds both
+// classes to counts only, on ONE line: the saved count, the
+// gated count split hard / patch, gated counts per fixed
+// reason bucket (supersession, identity, law, other), the
+// distinct-scope count from saved lines, and the total. The
+// distinct count rides each saved line's scope internally
+// and surfaces as a number only: no stamp, no actor, no
+// record id, no scope name, no note content, and no verbatim
+// summary enters the text. A summary matching no fixed shape
+// counts toward the total and the unparseable count only,
+// and is never printed. A pure read: it creates nothing,
+// spends no model call, and saves or gates nothing - the
+// ledger and the note seams are untouched. (The patch line
+// can exceed the ledger's 300-char summary cap - reason with
+// a record id, an 80-char was-slice, and a 120-char content
+// slice - so its parser anchors on the fixed prefix and
+// never requires the tail; the saved and hard shapes sit far
+// under the cap and parse whole.)
+export function parseNoteSavedSummary(summary: string): { scope: string } | null {
+  const m = /^Saved note \([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}, ([^)]+)\): [\s\S]+$/.exec(summary);
+  if (!m) return null;
+  return { scope: m[1] };
+}
+export type NoteGatedKind = "hard" | "patch";
+export type NoteReasonBucket = "supersession" | "identity" | "law" | "other";
+export function noteReasonBucket(reason: string): NoteReasonBucket {
+  if (/supersed|replac|instead of|no longer|anymore|changed .* mind|contradict|overrid|correction/.test(reason)) return "supersession";
+  if (/addressed|goes by|person's name|identity fact/.test(reason)) return "identity";
+  if (/standing rule|standing-rule imperative|rule from now on|every time|calls itself a rule/.test(reason)) return "law";
+  return "other";
+}
+export function parseNoteGatedSummary(summary: string): { gatedKind: NoteGatedKind; bucket: NoteReasonBucket } | null {
+  if (/^Note patch routed to owner approval \(it patches \(supersedes\) record [0-9a-f-]+, was: /.test(summary)) {
+    return { gatedKind: "patch", bucket: "supersession" };
+  }
+  const m = /^Hard note routed to owner approval \(([\s\S]+?)\): [\s\S]+$/.exec(summary);
+  if (!m) return null;
+  return { gatedKind: "hard", bucket: noteReasonBucket(m[1]) };
+}
+export function noteScorecardText(root: string): string {
+  const saved = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "note-saved" });
+  const gated = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "note-gated" });
+  const scopes = new Set<string>();
+  let savedParsed = 0;
+  let unparseable = 0;
+  for (const line of saved) {
+    const parsed = parseNoteSavedSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    savedParsed += 1;
+    scopes.add(parsed.scope);
+  }
+  let hard = 0;
+  let patch = 0;
+  const buckets: Record<NoteReasonBucket, number> = { supersession: 0, identity: 0, law: 0, other: 0 };
+  for (const line of gated) {
+    const parsed = parseNoteGatedSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    if (parsed.gatedKind === "patch") patch += 1; else hard += 1;
+    buckets[parsed.bucket] += 1;
+  }
+  const total = saved.length + gated.length;
+  const parts: string[] = [];
+  parts.push("Notes: " + (unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(savedParsed) + " saved");
+  parts.push(String(hard + patch) + " gated (hard " + String(hard) + ", patch " + String(patch) + ")");
+  parts.push("gated reasons (supersession " + String(buckets.supersession) + ", identity " + String(buckets.identity) + ", law " + String(buckets.law) + ", other " + String(buckets.other) + ")");
+  parts.push(String(scopes.size) + " distinct scopes");
+  parts.push(String(total) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }

@@ -1,5 +1,5 @@
 import { connectors, readConnectorTool, type Connector } from "./connectors.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
 
 /**
  * The deterministic stack watch (the stack-watch deterministic
@@ -29,6 +29,14 @@ import { recordActivity } from "./activity.js";
  *   server fix). A short page is an exact count. A full page is a
  *   FLOOR - "100 or more (the tool pages at 100 and reports no
  *   total)" - never dressed up as an exact number.
+ * - ONE RETRY ON A MALFORMED REPLY (2026-11-26): a reply that
+ *   cannot be parsed at all (non-JSON text, no text content,
+ *   unexpected shape) is a transient wobble class - live proof:
+ *   one non-JSON reply at 07:19 UTC killed a tick whose facts
+ *   the next tick read unchanged. Each read retries ONCE on
+ *   that class only; a second malformed reply fails by the
+ *   same name as before. Fact failures and transport errors
+ *   never retry.
  * - DETERMINISM: same tool results, same text, byte for byte. The
  *   report is a Phase C script job's stdout (sam-stack-watch), so
  *   P3 diffing compares stable text and a frozen stack stays
@@ -86,8 +94,8 @@ export function unwrapToolResult(raw: unknown): Record<string, unknown> {
 }
 
 function asCount(value: unknown, field: string): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error("stack_health is missing a usable " + field);
-  return Math.floor(value);
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new Error("stack_health is missing a usable " + field);
+  return value;
 }
 
 export interface StackHealthFacts {
@@ -112,11 +120,14 @@ export function parseStackHealth(raw: unknown): StackHealthFacts {
   const rawVerdicts = result.candidate_verdicts;
   if (!Array.isArray(rawVerdicts) || !rawVerdicts.length) throw new Error("stack_health returned no candidate verdicts");
   const verdicts = rawVerdicts.map(v => {
+    if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("stack_health returned a verdict row that is not an object");
     const row = v as Record<string, unknown>;
     if (typeof row.verdict !== "string" || !row.verdict) throw new Error("stack_health returned a verdict without a name");
     return { verdict: row.verdict, n: asCount(row.n, "verdict count") };
   });
-  const paperSetupsTotal = typeof t.paper_setups_count === "number" && Number.isFinite(t.paper_setups_count) ? Math.floor(t.paper_setups_count) : null;
+  const paperSetupsTotal = t.paper_setups_count === undefined || t.paper_setups_count === null
+    ? null
+    : asCount(t.paper_setups_count, "paper_setups_count");
   return { candidatesTotal, candidatesNewest, verdicts, paperSetupsTotal };
 }
 
@@ -127,8 +138,11 @@ export interface EnteredCount { count: number; exact: boolean }
  *  a short page is exact; a full page is a floor at the cap. */
 export function countEnteredSetups(raw: unknown): EnteredCount {
   const result = unwrapToolResult(raw);
-  if (typeof result.total === "number" && Number.isFinite(result.total) && result.total >= 0) {
-    return { count: Math.floor(result.total), exact: true };
+  if (result.total !== undefined && result.total !== null) {
+    if (typeof result.total !== "number" || !Number.isSafeInteger(result.total) || result.total < 0) {
+      throw new Error("paper_setups returned an unusable total");
+    }
+    return { count: result.total, exact: true };
   }
   const rows = result.paper_setups;
   if (!Array.isArray(rows)) throw new Error("paper_setups returned no setups array");
@@ -148,6 +162,33 @@ export function isFrozenStack(candidatesNewest: string): boolean {
 
 export function formatCount(n: number): string {
   return n.toLocaleString("en-US");
+}
+
+/** The unwrap parse failures: the three shapes
+ *  unwrapToolResult throws when a tool reply cannot be read
+ *  at all (non-JSON text, no text content, unexpected
+ *  shape). These are the transient-wobble class - live proof
+ *  2026-11-26: one non-JSON reply at 07:19 UTC killed a
+ *  whole tick whose facts the 07:53 UTC tick then read
+ *  unchanged. Parse-level FACT failures (a missing field, a
+ *  missing array) and transport errors are NOT this class:
+ *  they name a deterministic problem a retry cannot fix. */
+export function isStackToolParseFailure(err: unknown): boolean {
+  return err instanceof Error && err.message.startsWith("Stack tool returned ");
+}
+
+/** ONE read of a stack tool, parsed: a parse failure (the
+ *  wobble class above) retries the call exactly once; a
+ *  second parse failure throws the same named error as an
+ *  unretried read would, so the job still fails by name and
+ *  delivers nothing. Any other failure throws at once. */
+export async function readStackTool<T>(call: StackToolCaller, connector: Connector, tool: string, args: Record<string, unknown>, parse: (raw: unknown) => T): Promise<T> {
+  try {
+    return parse(await call(connector, tool, args));
+  } catch (err) {
+    if (!isStackToolParseFailure(err)) throw err;
+    return parse(await call(connector, tool, args));
+  }
 }
 
 export interface StackWatchReport {
@@ -171,8 +212,8 @@ export async function buildStackWatchReport(root: string, opts: { call?: StackTo
     throw new Error("No enabled connector offers the Nines stack tools (stack_health, paper_setups), so the stack watch has nothing to read. Registered connectors: " + (registered.length ? registered.join(", ") : "(none)"));
   }
   const call = opts.call ?? ((c: Connector, tool: string, args: Record<string, unknown>) => readConnectorTool(c, tool, args, root));
-  const health = parseStackHealth(await call(connector, "stack_health", {}));
-  const entered = countEnteredSetups(await call(connector, "paper_setups", { state: ENTERED_STATE, limit: ENTERED_PAGE_LIMIT }));
+  const health = await readStackTool(call, connector, "stack_health", {}, parseStackHealth);
+  const entered = await readStackTool(call, connector, "paper_setups", { state: ENTERED_STATE, limit: ENTERED_PAGE_LIMIT }, countEnteredSetups);
   const frozen = isFrozenStack(health.candidatesNewest);
   const lines = [
     "Candidates total: " + formatCount(health.candidatesTotal),
@@ -193,9 +234,73 @@ export async function buildStackWatchReport(root: string, opts: { call?: StackTo
     frozen,
   };
   recordActivity(root, opts.actor ?? STACK_WATCH_ACTOR, "stack-watch",
-    "Stack watch (deterministic): candidates " + formatCount(report.candidatesTotal) +
-    ", newest " + secondPrecision(report.candidatesNewest) +
-    ", entered " + (entered.exact ? String(entered.count) : entered.count + "+ (page cap)") +
-    ", frozen " + (frozen ? "yes" : "no"));
+    stackWatchLedgerSummary(report.candidatesTotal, report.candidatesNewest, entered, report.frozen));
   return report;
+}
+
+// --- The ONE writer for the stack-watch ledger lines
+// (2026-11-19, the measured-proof series): the report seam
+// above ledgers exactly this shape, so the scorecard's parser
+// below reads what the seam has always written.
+export function stackWatchLedgerSummary(candidatesTotal: number, candidatesNewest: string, entered: EnteredCount, frozen: boolean): string {
+  return "Stack watch (deterministic): candidates " + formatCount(candidatesTotal) +
+    ", newest " + secondPrecision(candidatesNewest) +
+    ", entered " + (entered.exact ? String(entered.count) : entered.count + "+ (page cap)") +
+    ", frozen " + (frozen ? "yes" : "no");
+}
+
+// The stack-watch scorecard (2026-11-19, the measured-proof
+// series): the deterministic watch's one ledger class folded
+// nowhere, so how many watches had run, how many found the
+// stack frozen versus moving, and whether the entered count
+// was ever knowable exactly was invisible in aggregate. The
+// verdict is attention when any parsed watch found the stack
+// frozen or any line is unparseable, else clear. This text
+// folds the class to counts only, on ONE line: the parsed
+// watch count, frozen counts (yes / no), entered counts per
+// fixed shape bucket (floor / exact), the distinct-newest
+// count as a number only, and the total. No stamp, no actor,
+// no connector name, no newest value, and no verbatim summary
+// enters the text. A summary matching no fixed shape counts
+// toward the total and the unparseable count only, and is
+// never printed. A pure read: it creates nothing, spends no
+// model call, and reads no connector - the ledger and the
+// report seam are untouched.
+export function parseStackWatchSummary(summary: string): { candidates: number; newest: string; entered: number; enteredFloor: boolean; frozen: boolean } | null {
+  const m = /^Stack watch \(deterministic\): candidates ([\d,]+), newest (\S+), entered (\d+)(\+ \(page cap\))?, frozen (yes|no)$/.exec(summary);
+  if (!m) return null;
+  return {
+    candidates: Number(m[1].replace(/,/g, "")),
+    newest: m[2],
+    entered: Number(m[3]),
+    enteredFloor: m[4] !== undefined,
+    frozen: m[5] === "yes",
+  };
+}
+export function stackWatchScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "stack-watch" });
+  let parsed = 0;
+  let frozenYes = 0;
+  let frozenNo = 0;
+  let enteredFloor = 0;
+  let enteredExact = 0;
+  let unparseable = 0;
+  const newestValues = new Set<string>();
+  for (const line of lines) {
+    const p = parseStackWatchSummary(line.summary);
+    if (!p) { unparseable += 1; continue; }
+    parsed += 1;
+    if (p.frozen) frozenYes += 1; else frozenNo += 1;
+    if (p.enteredFloor) enteredFloor += 1; else enteredExact += 1;
+    newestValues.add(p.newest);
+  }
+  const parts: string[] = [];
+  parts.push("Stack watches: " + (unparseable > 0 || frozenYes > 0 ? "attention" : "clear"));
+  parts.push(String(parsed) + " watches");
+  parts.push("frozen (yes " + String(frozenYes) + ", no " + String(frozenNo) + ")");
+  parts.push("entered (floor " + String(enteredFloor) + ", exact " + String(enteredExact) + ")");
+  parts.push(String(newestValues.size) + " distinct newest");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }

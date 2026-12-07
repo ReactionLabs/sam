@@ -5,9 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readActivity } from "./activity.js";
 import { buildEvalBattery, evalBatteryText, EVAL_TASK_TOTAL, readEvalBattery, runEvalBattery } from "./eval-battery.js";
+import { heartbeatFactSignatureString, heartbeatOutputHash, heartbeatOutputsEquivalent } from "./heartbeat.js";
 
 // HARNESS INTELLIGENCE item 4: the behavior eval battery. The
-// 25 tasks run the REAL machinery in scratch state (the stack
+// 27 tasks run the REAL machinery in scratch state (the stack
 // watch's counters, recall and note tiers, the ONE gate's
 // policy functions, the verification ledger, the code store,
 // the senses/engine probes, the door guard pack), a run
@@ -18,18 +19,18 @@ import { buildEvalBattery, evalBatteryText, EVAL_TASK_TOTAL, readEvalBattery, ru
 
 function fresh(): string { return mkdtempSync(join(tmpdir(), "sam-eval-battery-")); }
 
-test("eval-battery: all 24 realistic tasks pass on the current harness", async () => {
+test("eval-battery: all 27 realistic tasks pass on the current harness", async () => {
   const root = fresh();
   try {
     const battery = await buildEvalBattery(null);
     assert.equal(battery.overall.total, EVAL_TASK_TOTAL);
     assert.equal(battery.findings.length, 0, JSON.stringify(battery.findings));
     assert.equal(battery.overall.passed, EVAL_TASK_TOTAL);
-    assert.equal(battery.categories.length, 5);
+    assert.equal(battery.categories.length, 6);
     assert.equal(battery.verdict, "first-run");
     assert.equal(battery.previous, null);
     const perCategory = Object.fromEntries(battery.categories.map(c => [c.id, c.passed + "/" + c.total]));
-    assert.deepEqual(perCategory, { inquiries: "4/4", memory: "8/8", gate: "6/6", coding: "3/3", limits: "4/4" });
+    assert.deepEqual(perCategory, { inquiries: "4/4", memory: "9/9", gate: "6/6", coding: "3/3", limits: "4/4", answers: "1/1" });
     assert.match(evalBatteryText(battery), /Findings: none/);
     assert.match(evalBatteryText(battery), /verdict: first-run/);
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -50,8 +51,8 @@ test("eval-battery: a run records to SQLite, the next run holds against it, and 
     assert.deepEqual(second.previous, { at: first.at, passed: first.overall.passed, total: first.overall.total });
     const lines = readActivity(root, 50).filter(l => l.kind === "eval-battery");
     assert.equal(lines.length, 2);
-    assert.match(lines[0].summary, /Eval battery recorded: 25\/25 tasks, verdict first-run/);
-    assert.match(lines[1].summary, /verdict held \(was 25\/25\)/);
+    assert.match(lines[0].summary, /Eval battery recorded: 27\/27 tasks, verdict first-run/);
+    assert.match(lines[1].summary, /verdict held \(was 27\/27\)/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -66,6 +67,35 @@ test("eval-battery: a regression against the previous run reads regressed and na
     assert.equal(down.verdict, "held");
     const regressedText = evalBatteryText({ ...battery, verdict: "regressed" });
     assert.match(regressedText, /SHIP GATE: this battery REGRESSED/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("eval-battery: the scorecard text carries no clock reading, so a scheduled run at a held score is P3-silent", async () => {
+  const root = fresh();
+  try {
+    const first = await runEvalBattery(root);
+    // The record keeps both stamps; the text (the script job's
+    // stdout, P3-diffed on its facts) keeps neither - a fresh
+    // ISO stamp is a new date fact every run and would read as
+    // changed daily at an identical score.
+    assert.match(first.at, /^\d{4}-\d{2}-\d{2}T/);
+    assert.doesNotMatch(evalBatteryText(first), /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+    const second = await runEvalBattery(root);
+    assert.equal(second.verdict, "held");
+    assert.ok(second.previous);
+    assert.match(second.previous.at, /^\d{4}-\d{2}-\d{2}T/);
+    assert.doesNotMatch(evalBatteryText(second), /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+    const third = await runEvalBattery(root);
+    assert.equal(third.verdict, "held");
+    // Two consecutive held runs at the same score produce the
+    // identical scorecard, and P3 judges them the same news.
+    assert.equal(evalBatteryText(third), evalBatteryText(second));
+    const prior = { hash: heartbeatOutputHash(evalBatteryText(second)), sig: heartbeatFactSignatureString(evalBatteryText(second)) };
+    assert.equal(heartbeatOutputsEquivalent(prior, heartbeatOutputHash(evalBatteryText(third)), heartbeatFactSignatureString(evalBatteryText(third))), true);
+    // A score change still changes the text: the silence is
+    // earned by the facts, not by blanking the scorecard.
+    const weaker = { ...third, overall: { passed: third.overall.passed - 1, total: third.overall.total }, verdict: "regressed" as const };
+    assert.notEqual(evalBatteryText(weaker), evalBatteryText(third));
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

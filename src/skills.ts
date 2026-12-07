@@ -2,7 +2,9 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSy
 import { join, resolve, relative, isAbsolute } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
-import { recordActivity } from "./activity.js";
+import { ChatStore } from "./chats.js";
+import { readActivity, recordActivity } from "./activity.js";
+import { errorReason } from "./error-reason.js";
 
 export interface SkillEntry {
   name: string;
@@ -101,9 +103,45 @@ export function discoverSkills(workspace: string): SkillEntry[] {
   return found;
 }
 
+// The skill-name gate for the skill doors (refusal-class
+// sweep, 2026-11-26): every other naming door reads its
+// registry through a ONE source in its owning module before
+// acting, but the installed-skill name was refused by
+// findSkill with the bare "Skill not found: X" - no registry
+// named, no fold correction - and every door riding it (CLI
+// skills show / read, the chat skill tools) inherited the
+// dead end, while readSkill refused a folded name on its
+// format check and cleanAllowlistNames listed the registry
+// with no correction. skillNameBlocker is now the ONE
+// source carrying the refusal text (keeping the "Skill not
+// found" prefix its readers match): an exact installed name
+// reads no blocker; anything else is refused with the
+// installed skills listed and a fold correction when
+// exactly one matches folded for case and separators.
+// discoverSkills and searchSkills stay permissive by
+// design - only the naming doors' refusal shape changes.
+export function normalizeSkillName(value: string): string {
+  return (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+export function skillNameBlocker(workspace: string, name: string): string | null {
+  const known = discoverSkills(workspace).map(s => s.name);
+  if (known.includes(name)) return null;
+  const target = normalizeSkillName(name ?? "");
+  const matches = target ? known.filter(n => normalizeSkillName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Skill not found: \"" + name + "\". Installed skills: " + (known.length ? known.join(", ") : "none installed") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+function skillFoldCorrection(known: string[], value: string): string | null {
+  const target = normalizeSkillName(value ?? "");
+  const matches = target ? known.filter(n => normalizeSkillName(n) === target) : [];
+  return matches.length === 1 ? matches[0] : null;
+}
+
 export function findSkill(workspace: string, name: string): SkillEntry {
   const skill = discoverSkills(workspace).find(item => item.name === name);
-  if (!skill) throw new Error("Skill not found: " + name);
+  if (!skill) throw new Error(skillNameBlocker(workspace, name)!);
   return skill;
 }
 
@@ -153,6 +191,89 @@ const profilePattern = /^[a-z][a-z0-9._-]{0,63}$/;
 // neither file creates nothing. The P9 backup snapshots every
 // .sam/*.db generically, so the migrated store is carried with no
 // backup change.
+// Skill allowlists store failure visibility (gap found
+// 2026-11-16, hourly run 00:04): the store above is the
+// per-profile skill FENCE - a profile with no entry is
+// unrestricted, an entry fences its catalog and skill
+// reads - and every touch opened it raw: skillAllowlists
+// rides status.ts (dashboard status, CLI overview) and
+// self-audit, skillAllowlist rides every chat turn's
+// catalog and skill reads on both loops plus the CLI
+// skills verbs, and setSkillAllowlist /
+// updateSkillAllowlist are the owner's only fence-setting
+// doors. A dead skill-allowlists.db threw into whichever
+// catch wrapped the call with the seam unnamed, and no
+// skill-allowlists-store-failed kind existed, so the
+// class was uncountable, and any reader folding a dead
+// store as "no allowlists" would silently UNRESTRICT
+// every fenced profile dressed as the pre-allowlist
+// behavior - the exact widening this store exists to
+// prevent. Now the store's touches own their failure
+// (the skill-authors precedent, helpers in this module):
+// a failed touch ledgers ONE
+// skill-allowlists-store-failed line (phase read for
+// skillAllowlists / skillAllowlist, write for
+// setSkillAllowlist / updateSkillAllowlist mutations;
+// actor sam; the verbatim reason collapsed and capped;
+// never any allowlist record - profile names and skill
+// lists are fence data, not failure data), tags the
+// error, and rethrows exactly, so every caller's handling
+// is unchanged and reads still fail closed. A touch
+// already ledgered by an inner door keeps its one line
+// and gains no second (updateSkillAllowlist's existence
+// read rides skillAllowlist). Validation errors (Invalid
+// profile, Unknown skill(s)) are not store failures and
+// ledger nothing. The exists check stays outside the
+// seam: an absent store still reads as no allowlists
+// with no line and creates nothing, and torn row
+// payloads still parse forgiving - only the store touch
+// is guarded.
+export type SkillAllowlistsStorePhase = "read" | "write";
+
+export function skillAllowlistsStoreFailureSummary(phase: SkillAllowlistsStorePhase, reason: string): string {
+  const clean = reason.replace(/\s+/g, " ").trim() || "unknown error";
+  return ("Skill allowlists store " + phase + " failed: " + clean).slice(0, 200);
+}
+
+/**
+ * The reason a skill-allowlists-store-failed line carries (census sprint
+ * 2026-11-17): recordSkillAllowlistsStoreFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function skillAllowlistsStoreFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
+export function recordSkillAllowlistsStoreFailure(root: string, phase: SkillAllowlistsStorePhase, error: unknown): void {
+  const reason = skillAllowlistsStoreFailureReason(error);
+  recordActivity(root, "sam", "skill-allowlists-store-failed", skillAllowlistsStoreFailureSummary(phase, reason));
+}
+
+function tagSkillAllowlistsStoreLedgered(error: unknown): void {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    (error as { skillAllowlistsStoreLedgered?: boolean }).skillAllowlistsStoreLedgered = true;
+  }
+}
+
+export function isSkillAllowlistsStoreLedgered(error: unknown): boolean {
+  return error !== null && (typeof error === "object" || typeof error === "function")
+    && (error as { skillAllowlistsStoreLedgered?: boolean }).skillAllowlistsStoreLedgered === true;
+}
+
+function failSkillAllowlistsStore(root: string, phase: SkillAllowlistsStorePhase, error: unknown): never {
+  if (!isSkillAllowlistsStoreLedgered(error)) recordSkillAllowlistsStoreFailure(root, phase, error);
+  tagSkillAllowlistsStoreLedgered(error);
+  throw error;
+}
+
+function openAllowlistsGuarded(workspace: string, phase: SkillAllowlistsStorePhase): Database.Database {
+  try { return openAllowlistsStore(workspace); }
+  catch (error) { failSkillAllowlistsStore(workspace, phase, error); }
+}
 function openAllowlistsStore(workspace: string): Database.Database {
   const dir = join(resolve(workspace), ".sam");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -192,44 +313,198 @@ function allowlistStoreExists(workspace: string): boolean {
 }
 export function skillAllowlists(workspace: string): Record<string, string[]> {
   if (!allowlistStoreExists(workspace)) return {};
-  const db = openAllowlistsStore(workspace);
+  const db = openAllowlistsGuarded(workspace, "read");
   try {
     const rows = db.prepare("SELECT profile, data FROM skill_allowlists ORDER BY rowid").all() as Array<{ profile: string; data: string }>;
     const out: Record<string, string[]> = {};
     for (const row of rows) { const names = rowToNames(row.data); if (names) out[row.profile] = names; }
     return out;
-  } finally { db.close(); }
+  } catch (error) { failSkillAllowlistsStore(workspace, "read", error); }
+  finally { db.close(); }
 }
 export function skillAllowlist(workspace: string, profile: string): string[] | null {
   if (!allowlistStoreExists(workspace)) return null;
-  const db = openAllowlistsStore(workspace);
+  const db = openAllowlistsGuarded(workspace, "read");
   try {
     const row = db.prepare("SELECT data FROM skill_allowlists WHERE profile = ?").get(profile) as { data: string } | undefined;
     return row ? rowToNames(row.data) : null;
-  } finally { db.close(); }
+  } catch (error) { failSkillAllowlistsStore(workspace, "read", error); }
+  finally { db.close(); }
 }
 function cleanAllowlistNames(workspace: string, names: string[]): string[] {
   const known = discoverSkills(workspace).map(s => s.name);
   const clean = [...new Set(names.map(n => n.trim()).filter(Boolean))];
   const unknown = clean.filter(n => !known.includes(n));
-  if (unknown.length) throw new Error("Unknown skill(s): " + unknown.join(", ") + ". Installed skills: " + (known.length ? known.join(", ") : "(none)"));
+  if (unknown.length) {
+    const fixes = unknown.map(n => skillFoldCorrection(known, n)).filter((f): f is string => f !== null);
+    throw new Error("Unknown skill(s): " + unknown.join(", ") + ". Installed skills: " + (known.length ? known.join(", ") : "(none)") + (fixes.length ? ". Did you mean " + fixes.map(f => "\"" + f + "\"").join(", ") + "?" : ""));
+  }
   return clean;
 }
+// Skill allowlist history (gap found 2026-11-21, hourly run
+// 20:04 EST): setSkillAllowlist ledgers "skill-allowlist"
+// lines, but the shapes were inline strings with no writer, no
+// parser, and no fold, so how many profiles were ever fenced
+// or unfenced over an install's life was invisible in
+// aggregate; the allowlists store holds only CURRENT fences
+// (one row per profile, overwritten in place), so a cleared
+// fence leaves no surface but these lines (the
+// provider-registry precedent). These are the ONE writers for
+// both shapes (byte-identical to the inline shapes they
+// replace; the setSkillAllowlist seams ride them), the
+// parsers, and the history scorecard. Sets and clears are
+// owner acts, not failures, so the verdict is attention only
+// when a line is unparseable, else clear. The scorecard text
+// is a script job's stdout and is P3-diffed on its facts, so
+// it is ONE line carrying counts only: no stamp, no actor, no
+// profile name, no skill name, and no verbatim summary. The
+// scorecard path is a pure read - it creates nothing, sets
+// nothing, clears nothing, and opens no store.
+export function skillAllowlistSetLedgerSummary(profile: string, names: string[]): string {
+  return "Skill allowlist set for profile " + profile + ": " + (names.length ? names.join(", ") : "(none - no skills)");
+}
+
+export function skillAllowlistClearedLedgerSummary(profile: string): string {
+  return "Skill allowlist cleared for profile " + profile + " (unrestricted)";
+}
+
+export function parseSkillAllowlistSetSummary(summary: string): { profile: string; names: string[] } | null {
+  const m = /^Skill allowlist set for profile (\S+): (.+)$/.exec(summary);
+  if (!m) return null;
+  const tail = m[2] ?? "";
+  if (tail === "(none - no skills)") return { profile: m[1] ?? "", names: [] };
+  const names = tail.split(", ");
+  if (names.some(n => !/^[a-z0-9][a-z0-9_-]*$/i.test(n))) return null;
+  return { profile: m[1] ?? "", names };
+}
+
+export function parseSkillAllowlistClearedSummary(summary: string): { profile: string } | null {
+  const m = /^Skill allowlist cleared for profile (\S+) \(unrestricted\)$/.exec(summary);
+  if (!m) return null;
+  return { profile: m[1] ?? "" };
+}
+
+export function skillAllowlistHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "skill-allowlist" });
+  let set = 0;
+  let setWithSkills = 0;
+  let setEmpty = 0;
+  let cleared = 0;
+  let unparseable = 0;
+  const profiles = new Set<string>();
+  for (const line of lines) {
+    const parsedSet = parseSkillAllowlistSetSummary(line.summary);
+    if (parsedSet) {
+      set += 1;
+      if (parsedSet.names.length) setWithSkills += 1; else setEmpty += 1;
+      profiles.add(parsedSet.profile);
+      continue;
+    }
+    const parsedCleared = parseSkillAllowlistClearedSummary(line.summary);
+    if (parsedCleared) {
+      cleared += 1;
+      profiles.add(parsedCleared.profile);
+      continue;
+    }
+    unparseable += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Skill allowlist history: " + (unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(set) + " set");
+  parts.push("with skills " + String(setWithSkills) + " / empty " + String(setEmpty));
+  parts.push(String(cleared) + " cleared");
+  parts.push(String(profiles.size) + " distinct profiles");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
+}
+
+// The ONE source carrying the profile refusal for the
+// skill allowlist doors: an allowlist set or clear binds
+// by profile, and that name is what the store row and the
+// skill-allowlist ledger line carry. `skills allow` gated
+// inline on the registry; `skills allow-clear` never got
+// the check at all - a shape-valid phantom (or a typo)
+// deleted nothing, yet the verb reported success and the
+// store ledgered a cleared line under the phantom actor,
+// so the operator believed a real profile's skill fence
+// was lifted while the real fence stood untouched. Both
+// CLI allowlist doors throw this text before setting or
+// clearing anything. setSkillAllowlist itself stays
+// permissive by design (a profile removed after a fence
+// names it keeps its stored row, and a later store-level
+// clear under that name must still be able to lift it;
+// the chat-side readers name their profile by
+// construction), so it is NOT gated here.
+function normalizeSkillAllowlistProfileName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+export function skillAllowlistProfileBlocker(root: string, profile: string): string | null {
+  const db = new ChatStore(root);
+  let names: string[];
+  try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+  if (names.includes(profile)) return null;
+  const target = normalizeSkillAllowlistProfileName(profile ?? "");
+  const matches = target ? names.filter(n => normalizeSkillAllowlistProfileName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown profile \"" + profile + "\" in skill allowlist detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+/** The read door's name over the skill allowlist profile
+ *  registry's ONE source: `skills allowlist <profile>` is
+ *  the one allowlist door that still rode the readers
+ *  raw - allow and allow-clear both refuse an unknown
+ *  profile through skillAllowlistProfileBlocker, but the
+ *  read door passed the raw name into skillAllowlist and
+ *  skillsForProfile, whose honest answer for a profile
+ *  with no allowlist row is null, which the door printed
+ *  as unrestricted beside the FULL installed library as
+ *  the phantom's effective set: a folded typo ("Second
+ *  Shift" for "second-shift") silently read as that
+ *  profile holding every installed skill, and the
+ *  operator could not tell a typo from a profile that is
+ *  genuinely unfenced. skillAllowlistReadBlocker is this
+ *  door's name over skillAllowlistProfileBlocker (the
+ *  ONE source the allow and allow-clear doors ride, so
+ *  the allowlist doors can never drift): the CLI door
+ *  resolves the profile FIRST and reads only a resolved
+ *  name. An exact registered name (sam or a registered
+ *  agent) reads no blocker, and its null allowlist then
+ *  truly means unrestricted. skillAllowlist and
+ *  skillsForProfile themselves stay permissive by design
+ *  (the chat-side readers and the skill catalog name
+ *  their profile by construction from the speaking chat,
+ *  and a profile removed after a fence names it keeps its
+ *  stored row readable at the store seam) - they are NOT
+ *  gated here. */
+export function skillAllowlistReadBlocker(root: string, profile: string): string | null {
+  return skillAllowlistProfileBlocker(root, profile);
+}
+
+export function findSkillAllowlistForRead(root: string, profile: string): { profile: string; allowlist: string[] | null; effective: string[] } {
+  const blocker = skillAllowlistReadBlocker(root, profile);
+  if (blocker) throw new Error(blocker);
+  return { profile, allowlist: skillAllowlist(root, profile), effective: skillsForProfile(root, profile).map(s => s.name) };
+}
+
 export function setSkillAllowlist(workspace: string, profile: string, names: string[] | null): string[] | null {
   if (!profilePattern.test(profile)) throw new Error("Invalid profile: " + profile);
   if (names === null) {
     if (allowlistStoreExists(workspace)) {
-      const db = openAllowlistsStore(workspace);
-      try { db.prepare("DELETE FROM skill_allowlists WHERE profile = ?").run(profile); } finally { db.close(); }
+      const db = openAllowlistsGuarded(workspace, "write");
+      try { db.prepare("DELETE FROM skill_allowlists WHERE profile = ?").run(profile); }
+      catch (error) { failSkillAllowlistsStore(workspace, "write", error); }
+      finally { db.close(); }
     }
-    recordActivity(workspace, profile, "skill-allowlist", "Skill allowlist cleared for profile " + profile + " (unrestricted)");
+    recordActivity(workspace, profile, "skill-allowlist", skillAllowlistClearedLedgerSummary(profile));
     return null;
   }
   const clean = cleanAllowlistNames(workspace, names);
-  const db = openAllowlistsStore(workspace);
+  const db = openAllowlistsGuarded(workspace, "write");
   try { db.prepare("INSERT INTO skill_allowlists (profile, data) VALUES (?, ?) ON CONFLICT(profile) DO UPDATE SET data = excluded.data").run(profile, JSON.stringify(clean)); }
+  catch (error) { failSkillAllowlistsStore(workspace, "write", error); }
   finally { db.close(); }
-  recordActivity(workspace, profile, "skill-allowlist", "Skill allowlist set for profile " + profile + ": " + (clean.length ? clean.join(", ") : "(none - no skills)"));
+  recordActivity(workspace, profile, "skill-allowlist", skillAllowlistSetLedgerSummary(profile, clean));
   return [...clean];
 }
 // The store's update door (the contacts precedent): patch one
@@ -242,11 +517,12 @@ export function updateSkillAllowlist(workspace: string, profile: string, names: 
   if (!allowlistStoreExists(workspace)) return null;
   if (skillAllowlist(workspace, profile) === null) return null;
   const clean = cleanAllowlistNames(workspace, names);
-  const db = openAllowlistsStore(workspace);
+  const db = openAllowlistsGuarded(workspace, "write");
   try {
     const result = db.prepare("UPDATE skill_allowlists SET data = ? WHERE profile = ?").run(JSON.stringify(clean), profile);
     if (result.changes === 0) return null;
-  } finally { db.close(); }
+  } catch (error) { failSkillAllowlistsStore(workspace, "write", error); }
+  finally { db.close(); }
   return [...clean];
 }
 /** The skills one profile may hold: the whole library, or its allowlist. */
@@ -266,7 +542,11 @@ export function readSkillForProfile(workspace: string, profile: string, name: st
 
 /** Load a validated installed skill as untrusted reference material, never execute it. */
 export function readSkill(workspace: string, name: string): { name: string; description: string; untrusted: true; instructions: string } {
-  if (!/^[a-z0-9][a-z0-9_-]{0,99}$/.test(name)) throw new Error("Invalid skill name");
+  if (!/^[a-z0-9][a-z0-9_-]{0,99}$/.test(name)) {
+    const blocker = skillNameBlocker(workspace, name);
+    if (blocker && blocker.includes("Did you mean")) throw new Error(blocker);
+    throw new Error("Invalid skill name");
+  }
   const skill = findSkill(workspace, name);
   const base = realpathSync(resolve(workspace));
   const path = resolve(base, skill.path);

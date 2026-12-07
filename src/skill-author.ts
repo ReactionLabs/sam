@@ -4,10 +4,12 @@ import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
 import { join, resolve } from "node:path";
 import { discoverSkills, parseSkillMetadata, type SkillEntry } from "./skills.js";
+import { skillUseEntries } from "./skill-use.js";
 import { installedSkills } from "./skill-registry.js";
 import { proposeAction, type ActionProposal } from "./actions.js";
 import { ChatStore } from "./chats.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
+import { errorReason } from "./error-reason.js";
 
 // Skill authoring + curator (Plan Phase B item 3, Hermes borrow: the
 // agent writes its own skills and a background curator keeps the
@@ -48,9 +50,14 @@ import { recordActivity } from "./activity.js";
 // unmatchable description. Each finding carries a suggested patch in
 // words; findings persist in .sam/skill-curator.db and a changed
 // finding set writes ONE curator ledger line, so a standing problem
-// is reported once, not every 15 minutes. Usage-based staleness (a
-// skill nobody loads) is NOT claimed: SAM has no skill-use tracking,
-// so the curator stays silent about it rather than faking a signal.
+// is reported once, not every 15 minutes. Usage staleness rides
+// the skill-use ledger (skill-use.ts, landed 2026-11-10): a skill
+// nobody loads is flagged unused, and one not loaded in 30 days is
+// flagged stale - but only once the ledger's own span covers 14
+// days, so a young install's silence is never dressed as neglect,
+// and a dead ledger yields no usage findings at all (its read
+// ledgers its own failure line at its own seam) rather than a
+// false "nothing is used".
 export interface SkillDraft { name: string; description: string; instructions: string }
 export interface AuthoredSkill { name: string; source: "sam-authored"; actor: string; version: number; createdAt: string; updatedAt: string }
 
@@ -110,6 +117,94 @@ function authorsDbFile(root: string): string { return join(resolve(root), ".sam"
 // forgiving contract). A pure read on an install with neither file
 // creates nothing. The P9 backup snapshots every .sam/*.db
 // generically, so the migrated store is carried with no backup change.
+// Failure visibility (gap found 2026-11-15, hourly run
+// 22:04 EST): the skill authors store holds the
+// authored-skill provenance registry - each sam-authored
+// skill's name, source, actor, version, and stamps -
+// and every touch opened it raw. authoredSkills rides
+// status.ts (the dashboard status payload and the CLI
+// overview), the CLI skills authored verb, and the
+// skill curator's orphan check; the row writes ride
+// writeAuthoredSkill (the ONE gate's approved
+// skill-author executor and the operator CLI author
+// verb) and updateAuthoredSkill; skillDraftIsPatch (the
+// proposal-time ownership check) rides the read, and
+// the curator's patch-safety probe folds its throws to
+// false by design. A dead skill-authors.db threw into
+// whichever catch wrapped the call with the seam
+// unnamed, and no skill-authors-store-failed kind
+// existed, so the class was uncountable, and any reader
+// folding a dead store as "no authored skills" would
+// silently empty the provenance registry dressed as a
+// fresh install - SAM's own skills orphaned from the
+// registry that alone lets SAM patch them. Now the
+// store's touches own their failure (the skill-installs
+// precedent): a failed touch ledgers ONE
+// skill-authors-store-failed line (phase read for
+// authoredSkills / findAuthoredRow, write for
+// upsertAuthoredRow / updateAuthoredSkill's UPDATE and
+// every mutation door riding them; actor sam; the
+// verbatim reason collapsed and capped; never any
+// authored record - names, actors, and stamps are the
+// install's data, not failure data), tags the error,
+// and rethrows exactly, so every caller's handling is
+// unchanged (the curator probe still folds to false,
+// now countable) and reads still fail closed. A touch
+// already ledgered by an inner door keeps its one line
+// and gains no second. Validation errors (skill-draft
+// shape and secret-scan refusals) are not store
+// failures and ledger nothing. An absent store still
+// reads empty with no line and creates nothing, and
+// torn row payloads still parse forgiving - only the
+// store touch is guarded. The curator store in this
+// same file is a separate store with its own seam,
+// guarded in its own run.
+export type SkillAuthorsStorePhase = "read" | "write";
+
+export function skillAuthorsStoreFailureSummary(phase: SkillAuthorsStorePhase, reason: string): string {
+  const clean = reason.replace(/\s+/g, " ").trim() || "unknown error";
+  return ("Skill authors store " + phase + " failed: " + clean).slice(0, 200);
+}
+
+/**
+ * The reason a skill-authors-store-failed line carries (census sprint
+ * 2026-11-17): recordSkillAuthorsStoreFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function skillAuthorsStoreFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
+export function recordSkillAuthorsStoreFailure(root: string, phase: SkillAuthorsStorePhase, error: unknown): void {
+  const reason = skillAuthorsStoreFailureReason(error);
+  recordActivity(root, "sam", "skill-authors-store-failed", skillAuthorsStoreFailureSummary(phase, reason));
+}
+
+function tagSkillAuthorsStoreLedgered(error: unknown): void {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    (error as { skillAuthorsStoreLedgered?: boolean }).skillAuthorsStoreLedgered = true;
+  }
+}
+
+export function isSkillAuthorsStoreLedgered(error: unknown): boolean {
+  return error !== null && (typeof error === "object" || typeof error === "function")
+    && (error as { skillAuthorsStoreLedgered?: boolean }).skillAuthorsStoreLedgered === true;
+}
+
+function failSkillAuthorsStore(root: string, phase: SkillAuthorsStorePhase, error: unknown): never {
+  if (!isSkillAuthorsStoreLedgered(error)) recordSkillAuthorsStoreFailure(root, phase, error);
+  tagSkillAuthorsStoreLedgered(error);
+  throw error;
+}
+
+function openAuthorsGuarded(root: string, phase: SkillAuthorsStorePhase): Database.Database {
+  try { return openAuthorsStore(root); }
+  catch (error) { failSkillAuthorsStore(root, phase, error); }
+}
 function openAuthorsStore(root: string): Database.Database {
   const dir = join(resolve(root), ".sam");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -148,27 +243,30 @@ function authorsStoreExists(root: string): boolean {
 }
 export function authoredSkills(root: string): AuthoredSkill[] {
   if (!authorsStoreExists(root)) return [];
-  const db = openAuthorsStore(root);
+  const db = openAuthorsGuarded(root, "read");
   try {
     const rows = db.prepare("SELECT data FROM skill_authors ORDER BY rowid").all() as Array<{ data: string }>;
     const items: AuthoredSkill[] = [];
     for (const row of rows) { const rec = rowToAuthored(row.data); if (rec) items.push(rec); }
     return items;
-  } finally { db.close(); }
+  } catch (error) { failSkillAuthorsStore(root, "read", error); }
+  finally { db.close(); }
 }
 function findAuthoredRow(root: string, name: string): AuthoredSkill | null {
   if (!authorsStoreExists(root)) return null;
-  const db = openAuthorsStore(root);
+  const db = openAuthorsGuarded(root, "read");
   try {
     const row = db.prepare("SELECT data FROM skill_authors WHERE name = ?").get(name) as { data: string } | undefined;
     return row ? rowToAuthored(row.data) : null;
-  } finally { db.close(); }
+  } catch (error) { failSkillAuthorsStore(root, "read", error); }
+  finally { db.close(); }
 }
 function upsertAuthoredRow(root: string, rec: AuthoredSkill): void {
-  const db = openAuthorsStore(root);
+  const db = openAuthorsGuarded(root, "write");
   try {
     db.prepare("INSERT INTO skill_authors (name, data) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET data = excluded.data").run(rec.name, JSON.stringify(rec));
-  } finally { db.close(); }
+  } catch (error) { failSkillAuthorsStore(root, "write", error); }
+  finally { db.close(); }
 }
 // The store's update door (the skill-installs precedent): patch one
 // authored skill record by name through the store's own shape. The
@@ -180,8 +278,9 @@ export function updateAuthoredSkill(root: string, name: string, patch: Partial<A
   const current = findAuthoredRow(root, name);
   if (!current) return null;
   const next: AuthoredSkill = { ...current, ...patch, name: current.name };
-  const db = openAuthorsStore(root);
+  const db = openAuthorsGuarded(root, "write");
   try { db.prepare("UPDATE skill_authors SET data = ? WHERE name = ?").run(JSON.stringify(next), current.name); }
+  catch (error) { failSkillAuthorsStore(root, "write", error); }
   finally { db.close(); }
   return next;
 }
@@ -207,6 +306,51 @@ export function validateSkillAuthorDetail(root: string, detail: string): { draft
   return { draft, patch: skillDraftIsPatch(root, draft.name) };
 }
 
+// The authoring lifecycle's ledger shapes each have ONE writer
+// here (the measured-proof series, 2026-11-21): the gated line
+// (a draft or patch routed to the ONE gate), the written lines
+// (an approved author or patch), and the curator line below
+// (a pass whose finding set changed) lived as inline
+// concatenation at their seams, and any drift between them was
+// invisible. The shapes are byte-identical to what those seams
+// wrote inline before these writers existed.
+export function skillGatedLedgerSummary(patch: boolean, draft: SkillDraft): string {
+  return (patch ? "Skill patch" : "Skill draft") + " routed to owner approval: " + draft.name + " - " + draft.description.slice(0, 120);
+}
+export function skillWrittenLedgerSummary(patch: boolean, draft: SkillDraft, version: number): string {
+  return (patch ? "Patched" : "Authored") + " skill " + draft.name + " (v" + version + "): " + draft.description.slice(0, 120);
+}
+export function skillCuratorLedgerSummary(findings: CuratorFinding[]): string {
+  return "Skill curator flagged " + findings.length + " issue(s): " + findings.map(f => f.kind + " (" + f.skills.join(", ") + ")").join("; ").slice(0, 300);
+}
+
+function normalizeSkillAuthorProfileName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+// The ONE source carrying the profile refusal for the
+// skill propose door: a skill proposal binds by acting
+// profile, and that actor is what the proposal record, the
+// skill-gated ledger line, and - on approval - the authored
+// skill's provenance record all carry, so a proposal made
+// under a name that is no profile corrupts the provenance
+// of a real, global skill with a phantom author. The CLI
+// skills propose door throws this text before validating
+// or proposing anything. proposeAuthoredSkill itself stays
+// permissive by design (a profile removed after a proposal
+// names it keeps its stored actor, and the sam_author_skill
+// chat tool names its actor by construction from the
+// speaking chat), so it is NOT gated here.
+export function skillAuthorProfileBlocker(root: string, profile: string): string | null {
+  const db = new ChatStore(root);
+  let names: string[];
+  try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+  if (names.includes(profile)) return null;
+  const target = normalizeSkillAuthorProfileName(profile ?? "");
+  const matches = target ? names.filter(n => normalizeSkillAuthorProfileName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown profile \"" + profile + "\" in skill propose detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
 export type ProposeSkillResult = { status: "pending_owner_approval"; patch: boolean; proposal: ActionProposal };
 
 export function proposeAuthoredSkill(root: string, input: { actor: string; name: string; description: string; instructions: string; chatId?: string | null }): ProposeSkillResult {
@@ -222,7 +366,7 @@ export function proposeAuthoredSkill(root: string, input: { actor: string; name:
     title: (patch ? "Patch skill: " : "New skill: ") + draft.name,
     detail: JSON.stringify(draft), chatId: input.chatId ?? null,
   });
-  recordActivity(root, input.actor, "skill-gated", (patch ? "Skill patch" : "Skill draft") + " routed to owner approval: " + draft.name + " - " + draft.description.slice(0, 120));
+  recordActivity(root, input.actor, "skill-gated", skillGatedLedgerSummary(patch, draft));
   return { status: "pending_owner_approval", patch, proposal };
 }
 
@@ -262,13 +406,20 @@ export function writeAuthoredSkill(root: string, draftInput: SkillDraft, opts: {
     ? { ...prior, actor: opts.actor, version: prior.version + 1, updatedAt: now }
     : { name: draft.name, source: "sam-authored", actor: opts.actor, version: 1, createdAt: now, updatedAt: now };
   upsertAuthoredRow(root, record);
-  recordActivity(root, opts.actor, patch ? "skill-patched" : "skill-authored", (patch ? "Patched" : "Authored") + " skill " + draft.name + " (v" + record.version + "): " + draft.description.slice(0, 120));
+  recordActivity(root, opts.actor, patch ? "skill-patched" : "skill-authored", skillWrittenLedgerSummary(patch, draft, record.version));
   return record;
 }
 
 // --- Curator ---
 
-export type CuratorFindingKind = "duplicate-content" | "duplicate-description" | "shadowed" | "orphaned-provenance" | "unmatchable-description";
+export type CuratorFindingKind = "duplicate-content" | "duplicate-description" | "shadowed" | "orphaned-provenance" | "unmatchable-description" | "unused-skill" | "stale-skill";
+// Usage-staleness windows (curator usage pass): the skill-use
+// ledger must itself span SKILL_TRACKING_MIN_DAYS before any
+// usage finding can fire, and a used skill goes stale after
+// SKILL_STALE_DAYS without a recorded load.
+export const SKILL_TRACKING_MIN_DAYS = 14;
+export const SKILL_STALE_DAYS = 30;
+const DAY_MS = 86_400_000;
 export interface CuratorFinding { id: string; kind: CuratorFindingKind; skills: string[]; detail: string; suggestedPatch: string }
 
 function bodyOf(markdown: string): string {
@@ -323,9 +474,52 @@ function shadowedSkills(root: string): CuratorFinding[] {
   return findings;
 }
 
-export function curateSkills(root: string): CuratorFinding[] {
+// Usage findings from the skill-use ledger: one line per
+// sam_read_skill the MODEL made, so this answers "which skills
+// is SAM actually riding". The claim is fenced by the ledger's
+// own age: until tracking spans SKILL_TRACKING_MIN_DAYS, silence
+// proves nothing and no finding fires. A dead ledger read throws
+// out of skillUseEntries AFTER ledgering its own skill-use-failed
+// line; here that reads as "no usage signal" (skip the pass),
+// never as "nothing is used".
+function usageFindings(root: string, skills: SkillEntry[], now: Date): CuratorFinding[] {
+  let entries: ReturnType<typeof skillUseEntries>;
+  try { entries = skillUseEntries(root); } catch { return []; }
+  if (!entries.length) return [];
+  const times = entries.map(e => Date.parse(e.at)).filter(t => Number.isFinite(t));
+  if (!times.length) return [];
+  const trackingStart = Math.min(...times);
+  if (now.getTime() - trackingStart < SKILL_TRACKING_MIN_DAYS * DAY_MS) return [];
+  const lastUse = new Map<string, number>();
+  for (const e of entries) {
+    const t = Date.parse(e.at);
+    if (!Number.isFinite(t)) continue;
+    if (t > (lastUse.get(e.skill) ?? -Infinity)) lastUse.set(e.skill, t);
+  }
+  const findings: CuratorFinding[] = [];
+  const since = new Date(trackingStart).toISOString().slice(0, 10);
+  for (const skill of skills) {
+    const last = lastUse.get(skill.name);
+    if (last === undefined) {
+      findings.push({
+        id: findingId("unused-skill", [skill.name]), kind: "unused-skill", skills: [skill.name],
+        detail: "Skill \"" + skill.name + "\" has no recorded use since skill-use tracking began on " + since + " (" + Math.floor((now.getTime() - trackingStart) / DAY_MS) + " days of tracking), so auto-selection carries it in every catalog without it ever being loaded.",
+        suggestedPatch: "If it is still wanted, its next matching task will load it and record the use; otherwise the owner can remove it so the catalog stops carrying dead weight.",
+      });
+    } else if (now.getTime() - last >= SKILL_STALE_DAYS * DAY_MS) {
+      findings.push({
+        id: findingId("stale-skill", [skill.name]), kind: "stale-skill", skills: [skill.name],
+        detail: "Skill \"" + skill.name + "\" was last loaded on " + new Date(last).toISOString().slice(0, 10) + ", " + Math.floor((now.getTime() - last) / DAY_MS) + " days ago, past the " + SKILL_STALE_DAYS + "-day staleness window.",
+        suggestedPatch: "If the work it covers still happens, its description may no longer match how tasks are phrased - refresh the description; if the work is gone, the owner can remove the skill.",
+      });
+    }
+  }
+  return findings;
+}
+
+export function curateSkills(root: string, now: Date = new Date()): CuratorFinding[] {
   const skills = discoverSkills(root);
-  const findings: CuratorFinding[] = [...shadowedSkills(root)];
+  const findings: CuratorFinding[] = [...shadowedSkills(root), ...usageFindings(root, skills, now)];
   // Duplicate bodies: the same playbook under two names.
   const byBody = new Map<string, string[]>();
   for (const skill of skills) {
@@ -425,6 +619,92 @@ function curatorDbFile(root: string): string { return join(resolve(root), ".sam"
 // with neither file creates nothing. The P9 backup snapshots
 // every .sam/*.db generically, so the migrated store is carried
 // with no backup change.
+// Failure visibility (gap found 2026-11-15, hourly run
+// 23:04 EST): the skill curator store holds the
+// curator's findings state - lastRun, the changed-set
+// hash, and the findings themselves - and every touch
+// opened it raw. curatorFindings rides status.ts (the
+// dashboard status payload and the CLI overview) and
+// the CLI skills curator-findings verb; runSkillCurator
+// rides every heartbeat consolidation tick, the CLI
+// curator verb, and the sam-curator script job. A dead
+// skill-curator.db threw into whichever catch wrapped
+// the call with the seam unnamed (consolidation's own
+// catch ledgers consolidate-failed:curator, a different
+// seam - the sub-step, not the store - so the class was
+// countable on that one path only), and no
+// skill-curator-store-failed kind existed, so direct
+// status and CLI reads died uncounted, and any reader
+// folding a dead store as "no findings" would hide
+// standing findings dressed as a clean library - or,
+// inside runSkillCurator, reset the prior hash every
+// tick so a standing finding set re-ledgers every 15
+// minutes, the exact nagging the hash exists to
+// prevent. Now the store's touches own their failure
+// (the skill-authors precedent): a failed touch
+// ledgers ONE skill-curator-store-failed line (phase
+// read for readCuratorState, write for runSkillCurator's
+// persist; actor sam; the verbatim reason collapsed and
+// capped; never any finding record - details and
+// suggested patches quote skill descriptions, the
+// install's data, not failure data), tags the error,
+// and rethrows exactly, so every caller's handling is
+// unchanged (consolidation still ledgers its own
+// sub-step line when a tick hits the dead store - one
+// line at each seam, each exactly once) and reads
+// still fail closed. A touch already ledgered by an
+// inner door keeps its one line and gains no second
+// (runSkillCurator's prior-state read rides
+// readCuratorState). An absent store still reads as
+// no state with no line and creates nothing, and torn
+// row payloads still parse forgiving - only the store
+// touch is guarded.
+export type SkillCuratorStorePhase = "read" | "write";
+
+export function skillCuratorStoreFailureSummary(phase: SkillCuratorStorePhase, reason: string): string {
+  const clean = reason.replace(/\s+/g, " ").trim() || "unknown error";
+  return ("Skill curator store " + phase + " failed: " + clean).slice(0, 200);
+}
+
+/**
+ * The reason a skill-curator-store-failed line carries (census sprint
+ * 2026-11-17): recordSkillCuratorStoreFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function skillCuratorStoreFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
+export function recordSkillCuratorStoreFailure(root: string, phase: SkillCuratorStorePhase, error: unknown): void {
+  const reason = skillCuratorStoreFailureReason(error);
+  recordActivity(root, "sam", "skill-curator-store-failed", skillCuratorStoreFailureSummary(phase, reason));
+}
+
+function tagSkillCuratorStoreLedgered(error: unknown): void {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    (error as { skillCuratorStoreLedgered?: boolean }).skillCuratorStoreLedgered = true;
+  }
+}
+
+export function isSkillCuratorStoreLedgered(error: unknown): boolean {
+  return error !== null && (typeof error === "object" || typeof error === "function")
+    && (error as { skillCuratorStoreLedgered?: boolean }).skillCuratorStoreLedgered === true;
+}
+
+function failSkillCuratorStore(root: string, phase: SkillCuratorStorePhase, error: unknown): never {
+  if (!isSkillCuratorStoreLedgered(error)) recordSkillCuratorStoreFailure(root, phase, error);
+  tagSkillCuratorStoreLedgered(error);
+  throw error;
+}
+
+function openCuratorGuarded(root: string, phase: SkillCuratorStorePhase): Database.Database {
+  try { return openCuratorStore(root); }
+  catch (error) { failSkillCuratorStore(root, phase, error); }
+}
 function openCuratorStore(root: string): Database.Database {
   const dir = join(resolve(root), ".sam");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -466,11 +746,12 @@ function curatorStoreExists(root: string): boolean {
 // install with no store at all creates nothing.
 export function readCuratorState(root: string): CuratorState | null {
   if (!curatorStoreExists(root)) return null;
-  const db = openCuratorStore(root);
+  const db = openCuratorGuarded(root, "read");
   try {
     const row = db.prepare("SELECT data FROM skill_curator WHERE id = 1").get() as { data: string } | undefined;
     return row ? rowToCuratorState(row.data) : null;
-  } finally { db.close(); }
+  } catch (error) { failSkillCuratorStore(root, "read", error); }
+  finally { db.close(); }
 }
 export function curatorFindings(root: string): CuratorFinding[] {
   return readCuratorState(root)?.findings ?? [];
@@ -485,12 +766,161 @@ export function runSkillCurator(root: string): { findings: CuratorFinding[]; cha
   const priorHash = readCuratorState(root)?.hash ?? "";
   const changed = hash !== priorHash;
   const state: CuratorState = { lastRun: new Date().toISOString(), hash, findings };
-  const db = openCuratorStore(root);
+  const db = openCuratorGuarded(root, "write");
   try {
     db.prepare("INSERT INTO skill_curator (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data").run(JSON.stringify(state));
-  } finally { db.close(); }
+  } catch (error) { failSkillCuratorStore(root, "write", error); }
+  finally { db.close(); }
   if (changed && findings.length) {
-    recordActivity(root, "sam", "skill-curator", "Skill curator flagged " + findings.length + " issue(s): " + findings.map(f => f.kind + " (" + f.skills.join(", ") + ")").join("; ").slice(0, 300));
+    recordActivity(root, "sam", "skill-curator", skillCuratorLedgerSummary(findings));
   }
   return { findings, changed };
+}
+
+// --- Authoring history fold (the measured-proof series,
+// 2026-11-21): the authoring lifecycle's four ledger classes
+// (skill-gated, skill-authored, skill-patched, skill-curator)
+// fold to counts. The current-state surfaces forget the arc -
+// authoredSkills reads only the provenance store, so a skill
+// authored, patched, and later removed leaves no count, and
+// curatorFindings reads only the last pass's finding set, so
+// a finding that appeared and cleared leaves no trace. The
+// parsers validate each line's fixed shape only (the gated
+// draft/patch flag and the written version are the fixed
+// vocabulary, the skill name against this module's own
+// SKILL_NAME_RE, the curator's finding kinds against the
+// fixed seven-class vocabulary; the name and description
+// slices are free text the parser checks for presence and
+// never surfaces), so a line whose shape drifted counts as
+// unparseable rather than surfacing as free text. Two
+// slices bound the curator line (the writer caps the
+// findings body at 300 chars, the ledger caps the whole
+// summary at 300), so a stored line can end mid-entry or
+// mid-kind-token: a tail fragment the slices can produce is
+// never a parse failure, its kind counts when the kind
+// token is complete, and the header's declared count stays
+// the findings total of record. This
+// family has no failure class of its own (its store failures
+// ride the store-failure fold), so the verdict is attention
+// only when a line is unparseable. A pure read: it creates
+// nothing, gates nothing, writes nothing, and runs no
+// curator pass - the seams themselves are untouched beyond
+// riding their ONE writers above.
+export const CURATOR_FINDING_KINDS: CuratorFindingKind[] = ["duplicate-content", "duplicate-description", "shadowed", "orphaned-provenance", "unmatchable-description", "unused-skill", "stale-skill"];
+
+export function parseSkillGatedSummary(summary: string): { patch: boolean; name: string } | null {
+  const m = /^Skill (draft|patch) routed to owner approval: (\S+) - (.+)$/.exec(summary);
+  if (!m || !SKILL_NAME_RE.test(m[2]) || !m[3].trim()) return null;
+  return { patch: m[1] === "patch", name: m[2] };
+}
+export function parseSkillAuthoredSummary(summary: string): { name: string; version: number } | null {
+  const m = /^Authored skill (\S+) \(v(\d+)\): (.+)$/.exec(summary);
+  if (!m || !SKILL_NAME_RE.test(m[1]) || !m[3].trim()) return null;
+  return { name: m[1], version: Number(m[2]) };
+}
+export function parseSkillPatchedSummary(summary: string): { name: string; version: number } | null {
+  const m = /^Patched skill (\S+) \(v(\d+)\): (.+)$/.exec(summary);
+  if (!m || !SKILL_NAME_RE.test(m[1]) || !m[3].trim()) return null;
+  return { name: m[1], version: Number(m[2]) };
+}
+export function parseSkillCuratorSummary(summary: string): { declared: number; kinds: Partial<Record<CuratorFindingKind, number>> } | null {
+  const m = /^Skill curator flagged (\d+) issue\(s\): (.+)$/.exec(summary);
+  if (!m) return null;
+  const declared = Number(m[1]);
+  if (!Number.isInteger(declared) || declared < 1) return null;
+  const entries = m[2].split("; ");
+  if (entries.length > declared) return null;
+  const kinds: Partial<Record<CuratorFindingKind, number>> = {};
+  const countKind = (kind: CuratorFindingKind): void => { kinds[kind] = (kinds[kind] ?? 0) + 1; };
+  for (let i = 0; i < entries.length; i += 1) {
+    const isLast = i === entries.length - 1;
+    // Two slices bound this line: the writer caps the findings
+    // body at 300 chars and the ledger caps the whole summary
+    // at 300, so a stored line can end mid-entry or even
+    // mid-kind-token. A cut landing between the separator's
+    // ";" and its " " leaves the semicolon on the last entry.
+    const entry = isLast && entries[i].endsWith(";") ? entries[i].slice(0, -1) : entries[i];
+    const complete = /^([a-z-]+) \((.+)\)$/.exec(entry);
+    if (complete && (CURATOR_FINDING_KINDS as string[]).includes(complete[1]) && complete[2].trim()) {
+      countKind(complete[1] as CuratorFindingKind);
+      continue;
+    }
+    if (!isLast) return null;
+    // The tail fragment: a complete kind token (with or
+    // without its skills list started) counts its kind; a
+    // partial kind token that is a prefix of a known kind,
+    // or an empty fragment, counts nothing. Anything else
+    // is a shape the two slices cannot produce.
+    const started = /^([a-z-]+) \(/.exec(entry);
+    if (started && (CURATOR_FINDING_KINDS as string[]).includes(started[1])) { countKind(started[1] as CuratorFindingKind); continue; }
+    if ((CURATOR_FINDING_KINDS as string[]).includes(entry)) { countKind(entry as CuratorFindingKind); continue; }
+    if (entry === "" || CURATOR_FINDING_KINDS.some(k => k.startsWith(entry))) continue;
+    return null;
+  }
+  // The header's declared count is the findings total of
+  // record; per-kind counts are floors, because a slice can
+  // drop whole trailing entries the parser never sees.
+  const counted = Object.values(kinds).reduce((a, b) => a + b, 0);
+  if (counted > declared) return null;
+  return { declared, kinds };
+}
+export function skillAuthorHistoryScorecardText(root: string): string {
+  const gatedLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "skill-gated" });
+  const authoredLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "skill-authored" });
+  const patchedLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "skill-patched" });
+  const curatorLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "skill-curator" });
+  let gated = 0;
+  let gatedDrafts = 0;
+  let gatedPatches = 0;
+  let authored = 0;
+  let patched = 0;
+  let curatorPasses = 0;
+  let findingsFlagged = 0;
+  let unparseable = 0;
+  const skillSet = new Set<string>();
+  const kindCounts = new Map<CuratorFindingKind, number>();
+  for (const line of gatedLines) {
+    const parsed = parseSkillGatedSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    gated += 1;
+    if (parsed.patch) gatedPatches += 1; else gatedDrafts += 1;
+    skillSet.add(parsed.name);
+  }
+  for (const line of authoredLines) {
+    const parsed = parseSkillAuthoredSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    authored += 1;
+    skillSet.add(parsed.name);
+  }
+  for (const line of patchedLines) {
+    const parsed = parseSkillPatchedSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    patched += 1;
+    skillSet.add(parsed.name);
+  }
+  for (const line of curatorLines) {
+    const parsed = parseSkillCuratorSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    curatorPasses += 1;
+    findingsFlagged += parsed.declared;
+    for (const kind of CURATOR_FINDING_KINDS) {
+      const n = parsed.kinds[kind] ?? 0;
+      if (n) kindCounts.set(kind, (kindCounts.get(kind) ?? 0) + n);
+    }
+  }
+  const total = gatedLines.length + authoredLines.length + patchedLines.length + curatorLines.length;
+  const parts: string[] = [];
+  parts.push("Skill author history: " + (unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(gated) + " gated");
+  parts.push(String(gatedDrafts) + " drafts");
+  parts.push(String(gatedPatches) + " gated patches");
+  parts.push(String(authored) + " authored");
+  parts.push(String(patched) + " patched");
+  parts.push(String(skillSet.size) + " distinct skills");
+  parts.push(String(curatorPasses) + " curator passes");
+  parts.push(String(findingsFlagged) + " findings flagged");
+  for (const kind of CURATOR_FINDING_KINDS) parts.push(String(kindCounts.get(kind) ?? 0) + " " + kind);
+  parts.push(String(total) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }

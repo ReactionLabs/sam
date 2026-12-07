@@ -2,8 +2,10 @@ import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { recordActivity } from "./activity.js";
+import { dirname, join, resolve } from "node:path";
+import { readActivity, recordActivity } from "./activity.js";
+import { errorReason } from "./error-reason.js";
+import { ChatStore } from "./chats.js";
 
 // Capture guard (Program H, self-knowledge item A - the keystone):
 // a standing owner instruction to keep something out of memory now
@@ -66,6 +68,87 @@ function prefsDbPath(root: string): string {
   return join(resolve(root), ".sam", "preferences.db");
 }
 
+// Failure visibility (gap found 2026-11-15, hourly run
+// 04:04 EST): CaptureGuardStore rides the same
+// preferences.db file as PreferenceStore under its own
+// class and table, so the preference-store guard does not
+// name it. Every touch opened the file raw: the
+// constructor's open (schema creation), add (the CLI
+// suppress door plus both capture seams), list / activeFor
+// (the episode and compaction flushes consult the active
+// list on every consolidation), revoke (the CLI door), and
+// the direct-DB backstop findSuppressionHitInDb, which
+// MemoryStore.add consults on every memory write. A dead
+// store threw with the seam unnamed - and the capture seams
+// swallow throws by design, so a dead guard would stop
+// recording new do-not-store instructions with nothing
+// counted, while any reader folding a dead store as "no
+// suppressions" would silently unbind the owner's standing
+// instruction dressed as an empty list. Now the touches
+// own their failure (the preferences / chats precedent,
+// adapted to this class): a failed touch ledgers ONE
+// capture-guard-failed line (the constructor's open at
+// phase write, because the open performs the schema
+// writes; list / activeFor and the backstop door at phase
+// read; add / revoke at phase write; actor sam; the
+// verbatim reason collapsed and capped; never any
+// suppression record - needles are the owner's secret
+// words, not failure data), tags the error, and rethrows
+// exactly, so every caller's handling is unchanged and
+// reads still fail closed. A touch already ledgered by an
+// inner door keeps its one line and gains no second.
+// Validation errors (Invalid profile, Invalid suppression
+// phrase) are not store failures and ledger nothing. The
+// backstop door's absent-file and no-table-yet shapes
+// still read as no suppressions, creating nothing.
+export type CaptureGuardPhase = "read" | "write";
+
+export function captureGuardFailureSummary(phase: CaptureGuardPhase, reason: string): string {
+  const clean = reason.replace(/\s+/g, " ").trim() || "unknown error";
+  return ("Capture guard store " + phase + " failed: " + clean).slice(0, 200);
+}
+
+/**
+ * The reason a capture-guard-failed line carries (census sprint
+ * 2026-11-17): recordCaptureGuardFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function captureGuardFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
+export function recordCaptureGuardFailure(root: string, phase: CaptureGuardPhase, error: unknown): void {
+  const reason = captureGuardFailureReason(error);
+  recordActivity(root, "sam", "capture-guard-failed", captureGuardFailureSummary(phase, reason));
+}
+
+function tagCaptureGuardLedgered(error: unknown): void {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    (error as { captureGuardLedgered?: boolean }).captureGuardLedgered = true;
+  }
+}
+
+export function isCaptureGuardLedgered(error: unknown): boolean {
+  return error !== null && (typeof error === "object" || typeof error === "function")
+    && (error as { captureGuardLedgered?: boolean }).captureGuardLedgered === true;
+}
+
+const CAPTURE_GUARD_VALIDATION = [/^Invalid profile$/, /^Invalid suppression phrase/];
+
+function isCaptureGuardValidation(error: unknown): boolean {
+  return error instanceof Error && CAPTURE_GUARD_VALIDATION.some(re => re.test(error.message));
+}
+
+function failCaptureGuard(root: string, phase: CaptureGuardPhase, error: unknown): never {
+  if (!isCaptureGuardLedgered(error) && !isCaptureGuardValidation(error)) recordCaptureGuardFailure(root, phase, error);
+  if (!isCaptureGuardValidation(error)) tagCaptureGuardLedgered(error);
+  throw error;
+}
+
 /** Normalize free text to a word stream: lowercase, punctuation
  *  becomes spacing, whitespace collapsed. Needles and content are
  *  compared in this space so case, quoting, and punctuation never
@@ -98,18 +181,31 @@ export function needleMatches(needle: string, content: string): boolean {
 
 export class CaptureGuardStore {
   private db: Database.Database;
+  private root: string;
   constructor(root: string) {
-    const dir = join(resolve(root), ".sam");
-    mkdirSync(dir, { recursive: true });
-    this.db = openDatabase(join(dir, "preferences.db"));
-    this.db.exec(`CREATE TABLE IF NOT EXISTS capture_suppressions (
+    this.root = resolve(root);
+    let db: Database.Database | undefined;
+    try {
+      const dir = join(this.root, ".sam");
+      mkdirSync(dir, { recursive: true });
+      db = openDatabase(join(dir, "preferences.db"));
+      db.exec(`CREATE TABLE IF NOT EXISTS capture_suppressions (
       id TEXT PRIMARY KEY, profile TEXT NOT NULL, needle TEXT NOT NULL,
       needle_key TEXT NOT NULL, source TEXT NOT NULL,
       status TEXT NOT NULL CHECK(status IN ('active','revoked')),
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS capture_suppressions_by_profile ON capture_suppressions(profile, status);`);
+    } catch (error) { try { db?.close(); } catch { /* the open already failed */ } failCaptureGuard(this.root, "write", error); }
+    this.db = db!;
+  }
+  private touch<T>(phase: CaptureGuardPhase, fn: () => T): T {
+    try { return fn(); }
+    catch (error) { failCaptureGuard(this.root, phase, error); }
   }
   add(profile: string, needle: string, source: string): { record: CaptureSuppression; created: boolean } {
+    return this.touch("write", () => this.addInner(profile, needle, source));
+  }
+  private addInner(profile: string, needle: string, source: string): { record: CaptureSuppression; created: boolean } {
     if (!validProfile(profile)) throw new Error("Invalid profile");
     const clean = needle.trim().replace(/\s+/g, " ");
     if (clean.length < 3 || clean.length > 200) throw new Error("Invalid suppression phrase (3 to 200 characters)");
@@ -125,15 +221,18 @@ export class CaptureGuardStore {
     return { record, created: true };
   }
   list(profile?: string, includeRevoked = false): CaptureSuppression[] {
+    return this.touch("read", () => {
     const statusSql = includeRevoked ? "" : " AND status = 'active'";
     return (profile
       ? this.db.prepare("SELECT id, profile, needle, source, status, created_at, updated_at FROM capture_suppressions WHERE profile = ?" + statusSql + " ORDER BY created_at").all(profile)
       : this.db.prepare("SELECT id, profile, needle, source, status, created_at, updated_at FROM capture_suppressions WHERE 1 = 1" + statusSql + " ORDER BY created_at").all()) as CaptureSuppression[];
+    });
   }
   activeFor(profile: string): CaptureSuppression[] { return this.list(profile); }
   revoke(id: string): boolean {
-    return this.db.prepare("UPDATE capture_suppressions SET status = 'revoked', updated_at = ? WHERE id = ? AND status = 'active'")
-      .run(new Date().toISOString(), id).changes === 1;
+    return this.touch("write", () =>
+      this.db.prepare("UPDATE capture_suppressions SET status = 'revoked', updated_at = ? WHERE id = ? AND status = 'active'")
+        .run(new Date().toISOString(), id).changes === 1);
   }
   close(): void { this.db.close(); }
 }
@@ -167,8 +266,16 @@ export class MemorySuppressedError extends Error {
  *  a fresh install has issued none. */
 export function findSuppressionHitInDb(dbPath: string, profiles: string[] | null, content: string): CaptureSuppression | null {
   if (!existsSync(dbPath)) return null;
-  const db = openDatabase(dbPath);
+  // The install root rides two levels up from the db path
+  // (<root>/.sam/preferences.db), so a dead backstop read
+  // ledgers its capture-guard-failed line in the install's
+  // own ledger and rethrows exactly; the absent-file shape
+  // above and the no-table-yet shape below still read as
+  // no suppressions and ledger nothing.
+  const root = resolve(join(dirname(dbPath), ".."));
+  let db: Database.Database | undefined;
   try {
+    db = openDatabase(dbPath);
     const has = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'capture_suppressions'").get();
     if (!has) return null;
     const rows = (profiles && profiles.length
@@ -176,7 +283,11 @@ export function findSuppressionHitInDb(dbPath: string, profiles: string[] | null
       : db.prepare("SELECT id, profile, needle, source, status, created_at, updated_at FROM capture_suppressions WHERE status = 'active'").all()) as CaptureSuppression[];
     for (const row of rows) if (needleMatches(row.needle, content)) return row;
     return null;
-  } finally { db.close(); }
+  } catch (error) {
+    failCaptureGuard(root, "read", error);
+    throw error; // unreachable: failCaptureGuard always throws; this satisfies the compiler's end-of-function check
+  }
+  finally { try { db?.close(); } catch { /* a dead handle needs no close */ } }
 }
 
 /** The profiles a memory scope answers to for suppression
@@ -205,6 +316,163 @@ export function findSuppressionHit(root: string, profile: string, content: strin
  *  backlog the owner may purge; nothing is auto-deleted. The
  *  count read is best-effort (a dead memory store never blocks
  *  recording the owner's instruction). */
+function normalizeSuppressionProfileName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+// The ONE source carrying the profile refusal for the
+// suppression doors: a suppression binds by profile name, and
+// matching only ever consults "sam" and real profile scopes,
+// so a suppression recorded under a name that is no profile
+// can never match anything - the owner's standing do-not-store
+// instruction would silently protect nothing. The CLI
+// suppress door throws this text before recording anything.
+// addSuppression itself stays permissive by design (a profile
+// removed after a suppression names it keeps its stored
+// record, and captureSuppressionsFromText names its profile
+// by construction from the speaking chat), so it is NOT gated
+// here. Each door's blocker names its own surface in the
+// refusal; the registry and the fold correction are the same
+// for all of them. Null means the profile can be named.
+function suppressionProfileRefusal(root: string, profile: string, where: string): string | null {
+  const db = new ChatStore(root);
+  let names: string[];
+  try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+  if (names.includes(profile)) return null;
+  const target = normalizeSuppressionProfileName(profile ?? "");
+  const matches = target ? names.filter(n => normalizeSuppressionProfileName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown profile \"" + profile + "\" in " + where + ". Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+export function suppressionProfileBlocker(root: string, profile: string): string | null {
+  return suppressionProfileRefusal(root, profile, "suppression detail");
+}
+
+/** The ONE source for why a suppressions list cannot be
+ *  read for this profile: the name is not in the profile
+ *  registry (the same registry suppressionProfileBlocker
+ *  reads - "sam", the implicit core profile, plus every
+ *  registered agent), so no suppression was ever recorded
+ *  under it through a gated door, yet the raw filter's
+ *  honest answer was an EMPTY list for a shape-valid
+ *  phantom and for every folded form - byte-identical to
+ *  a registered profile that genuinely holds no
+ *  suppressions - at the door the owner uses to audit
+ *  which standing do-not-store instructions bind which
+ *  profile (live proof 2026-12-01: the live store holds
+ *  suppressions under sam and dip; --profile nosuchprofile,
+ *  SAM, and "Second Shift" all printed [] exit 0, exactly
+ *  like the exact registered second-shift and trading,
+ *  while exact sam listed its record). The store's writer
+ *  set IS the profile registry: the CLI suppress door
+ *  rides suppressionProfileBlocker, captureSuppressionsFromText
+ *  names its profile by construction from the speaking
+ *  chat, and profiles are never deleted (no agent-removal
+ *  path exists), so no stored suppression's profile is
+ *  phantomed out by gating a GIVEN filter - and the
+ *  unfiltered list, which names no profile, still shows
+ *  every record. When exactly one valid profile matches
+ *  the bad name folded for case and separators, the
+ *  refusal names it. Null means the profile can be named.
+ *  CaptureGuardStore.list itself keeps its permissive
+ *  contract for internal callers (activeSuppressions, the
+ *  MemoryStore backstop, and the revoke gate name their
+ *  profile by construction, or not at all) - it is NOT
+ *  gated here. */
+export function suppressionListProfileBlocker(root: string, profile: string): string | null {
+  return suppressionProfileRefusal(root, profile, "suppressions list filter");
+}
+
+/** The CLI memory suppressions door's gated read: a GIVEN
+ *  --profile resolves through suppressionListProfileBlocker
+ *  FIRST and only a resolved name is listed, so its empty
+ *  list then truly means that profile holds no
+ *  suppressions; no --profile still reads the standing
+ *  unfiltered list, unchanged. The resolution runs BEFORE
+ *  the CaptureGuardStore opens on purpose: that
+ *  constructor creates preferences.db, so a refused list
+ *  reads no suppression and creates no guard store. */
+export function findSuppressionsForList(root: string, profile: string | undefined, includeRevoked: boolean): CaptureSuppression[] {
+  if (profile !== undefined) {
+    const blocker = suppressionListProfileBlocker(root, profile);
+    if (blocker) throw new Error(blocker);
+  }
+  const guard = new CaptureGuardStore(root);
+  try { return guard.list(profile, includeRevoked); } finally { guard.close(); }
+}
+
+function normalizeSuppressionId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+function describeSuppression(s: CaptureSuppression): string {
+  return s.id + " (profile " + s.profile + ", source " + s.source + ", status " + s.status + ")";
+}
+
+/** The suppression gate for the memory unsuppress door
+ *  (refusal-class sweep, 2026-11-28): every registry's
+ *  remove and revoke door now reads its registry through a
+ *  fold-corrected ONE source, but CLI `memory unsuppress
+ *  <id>` rode CaptureGuardStore.revoke alone, so an
+ *  unknown id - or a real id typed folded (upper-case, or
+ *  without its hyphens, the two ways a UUID gets copied
+ *  out of a `memory suppressions` list) - silently
+ *  returned {revoked:false}, naming nothing, at the door
+ *  that lifts a standing do-not-store instruction: an
+ *  unsuppress the owner believes landed leaves the
+ *  suppression in force (memory SAM is asked to capture
+ *  stays refused), and one that never existed reads
+ *  exactly the same; an already-revoked id read the same
+ *  false again, so revoked-now, revoked-before, and
+ *  never-existed were indistinguishable at the door.
+ *  Suppressions carry no human name: the id IS the key,
+ *  so the registry this door names is the suppressions
+ *  themselves, each described ONLY by id, profile,
+ *  source, and status - a suppression's NEEDLE is the
+ *  owner's secret words and never enters a refusal, this
+ *  module's own discipline (the suppressions LIST door
+ *  shows the needle because it is the operator's own
+ *  listing; a refusal is a different surface).
+ *  suppressionRevokeBlocker is now the ONE source over
+ *  the capture suppressions registry alone for this door
+ *  (an exact active id reads no blocker; an exact
+ *  already-revoked id refuses naming that state; anything
+ *  else refuses with the value echoed, the suppressions
+ *  named as the registry, and a fold correction when
+ *  exactly one suppression id matches folded for case
+ *  and separators via normalizeSuppressionId);
+ *  findSuppression resolves an active exact id or throws
+ *  it, and the CLI unsuppress door resolves through
+ *  findSuppression before anything is revoked.
+ *  CaptureGuardStore.revoke keeps its boolean contract
+ *  for internal callers - the store seam stays
+ *  permissive by design. */
+export function suppressionRevokeBlocker(root: string, id: string): string | null {
+  const store = new CaptureGuardStore(root);
+  let items: CaptureSuppression[];
+  try { items = store.list(undefined, true); } finally { store.close(); }
+  const exact = items.find(s => s.id === id);
+  if (exact && exact.status !== "revoked") return null;
+  const registry = items.length ? items.map(describeSuppression).join(", ") : "none recorded";
+  if (exact) return "Capture suppression \"" + id + "\" is already revoked. Capture suppressions: " + registry;
+  const target = normalizeSuppressionId(id ?? "");
+  const matches = target ? items.filter(s => normalizeSuppressionId(s.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Capture suppression not found: \"" + id + "\". Capture suppressions: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+
+export function findSuppression(root: string, id: string): CaptureSuppression {
+  const blocker = suppressionRevokeBlocker(root, id);
+  if (blocker) throw new Error(blocker);
+  const store = new CaptureGuardStore(root);
+  try {
+    const found = store.list(undefined, true).find(s => s.id === id);
+    if (!found) throw new Error(suppressionRevokeBlocker(root, id) ?? "Capture suppression not found: \"" + id + "\"");
+    return found;
+  } finally { store.close(); }
+}
+
 export function addSuppression(root: string, input: { profile: string; needle: string; source: string; existingMatches?: number }): { record: CaptureSuppression; created: boolean } {
   const store = new CaptureGuardStore(root);
   let result: { record: CaptureSuppression; created: boolean };
@@ -212,11 +480,159 @@ export function addSuppression(root: string, input: { profile: string; needle: s
   if (result.created) {
     const backlog = typeof input.existingMatches === "number" ? input.existingMatches : countExistingMatches(root, input.profile, result.record.needle);
     recordActivity(root, input.profile, "memory-suppression",
-      "Capture suppression recorded for profile " + input.profile + ": needle sha256 " + needleFingerprint(result.record.needle) +
-      " (suppression " + result.record.id.slice(0, 8) + ", from " + String(input.source).slice(0, 40) + "); " +
-      String(backlog) + " live memory record(s) already match and await the owner's purge decision");
+      suppressionRecordedLedgerSummary(input.profile, needleFingerprint(result.record.needle), result.record.id.slice(0, 8), String(input.source).slice(0, 40), backlog));
   }
   return result;
+}
+
+/** The ONE writer for the memory-suppression ledger line: a
+ *  newly recorded suppression ledgers exactly this shape, so
+ *  the writer and the scorecard's parser below can never
+ *  drift. The line carries the needle's fingerprint and the
+ *  suppression's 8-char prefix only - never the needle. */
+export function suppressionRecordedLedgerSummary(profile: string, fingerprint: string, suppressionPrefix: string, source: string, backlog: number): string {
+  return "Capture suppression recorded for profile " + profile + ": needle sha256 " + fingerprint +
+    " (suppression " + suppressionPrefix + ", from " + source + "); " +
+    String(backlog) + " live memory record(s) already match and await the owner's purge decision";
+}
+
+/** The ONE writer for the memory-suppressed ledger line: a
+ *  blocked automatic write ledgers exactly this shape, so the
+ *  writer and the scorecard's parser below can never drift.
+ *  The line carries the suppression's 8-char prefix and the
+ *  needle's fingerprint only - never the needle, never the
+ *  content. */
+export function suppressionBlockedLedgerSummary(via: string, actor: string, suppressionPrefix: string, fingerprint: string): string {
+  return "Memory write suppressed via " + via + " for " + actor + ": matched capture suppression " + suppressionPrefix +
+    " (needle sha256 " + fingerprint + "); nothing was stored";
+}
+
+// The suppression scorecard (2026-11-19, the measured-proof
+// series): the capture guard's two ledger classes have folded
+// nowhere, so how many suppressions the owner has standing,
+// how much already-stored memory awaited a purge decision
+// when each was recorded, and how often the guard has
+// actually held a write back (and through which seam) was
+// invisible in aggregate. The verdict is attention ONLY on an
+// unparseable line, else clear: a recorded suppression is the
+// owner's own governance act and a blocked write is the guard
+// holding - the system working, deliberately not a defect
+// (the self-work doctrine). This text folds both classes to
+// counts only, on ONE line: the recorded count, the summed
+// already-matching backlog, the blocked count with counts per
+// fixed via bucket (episodes, compaction, other), the
+// distinct-profile count, and the total. The distinct count
+// rides each recorded line's profile internally and surfaces
+// as a number only: no stamp, no actor, no profile name, no
+// needle, no fingerprint, no suppression id, no source, and
+// no verbatim summary enters the text. A summary matching no
+// fixed shape counts toward the total and the unparseable
+// count only, and is never printed. A pure read: it creates
+// nothing, spends no model call, and suppresses nothing -
+// the ledger and the guard seams are untouched. (Both
+// written lines are short and fixed-shape, far under the
+// ledger's 300-char summary cap, so no capped shape exists
+// for this pair.)
+export function parseSuppressionRecordedSummary(summary: string): { profile: string; backlog: number } | null {
+  const m = /^Capture suppression recorded for profile ([^:]+): needle sha256 [0-9a-f]+ \(suppression [0-9a-f]{8}, from .+\); (\d+) live memory record\(s\) already match and await the owner's purge decision$/.exec(summary);
+  if (!m) return null;
+  return { profile: m[1], backlog: Number(m[2]) };
+}
+export function parseSuppressionBlockedSummary(summary: string): { via: string } | null {
+  const m = /^Memory write suppressed via (\S+) for \S+: matched capture suppression [0-9a-f]{8} \(needle sha256 [0-9a-f]+\); nothing was stored$/.exec(summary);
+  if (!m) return null;
+  return { via: m[1] };
+}
+export function suppressionScorecardText(root: string): string {
+  const recorded = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "memory-suppression" });
+  const blocked = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "memory-suppressed" });
+  const profiles = new Set<string>();
+  let backlog = 0;
+  let recordedParsed = 0;
+  let unparseable = 0;
+  for (const line of recorded) {
+    const parsed = parseSuppressionRecordedSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    recordedParsed += 1;
+    profiles.add(parsed.profile);
+    backlog += parsed.backlog;
+  }
+  let episodes = 0;
+  let compaction = 0;
+  let other = 0;
+  for (const line of blocked) {
+    const parsed = parseSuppressionBlockedSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    if (parsed.via === "episodes") episodes += 1;
+    else if (parsed.via === "compaction") compaction += 1;
+    else other += 1;
+  }
+  const total = recorded.length + blocked.length;
+  const parts: string[] = [];
+  parts.push("Suppressions: " + (unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(recordedParsed) + " recorded");
+  parts.push(String(backlog) + " already-matching records awaiting purge");
+  parts.push(String(episodes + compaction + other) + " writes blocked (episodes " + String(episodes) + ", compaction " + String(compaction) + ", other " + String(other) + ")");
+  parts.push(String(profiles.size) + " distinct profiles");
+  parts.push(String(total) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
+}
+
+// The capture guard failed history scorecard (2026-11-23, the
+// measured-proof series): the capture guard store's touches
+// ledger every failure as a "capture-guard-failed" line
+// through the ONE writer above (captureGuardFailureSummary,
+// fixed shape "Capture guard store <phase> failed: <reason>",
+// capped 200; phases read / write, ridden by
+// recordCaptureGuardFailure from the store's touches, actor
+// sam) - and while the suppression scorecard folds the guard's
+// other two kinds (memory-suppression / memory-suppressed), it
+// never touches this kind, so a dead store - the store that
+// holds the owner's do-not-store instructions - could fail
+// every touch with nothing counting the class in aggregate.
+// Every failure line is by construction a guard touch that did
+// not complete its store work, so the verdict is attention
+// when any failure was ever recorded or any line is
+// unparseable, else clear. This parser is strict: only the two
+// phases the store's touches write parse, and a non-empty
+// reason is required and consumed, never printed - suppression
+// needles are the owner's secret words and never enter the
+// writer's line or this fold. A line from any other kind never
+// parses. A pure read: it creates nothing, updates nothing,
+// and reads no suppression record - the guard seams themselves
+// are untouched.
+export function parseCaptureGuardFailedSummary(summary: string): { phase: CaptureGuardPhase } | null {
+  const m = /^Capture guard store (read|write) failed: ([\s\S]+)$/.exec(summary);
+  if (!m) return null;
+  if (!(m[2] ?? "").trim()) return null;
+  return { phase: m[1] as CaptureGuardPhase };
+}
+
+export function captureGuardFailedHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "capture-guard-failed" });
+  let failed = 0;
+  let unparseable = 0;
+  let read = 0;
+  let write = 0;
+  for (const line of lines) {
+    const parsed = parseCaptureGuardFailedSummary(line.summary);
+    if (parsed) {
+      failed += 1;
+      if (parsed.phase === "read") read += 1;
+      else write += 1;
+      continue;
+    }
+    unparseable += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Capture guard failed history: " + (failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(failed) + " failed");
+  parts.push(String(read) + " read");
+  parts.push(String(write) + " write");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 
 function countExistingMatches(root: string, profile: string, needle: string): number {
@@ -243,8 +659,7 @@ function countExistingMatches(root: string, profile: string, needle: string): nu
  *  self-work: the guard holding is the system working. */
 export function recordSuppressionBlock(root: string, actor: string, via: string, hit: CaptureSuppression): void {
   recordActivity(root, actor, "memory-suppressed",
-    "Memory write suppressed via " + via + " for " + actor + ": matched capture suppression " + hit.id.slice(0, 8) +
-    " (needle sha256 " + needleFingerprint(hit.needle) + "); nothing was stored");
+    suppressionBlockedLedgerSummary(via, actor, hit.id.slice(0, 8), needleFingerprint(hit.needle)));
 }
 
 /** Drop suppressed finds from a preference-extraction result
@@ -314,9 +729,9 @@ export function extractSuppressions(text: string): string[] {
  *  them as suppressions for the profile. Returns the newly
  *  created records (deduped repeats return []). Never throws:
  *  the caller is a turn or a tick, and a guard failure must not
- *  break either - a throw is ledgered once as a
- *  memory-suppression failure through the caller's own failure
- *  line where it has one; here it simply yields []. */
+ *  break either - a store failure is ledgered once as a
+ *  capture-guard-failed line by the store's own touch before
+ *  it reaches this catch; here it simply yields []. */
 export function captureSuppressionsFromText(root: string, profile: string, text: string, source: string): CaptureSuppression[] {
   const created: CaptureSuppression[] = [];
   for (const needle of extractSuppressions(text)) {

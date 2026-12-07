@@ -3,8 +3,10 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync } from "node
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
 import { draftBlockedFor } from "./contacts.js";
+import { errorReason } from "./error-reason.js";
+import { ChatStore } from "./chats.js";
 
 // Outbound drafts (P12): SAM writes on the owner's behalf, but a draft is
 // where its power stops. A draft is a record in SAM's own store - there is
@@ -73,15 +75,132 @@ function rowToDraft(data: string): Draft | null {
 function storeExists(root: string): boolean {
   return existsSync(draftsDbFile(root)) || existsSync(draftsPath(root));
 }
+// Failure visibility (gap found 2026-11-14, hourly run
+// 16:04 EST): the draft store is SAM's outbound drafting
+// surface (P12: stored text the owner copies out and sends
+// with their own hand; there is deliberately no send
+// function), and every touch opened it raw. listDrafts
+// rides the dashboard status build and the CLI drafts
+// views; getDraft rides the CLI show view; createDraft is
+// the CLI create path and the ONE gate's draft executor;
+// updateDraft / removeDraft are the update and discard
+// doors. A dead drafts.db threw into whichever catch
+// happened to wrap the call with the seam unnamed, and no
+// draft-failed kind existed, so the class was uncountable.
+// Now the store's touches own their failure (the contacts /
+// pairing precedent): a failed touch ledgers ONE
+// draft-failed line (phase read for listDrafts / getDraft,
+// write for createDraft / updateDraft / removeDraft; actor
+// sam; the verbatim reason collapsed and capped; never any
+// draft record - a draft's recipient, subject, and body are
+// the owner's outbound words, not failure data), tags the
+// error, and rethrows exactly, so every caller's handling
+// is unchanged and reads still fail closed (never folded
+// as no drafts, which would hide drafts the owner still
+// means to send). Validation errors (bad recipient /
+// channel / subject / body / actor) and the noDraft
+// refusal are not store failures and ledger nothing, and a
+// contact-tagged error from createDraft's block check
+// rethrows with no draft line - that touch already
+// ledgered its one contact-failed line at its own seam.
+// An absent store still reads as no drafts with no line
+// and creates nothing, and torn row payloads still parse
+// forgiving - only the store touch is guarded.
+export type DraftPhase = "read" | "write";
+
+export function draftFailureSummary(phase: DraftPhase, reason: string): string {
+  const clean = reason.replace(/\s+/g, " ").trim() || "unknown error";
+  return ("Draft " + phase + " failed: " + clean).slice(0, 200);
+}
+
+/**
+ * The reason a draft-failed line carries (census sprint
+ * 2026-11-17): recordDraftFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function draftFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
+export function recordDraftFailure(root: string, phase: DraftPhase, error: unknown): void {
+  const reason = draftFailureReason(error);
+  recordActivity(root, "sam", "draft-failed", draftFailureSummary(phase, reason));
+}
+
+// The draft failed history scorecard (2026-11-23, the
+// measured-proof series): the draft store ledgers every failed
+// store touch as a "draft-failed" line through the ONE writer
+// above (draftFailureSummary, one fixed shape: "Draft <phase>
+// failed: <reason>", phases read / write, ledger actor sam
+// always) - but the class was never folded, so how often the
+// outbound drafting surface itself died was invisible in
+// aggregate. The parser learns only the writer's fixed shape:
+// one of the two phases and a non-empty reason, the reason
+// consumed and never printed. A line from any other kind never
+// parses. The fold is counts only: no stamp, no phase name
+// beyond the fixed per-phase counts, no reason, no verbatim
+// summary, and no draft content (a draft's recipient, subject,
+// and body are the owner's outbound words, never failure data).
+export function parseDraftFailedSummary(summary: string): { phase: DraftPhase } | null {
+  const m = /^Draft (read|write) failed: ([\s\S]+)$/.exec(summary);
+  if (!m) return null;
+  const reason = m[2] ?? "";
+  if (!reason.trim()) return null;
+  return { phase: m[1] as DraftPhase };
+}
+
+export function draftFailedHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "draft-failed" });
+  let failed = 0;
+  let read = 0;
+  let write = 0;
+  let unparseable = 0;
+  for (const line of lines) {
+    const parsed = parseDraftFailedSummary(line.summary);
+    if (parsed) { failed += 1; if (parsed.phase === "read") read += 1; else write += 1; continue; }
+    unparseable += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Draft failed history: " + (failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(failed) + " failed");
+  parts.push(String(read) + " read");
+  parts.push(String(write) + " write");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
+}
+
+function tagDraftLedgered(error: unknown): void {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    (error as { draftLedgered?: boolean }).draftLedgered = true;
+  }
+}
+
+export function isDraftLedgered(error: unknown): boolean {
+  return error !== null && (typeof error === "object" || typeof error === "function")
+    && (error as { draftLedgered?: boolean }).draftLedgered === true;
+}
+
+function failDraft(root: string, phase: DraftPhase, error: unknown): never {
+  if (!isDraftLedgered(error)) recordDraftFailure(root, phase, error);
+  tagDraftLedgered(error);
+  throw error;
+}
 export function listDrafts(root: string): Draft[] {
   if (!storeExists(root)) return [];
-  const db = openDraftsStore(root);
+  let db: Database.Database;
+  try { db = openDraftsStore(root); } catch (error) { failDraft(root, "read", error); }
   try {
-    const rows = db.prepare("SELECT data FROM drafts ORDER BY rowid").all() as Array<{ data: string }>;
+    const rows = db!.prepare("SELECT data FROM drafts ORDER BY rowid").all() as Array<{ data: string }>;
     const items: Draft[] = [];
     for (const row of rows) { const draft = rowToDraft(row.data); if (draft) items.push(draft); }
     return items;
-  } finally { db.close(); }
+  } catch (error) { failDraft(root, "read", error); }
+  finally { db!.close(); }
 }
 function findDraftRow(root: string, id: string): Draft | null {
   if (!storeExists(root)) return null;
@@ -98,23 +217,113 @@ function findDraftRow(root: string, id: string): Draft | null {
 // install with no store at all creates nothing.
 export function updateDraft(root: string, id: string, patch: Partial<Draft>): Draft | null {
   if (!id || !storeExists(root)) return null;
-  const current = findDraftRow(root, id);
-  if (!current) return null;
-  const next: Draft = { ...current, ...patch, id: current.id, status: "draft" };
-  const db = openDraftsStore(root);
-  try { db.prepare("UPDATE drafts SET data = ? WHERE id = ?").run(JSON.stringify(next), current.id); }
-  finally { db.close(); }
-  return next;
+  try {
+    const current = findDraftRow(root, id);
+    if (!current) return null;
+    const next: Draft = { ...current, ...patch, id: current.id, status: "draft" };
+    const db = openDraftsStore(root);
+    try { db.prepare("UPDATE drafts SET data = ? WHERE id = ?").run(JSON.stringify(next), current.id); }
+    finally { db.close(); }
+    return next;
+  } catch (error) { failDraft(root, "write", error); }
+}
+// The ONE source for the draft store's SHAPE rules, measured
+// exactly as createDraft measures them (recipient trimmed,
+// channel trimmed and lowercased against the five, subject
+// trimmed, body trimmed). createDraft throws this text at
+// write time; the proposal gate's validateDraftDetail throws
+// the identical text at proposal time, so a draft detail that
+// breaks a shape rule never becomes a card that can only fail
+// on approval. The no-drafts contact fence is deliberately
+// NOT here: a contact can be marked between proposal and
+// approval, and that refusal stays an execution-time landing
+// (drafts.test.ts pins it).
+function foldDraftChannelName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+/** The ONE source for why a draft channel name cannot be
+ *  used: the name is not one of the five channels in this
+ *  module's CHANNELS registry, so a draft filed under it
+ *  would land in no channel bucket the scorecard, the
+ *  dashboard, or the owner ever reads. An absent channel
+ *  reads no blocker (createDraft's "message" default), and
+ *  an exact channel - measured trimmed and lowercased,
+ *  exactly as draftShapeBlocker measures it - reads none
+ *  either. Anything else is refused with the five channels
+ *  named and, when exactly one channel matches the bad
+ *  name folded for case and separators ("e-mail",
+ *  "e mail" -> "email"), that channel named as the
+ *  correction. draftShapeBlocker returns this text for its
+ *  channel field, so the CLI `drafts create` door,
+ *  createDraft at write time, and the ONE gate's
+ *  validateDraftDetail at proposal time all refuse in the
+ *  ONE source's words before anything is created or
+ *  proposed. The "Invalid draft channel" prefix is kept:
+ *  its readers match on it. CHANNELS itself and
+ *  parseDraftSummary stay permissive by design - the
+ *  scorecard's bucket parser reads stored ledger text raw
+ *  and never refuses a person. */
+export function draftChannelBlocker(channel: unknown): string | null {
+  if (channel === undefined || channel === null) return null;
+  const measured = typeof channel === "string" ? channel.trim().toLowerCase() : "";
+  if (CHANNELS.includes(measured)) return null;
+  const target = typeof channel === "string" ? foldDraftChannelName(channel) : "";
+  const matches = target ? CHANNELS.filter(c => foldDraftChannelName(c) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Invalid draft channel \"" + String(channel) + "\". Channels: " + CHANNELS.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+export function draftShapeBlocker(input: { to?: unknown; channel?: unknown; subject?: unknown; body?: unknown }): string | null {
+  const to = typeof input.to === "string" ? input.to.trim() : "";
+  if (!to || to.length > 120) return "Invalid draft recipient";
+  const channelBlocker = draftChannelBlocker(input.channel);
+  if (channelBlocker) return channelBlocker;
+  if (input.subject !== undefined && input.subject !== null) {
+    if (typeof input.subject !== "string" || input.subject.trim().length > 200) return "Invalid draft subject";
+  }
+  const body = typeof input.body === "string" ? input.body.trim() : "";
+  if (!body || body.length > 8000) return "Invalid draft body";
+  return null;
+}
+function normalizeDraftProfileName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+/** The ONE source for why a draft cannot be created for
+ *  this actor profile: the name is not in the profile registry
+ *  ("sam", the implicit core profile, plus every registered
+ *  agent), so a draft bound to it would be accounted to no one -
+ *  the record sits in the store under an actor that is no
+ *  profile, its ledger line carries that same phantom actor,
+ *  and no profile's surface ever accounts for it as its own
+ *  work. The terminal creation door (CLI `drafts create
+ *  --actor`) rides this source and refuses before creating
+ *  anything. When exactly one valid profile matches the bad
+ *  name folded for case and separators, the refusal names it
+ *  ("Second Shift" -> "second-shift"). Null means the profile
+ *  can be named. createDraft itself stays permissive by
+ *  design: a profile removed after a draft names it leaves the
+ *  record with its stored actor, and the ONE gate's approved
+ *  draft execution names its actor by construction (the
+ *  proposing chat's own profile) and is not gated here, so
+ *  createDraft is NOT gated. The proposal gate's
+ *  validateDraftDetail cannot gate this field either: the
+ *  draft detail carries no actor. */
+export function draftProfileBlocker(root: string, profile: string): string | null {
+  const db = new ChatStore(root);
+  let names: string[];
+  try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+  if (names.includes(profile)) return null;
+  const target = normalizeDraftProfileName(profile ?? "");
+  const matches = target ? names.filter(n => normalizeDraftProfileName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown profile \"" + profile + "\" in draft detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
 }
 export function createDraft(root: string, input: { actor: string; to: string; channel?: string; subject?: string | null; body: string; via?: "cli" | "proposal" }): Draft {
   const to = (input.to ?? "").trim();
   const channel = (input.channel ?? "message").trim().toLowerCase();
   const subject = (input.subject ?? null)?.trim() || null;
   const body = (input.body ?? "").trim();
-  if (!to || to.length > 120) throw new Error("Invalid draft recipient");
-  if (!CHANNELS.includes(channel)) throw new Error("Invalid draft channel");
-  if (subject && subject.length > 200) throw new Error("Invalid draft subject");
-  if (!body || body.length > 8000) throw new Error("Invalid draft body");
+  const shapeBlocker = draftShapeBlocker(input);
+  if (shapeBlocker) throw new Error(shapeBlocker);
   if (!/^[a-z][a-z0-9._-]{0,63}$/.test(input.actor) && input.actor !== "sam") throw new Error("Invalid actor");
   const blocked = draftBlockedFor(root, to);
   if (blocked) throw new Error("Contact " + blocked.display + " is marked no-drafts by the owner");
@@ -122,24 +331,171 @@ export function createDraft(root: string, input: { actor: string; to: string; ch
     id: randomUUID(), actor: input.actor, to, channel, subject, body,
     status: "draft", createdAt: new Date().toISOString(), via: input.via ?? "cli",
   };
-  const db = openDraftsStore(root);
-  try { db.prepare("INSERT INTO drafts (id, data) VALUES (?, ?)").run(draft.id, JSON.stringify(draft)); }
-  finally { db.close(); }
-  recordActivity(root, input.actor, "draft", "Drafted " + channel + " to " + to + (subject ? ": " + subject : ""));
+  let db: Database.Database;
+  try { db = openDraftsStore(root); } catch (error) { failDraft(root, "write", error); }
+  try { db!.prepare("INSERT INTO drafts (id, data) VALUES (?, ?)").run(draft.id, JSON.stringify(draft)); }
+  catch (error) { failDraft(root, "write", error); }
+  finally { db!.close(); }
+  recordActivity(root, input.actor, "draft", draftCreatedLedgerSummary(channel, to, subject));
   return draft;
 }
 export function getDraft(root: string, id: string): Draft | null {
-  return findDraftRow(root, id);
+  try { return findDraftRow(root, id); }
+  catch (error) { failDraft(root, "read", error); }
 }
+function normalizeDraftId(id: string): string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+function describeDraft(draft: Draft): string {
+  return draft.id + " (channel " + draft.channel + ", actor " + draft.actor + ", created " + draft.createdAt + ")";
+}
+
+/** The draft gate for the drafts doors (refusal-class
+ *  census, 2026-11-28 remove; 2026-11-29 show): every other
+ *  registry's door reads its registry through a
+ *  fold-corrected ONE source before acting, but CLI
+ *  `drafts remove <id>` rode removeDraft alone, so an
+ *  unknown id - or a real id typed folded (upper-case, or
+ *  without its hyphens, the two ways a UUID gets copied
+ *  out of a listing) - silently returned {removed:false},
+ *  naming nothing, at the door that discards a draft; and
+ *  CLI `drafts show <id>` rode getDraft raw, so the same
+ *  wrong ids printed a bare null and exited 0, at the door
+ *  the owner uses to read back one draft before copying
+ *  it out and sending it with their own hand. Drafts
+ *  carry no human name: the id IS the key, so the registry
+ *  these doors name is the drafts themselves, each
+ *  described ONLY by the facts that are not the owner's
+ *  outbound words (its id, channel, actor, and created
+ *  stamp) - a draft's recipient, subject, and body never
+ *  enter a refusal, the same discipline the failure and
+ *  scorecard seams keep. draftRegistryBlocker is the ONE
+ *  source over the drafts registry for both doors, so
+ *  they can never drift (an exact id reads no blocker;
+ *  anything else refuses with the value echoed, the
+ *  drafts named as the registry, and a fold correction
+ *  when exactly one draft id matches folded for case and
+ *  separators via normalizeDraftId); draftRemoveBlocker
+ *  and draftShowBlocker are its per-door names, findDraft
+ *  and findDraftForShow resolve an exact id or throw
+ *  their door's blocker, and the CLI doors resolve
+ *  through them before anything is removed or read back.
+ *  removeDraft keeps its boolean contract and getDraft
+ *  its null contract for internal callers - the store
+ *  seam stays permissive by design. */
+function draftRegistryBlocker(root: string, id: string): string | null {
+  const items = listDrafts(root);
+  if (items.some(d => d.id === id)) return null;
+  const registry = items.length ? items.map(describeDraft).join(", ") : "none registered";
+  const target = normalizeDraftId(id ?? "");
+  const matches = target ? items.filter(d => normalizeDraftId(d.id) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Draft not found: \"" + id + "\". Drafts: " + registry + (fix ? ". Did you mean \"" + fix.id + "\"?" : "");
+}
+
+export function draftRemoveBlocker(root: string, id: string): string | null {
+  return draftRegistryBlocker(root, id);
+}
+
+export function findDraft(root: string, id: string): Draft {
+  const blocker = draftRemoveBlocker(root, id);
+  if (blocker) throw new Error(blocker);
+  const found = listDrafts(root).find(d => d.id === id);
+  if (!found) throw new Error(draftRemoveBlocker(root, id) ?? "Draft not found: \"" + id + "\"");
+  return found;
+}
+
+export function draftShowBlocker(root: string, id: string): string | null {
+  return draftRegistryBlocker(root, id);
+}
+
+export function findDraftForShow(root: string, id: string): Draft {
+  const blocker = draftShowBlocker(root, id);
+  if (blocker) throw new Error(blocker);
+  const found = listDrafts(root).find(d => d.id === id);
+  if (!found) throw new Error(draftShowBlocker(root, id) ?? "Draft not found: \"" + id + "\"");
+  return found;
+}
+
 export function removeDraft(root: string, id: string): boolean {
   if (!id || !storeExists(root)) return false;
-  const db = openDraftsStore(root);
+  let db: Database.Database;
+  try { db = openDraftsStore(root); } catch (error) { failDraft(root, "write", error); }
   let removed = false;
   try {
-    const result = db.prepare("DELETE FROM drafts WHERE id = ?").run(id);
+    const result = db!.prepare("DELETE FROM drafts WHERE id = ?").run(id);
     removed = result.changes > 0;
-  } finally { db.close(); }
+  } catch (error) { failDraft(root, "write", error); }
+  finally { db!.close(); }
   if (!removed) return false;
-  recordActivity(root, "owner", "draft", "Discarded draft " + id.slice(0, 8));
+  recordActivity(root, "owner", "draft", draftDiscardedLedgerSummary(id));
   return true;
+}
+// The ONE writer for the draft-created activity line, so the
+// scorecard's parser below can never drift from the seam it
+// counts. Its shape is byte-identical to what createDraft
+// wrote inline before this writer existed.
+export function draftCreatedLedgerSummary(channel: string, to: string, subject: string | null): string {
+  return "Drafted " + channel + " to " + to + (subject ? ": " + subject : "");
+}
+// The ONE writer for the draft-discarded activity line, on
+// the same terms: byte-identical to what removeDraft wrote
+// inline (the id's first 8 chars, never the full id).
+export function draftDiscardedLedgerSummary(id: string): string {
+  return "Discarded draft " + id.slice(0, 8);
+}
+// The draft scorecard (2026-11-20, the measured-proof
+// series): every draft SAM creates or the owner discards has
+// ledgered as a "draft" line since P12 landed, but the class
+// was never folded - drafts are where SAM's outbound power
+// stops (there is no send surface), so the ledger is the
+// only aggregate record of how much drafting happens on the
+// owner's behalf and how much of it is thrown away, and in
+// aggregate it was invisible. Creating and discarding drafts
+// is the normal owner workflow, not an alarm, so the verdict
+// is attention only when a line is unparseable, else clear.
+// This text folds the class to counts only, on ONE line: the
+// created and discarded counts, the created counts per fixed
+// channel bucket (this module's own CHANNELS enum, in enum
+// order, nonzero only), and the total. No stamp, no actor,
+// no recipient, no subject, no draft id, and no verbatim
+// summary enters the text - the summary carries the
+// recipient and the subject, which a fold must never print.
+// A pure read: it creates nothing, spends no model call,
+// drafts nothing, and discards nothing - the draft seams
+// themselves are untouched.
+export function parseDraftSummary(summary: string): { action: "created"; channel: string } | { action: "discarded" } | null {
+  const created = /^Drafted ([a-z]+) to ([\s\S]+)$/.exec(summary);
+  if (created) {
+    if (!CHANNELS.includes(created[1] ?? "")) return null;
+    if (!(created[2] ?? "").trim()) return null;
+    return { action: "created", channel: created[1] as string };
+  }
+  if (/^Discarded draft \S{8}$/.test(summary)) return { action: "discarded" };
+  return null;
+}
+export function draftScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "draft" });
+  let created = 0;
+  let discarded = 0;
+  let unparseable = 0;
+  const byChannel = new Map<string, number>();
+  for (const line of lines) {
+    const parsed = parseDraftSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    if (parsed.action === "created") {
+      created += 1;
+      byChannel.set(parsed.channel, (byChannel.get(parsed.channel) ?? 0) + 1);
+    } else discarded += 1;
+  }
+  const channels = CHANNELS.filter(c => (byChannel.get(c) ?? 0) > 0).map(c => c + " " + String(byChannel.get(c)));
+  const parts: string[] = [];
+  parts.push("Drafts: " + (unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(created) + " created");
+  parts.push(String(discarded) + " discarded");
+  parts.push("channels " + (channels.length ? channels.join(" / ") : "none"));
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }

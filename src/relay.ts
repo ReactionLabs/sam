@@ -1,8 +1,10 @@
+import { ChatStore, chatRelayBlocker } from "./chats.js";
 import { readProviderKey, resolveTurnConnection } from "./providers.js";
 import { turnRoutes } from "./failover.js";
 import { OpenAICompatibleProvider, type TokenUsage } from "./openai-compatible.js";
 import { recordUsage } from "./usage.js";
 import { recordActivity } from "./activity.js";
+import { errorReason } from "./telegram.js";
 
 // Relay (sprint item 3): the same prompt, sent to two or more configured
 // models, answered side by side. This compares brains; it does not merge
@@ -61,6 +63,56 @@ function dedupe(targets: RelayTarget[]): RelayTarget[] {
   return out;
 }
 
+function normalizeRelayProfileName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+/** The ONE source carrying the relay door's profile refusal
+ *  text (per-field audit, 2026-11-26): the CLI `relay
+ *  --profile` door looked the profile up inline and refused
+ *  with the bare "Unknown profile \"X\"" - it named NO
+ *  registry (no valid-profiles list) and offered NO fold
+ *  correction, while every sibling profile door reads the
+ *  registry through a ONE source in its owning module
+ *  carrying the full refusal text. The CLI relay door now
+ *  throws this source's text before any route is resolved
+ *  or any model call is spent. When exactly one valid
+ *  profile matches the bad name folded for case and
+ *  separators, the refusal names it ("Second Shift" ->
+ *  "second-shift"). Null means the profile can be named.
+ *  relayTargetsForProfile itself stays permissive by
+ *  design: its by-construction caller (the /relay chat
+ *  command) names the speaking chat's own profile, so it
+ *  is NOT gated here. */
+export function relayProfileBlocker(root: string, profile: string): string | null {
+  const db = new ChatStore(root);
+  let names: string[];
+  try { names = ["sam", ...db.agents().map(a => a.name).filter(n => n !== "sam")]; } finally { db.close(); }
+  if (names.includes(profile)) return null;
+  const target = normalizeRelayProfileName(profile ?? "");
+  const matches = target ? names.filter(n => normalizeRelayProfileName(n) === target) : [];
+  const fix = matches.length === 1 ? matches[0] : null;
+  return "Unknown profile \"" + profile + "\" in relay detail. Valid profiles: " + names.join(", ") + (fix ? ". Did you mean \"" + fix + "\"?" : "");
+}
+
+/** The relay --chat door's name over the chat registry's
+ *  ONE source (chatRelayBlocker in chats.ts): relayChatBlocker
+ *  reads whether a GIVEN --chat can be named at all, and the
+ *  CLI door resolves it FIRST through findChatForRelay and
+ *  stores only into the resolved canonical id; no --chat
+ *  stores nothing, unchanged. The resolution runs BEFORE
+ *  relayPrompt on purpose: the relay spends a real model
+ *  call per route and ledgers its line, so a refused store
+ *  spends nothing, ledgers nothing, and stores nothing -
+ *  where the raw door spent the whole relay and then died
+ *  on ChatStore.add's bare "Chat not found", losing the
+ *  answers it had just produced. ChatStore.add keeps its
+ *  permissive contract for internal callers (every turn's
+ *  message writes name their chat by construction). */
+export function relayChatBlocker(root: string, chat: string): string | null {
+  return chatRelayBlocker(root, chat);
+}
+
 export function relayTargetsForProfile(root: string, profileName: string, profile: { provider?: string | null; model?: string | null } | null, env: NodeJS.ProcessEnv = process.env): RelayTarget[] {
   const routes = turnRoutes(root, env, profileName, profile, "chat");
   return dedupe(routes.filter(r => !r.unavailable && r.endpoint && r.model).map(r => ({ provider: r.providerId, model: r.model as string })));
@@ -79,6 +131,20 @@ async function defaultComplete(root: string, env: NodeJS.ProcessEnv, actor: stri
   return { content: res.message.content, usage };
 }
 
+// A failed route's reason composes through errorReason (the
+// 2026-11-16 04:04 bridge seam; gap found 2026-11-16, hourly
+// run 22:04 EST): the per-target catch took error.message
+// alone over provider.complete, so a route dying on transport
+// labeled its row with the bare undici wrapper "fetch failed"
+// and named nothing - the real reason (DNS / connect / socket
+// / TLS) rides error.cause. errorReason walks the cause chain
+// (bounded, deduped), appends errno codes, and redacts any
+// bot<token> segment; causeless errors read byte-identically
+// and a non-Error throw keeps String(error).
+export function relayFailureReason(error: unknown): string {
+  return error instanceof Error ? errorReason(error) : String(error);
+}
+
 export async function relayPrompt(root: string, prompt: string, targets: RelayTarget[], opts?: { env?: NodeJS.ProcessEnv; actor?: string; complete?: RelayCompleter }): Promise<RelayResult> {
   const text = prompt.trim();
   if (!text || text.length > 8000) throw new Error("Relay prompt must be 1 to 8000 characters");
@@ -95,7 +161,7 @@ export async function relayPrompt(root: string, prompt: string, targets: RelayTa
         : await defaultComplete(root, env, actor, target, text);
       return { provider: target.provider, model: target.model, ok: true, content: done.content, error: null, latencyMs: Date.now() - started, usage: done.usage };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = relayFailureReason(error);
       return { provider: target.provider, model: target.model, ok: false, content: null, error: message.slice(0, 200), latencyMs: Date.now() - started, usage: null };
     }
   }));

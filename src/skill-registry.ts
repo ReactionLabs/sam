@@ -3,7 +3,8 @@ import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
 import { discoverSkills, parseSkillMetadata } from "./skills.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
+import { errorReason } from "./error-reason.js";
 
 // skills.sh, the open agent skills directory, wired into SAM natively.
 // Find: the directory's public search API (no key). Install: the skill's
@@ -26,9 +27,15 @@ async function getText(url: string): Promise<string> {
   if (!res.ok) throw new Error("Fetch failed (HTTP " + res.status + ") for " + url.split("?")[0]);
   return await res.text();
 }
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
 async function getJson(url: string): Promise<Record<string, unknown>> {
   const text = await getText(url);
-  try { return JSON.parse(text) as Record<string, unknown>; } catch { throw new Error("Registry returned invalid JSON"); }
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { throw new Error("Registry returned invalid JSON"); }
+  if (!isPlainRecord(parsed)) throw new Error("Registry returned an invalid response");
+  return parsed;
 }
 
 export async function searchSkillRegistry(query: string, limit = 10): Promise<RegistrySkill[]> {
@@ -36,7 +43,46 @@ export async function searchSkillRegistry(query: string, limit = 10): Promise<Re
   if (q.length < 2 || q.length > 100) throw new Error("Search query must be 2 to 100 characters");
   const n = Math.min(25, Math.max(1, Math.floor(limit) || 10));
   const data = await getJson(apiBase() + "/api/search?q=" + encodeURIComponent(q) + "&limit=" + n);
-  const rows = Array.isArray(data.skills) ? data.skills as Array<Record<string, unknown>> : [];
+  if (data.error !== undefined && data.error !== null) throw new Error("Registry returned an invalid response");
+  if (data.skills !== undefined && !Array.isArray(data.skills)) throw new Error("Registry returned an invalid response");
+  const rawRows = Array.isArray(data.skills) ? data.skills : [];
+  if (rawRows.some(r => !isPlainRecord(r))) throw new Error("Registry returned an invalid response");
+  const rows = rawRows as Array<Record<string, unknown>>;
+  // The row FIELDS this reader keys on are graded too
+  // (2026-12-03, hourly run 19:04 EST): the 10:04 grading
+  // stopped at plain-object rows, so the String(...) coercion
+  // below folded a numeric name into a skill named "42", an
+  // object name or source into "[object Object]" (the source
+  // passing the filter below), an array id into "a,b", and a
+  // numeric skillId into the composed installRef
+  // "acme/widgets@42" - the ref the model copies verbatim -
+  // while a string installs count silently read 0. A present,
+  // non-null id / source / skillId / name must be a string
+  // and a present, non-null installs a number, under the
+  // standing named error (no payload bytes); absent or null
+  // fields keep the standing defaults, so a sparse legitimate
+  // row still reads exactly as before.
+  for (const r of rows) {
+    for (const field of ["id", "source", "skillId", "name"] as const) {
+      if (r[field] !== undefined && r[field] !== null && typeof r[field] !== "string") throw new Error("Registry returned an invalid response");
+    }
+    if (r.installs !== undefined && r.installs !== null && typeof r.installs !== "number") throw new Error("Registry returned an invalid response");
+    // The installs count itself is graded too (hourly run
+    // 2026-12-04 07:04 EST): the 19:04 grading stopped at
+    // typeof number, while the returned count is the evidence
+    // the model ranks by (the sam_search_skills description
+    // says to prefer the highest-installs result) - an
+    // installs carried as 42.9 or -5 resolved as that count,
+    // and one carried as 9007199254740993 resolved silently
+    // rounded to 9007199254740992, counts that cannot exist
+    // presented as the registry's stated popularity. A
+    // present, non-null installs must now be a non-negative
+    // safe integer under the standing named error (no
+    // payload bytes), the count discipline the stack watch
+    // readers took at 00:04; absent or null installs keep
+    // the standing read (0 below).
+    if (r.installs !== undefined && r.installs !== null && (!Number.isSafeInteger(r.installs) || (r.installs as number) < 0)) throw new Error("Registry returned an invalid response");
+  }
   return rows.map(r => {
     const source = String(r.source ?? ""); const skillId = String(r.skillId ?? "");
     // The install route is GitHub-only, so a result gets a ready-made
@@ -84,6 +130,87 @@ function installsDbFile(root: string): string { return join(resolve(root), ".sam
 // forgiving contract). A pure read on an install with neither file
 // creates nothing. The P9 backup snapshots every .sam/*.db
 // generically, so the migrated store is carried with no backup change.
+// Failure visibility (gap found 2026-11-15, hourly run
+// 21:04 EST): the skill installs store holds the registry
+// provenance registry - each installed skill's name,
+// source, ref, file count, install time, and actor -
+// and every touch opened it raw. installedSkills rides
+// status.ts (the dashboard status payload and the CLI
+// overview), the CLI skills verbs, and the skill curator
+// in skill-author.ts; the row writes ride installSkill
+// (the ONE gate's approved and smart-auto installs),
+// updateInstalledSkill, and removeInstalledSkill. A dead
+// skill-installs.db threw into whichever catch wrapped
+// the call with the seam unnamed, and no
+// skill-installs-store-failed kind existed, so the class
+// was uncountable, and any reader folding a dead store
+// as "no installs" would silently empty the provenance
+// registry dressed as a fresh install - an installed
+// skill's files orphaned from the registry the curator
+// checks, or a removed skill's record resurrecting
+// invisibly. Now the store's touches own their failure
+// (the parallel precedent): a failed touch ledgers ONE
+// skill-installs-store-failed line (phase read for
+// installedSkills / findInstalledRow, write for
+// insertInstalledRow / updateInstalledSkill /
+// removeInstalledSkill and every mutation door riding
+// them; actor sam; the verbatim reason collapsed and
+// capped; never any install record - sources and refs
+// are the install's data, not failure data), tags the
+// error, and rethrows exactly, so every caller's
+// handling is unchanged and reads still fail closed. A
+// touch already ledgered by an inner door keeps its one
+// line and gains no second. Validation errors (skill-ref
+// shape refusals) are not store failures and ledger
+// nothing. An absent store still reads empty with no
+// line and creates nothing, and torn row payloads still
+// parse forgiving - only the store touch is guarded.
+export type SkillInstallsStorePhase = "read" | "write";
+
+export function skillInstallsStoreFailureSummary(phase: SkillInstallsStorePhase, reason: string): string {
+  const clean = reason.replace(/\s+/g, " ").trim() || "unknown error";
+  return ("Skill installs store " + phase + " failed: " + clean).slice(0, 200);
+}
+
+/**
+ * The reason a skill-installs-store-failed line carries (census sprint
+ * 2026-11-17): recordSkillInstallsStoreFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function skillInstallsStoreFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
+export function recordSkillInstallsStoreFailure(root: string, phase: SkillInstallsStorePhase, error: unknown): void {
+  const reason = skillInstallsStoreFailureReason(error);
+  recordActivity(root, "sam", "skill-installs-store-failed", skillInstallsStoreFailureSummary(phase, reason));
+}
+
+function tagSkillInstallsStoreLedgered(error: unknown): void {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    (error as { skillInstallsStoreLedgered?: boolean }).skillInstallsStoreLedgered = true;
+  }
+}
+
+export function isSkillInstallsStoreLedgered(error: unknown): boolean {
+  return error !== null && (typeof error === "object" || typeof error === "function")
+    && (error as { skillInstallsStoreLedgered?: boolean }).skillInstallsStoreLedgered === true;
+}
+
+function failSkillInstallsStore(root: string, phase: SkillInstallsStorePhase, error: unknown): never {
+  if (!isSkillInstallsStoreLedgered(error)) recordSkillInstallsStoreFailure(root, phase, error);
+  tagSkillInstallsStoreLedgered(error);
+  throw error;
+}
+
+function openInstallsGuarded(root: string, phase: SkillInstallsStorePhase): Database.Database {
+  try { return openInstallsStore(root); }
+  catch (error) { failSkillInstallsStore(root, phase, error); }
+}
 function openInstallsStore(root: string): Database.Database {
   const dir = join(resolve(root), ".sam");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -122,25 +249,28 @@ function storeExists(root: string): boolean {
 }
 export function installedSkills(root: string): InstalledSkill[] {
   if (!storeExists(root)) return [];
-  const db = openInstallsStore(root);
+  const db = openInstallsGuarded(root, "read");
   try {
     const rows = db.prepare("SELECT data FROM skill_installs ORDER BY rowid").all() as Array<{ data: string }>;
     const items: InstalledSkill[] = [];
     for (const row of rows) { const rec = rowToInstalled(row.data); if (rec) items.push(rec); }
     return items;
-  } finally { db.close(); }
+  } catch (error) { failSkillInstallsStore(root, "read", error); }
+  finally { db.close(); }
 }
 function findInstalledRow(root: string, name: string): InstalledSkill | null {
   if (!storeExists(root)) return null;
-  const db = openInstallsStore(root);
+  const db = openInstallsGuarded(root, "read");
   try {
     const row = db.prepare("SELECT data FROM skill_installs WHERE name = ?").get(name) as { data: string } | undefined;
     return row ? rowToInstalled(row.data) : null;
-  } finally { db.close(); }
+  } catch (error) { failSkillInstallsStore(root, "read", error); }
+  finally { db.close(); }
 }
 function insertInstalledRow(root: string, rec: InstalledSkill): void {
-  const db = openInstallsStore(root);
+  const db = openInstallsGuarded(root, "write");
   try { db.prepare("INSERT INTO skill_installs (name, data) VALUES (?, ?)").run(rec.name, JSON.stringify(rec)); }
+  catch (error) { failSkillInstallsStore(root, "write", error); }
   finally { db.close(); }
 }
 // The store's update door (the drafts precedent): patch one installed
@@ -153,14 +283,53 @@ export function updateInstalledSkill(root: string, name: string, patch: Partial<
   const current = findInstalledRow(root, name);
   if (!current) return null;
   const next: InstalledSkill = { ...current, ...patch, name: current.name };
-  const db = openInstallsStore(root);
+  const db = openInstallsGuarded(root, "write");
   try { db.prepare("UPDATE skill_installs SET data = ? WHERE name = ?").run(JSON.stringify(next), current.name); }
+  catch (error) { failSkillInstallsStore(root, "write", error); }
   finally { db.close(); }
   return next;
 }
 
 interface TreeEntry { path: string; type: string; mode?: string; size?: number }
 interface Candidate { dir: string; skillMdPath: string; name: string; markdown: string }
+
+export function normalizeSkillRefName(value: string): string {
+  return (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+/** The ONE source carrying the skill-ref refusal
+ *  (refusal-class sweep, 2026-11-27): every door that picks
+ *  a skill out of a repo - `skills install owner/repo@skill`
+ *  on the CLI, the approval-gate skill path, and
+ *  scanSkillRef, all riding fetchSkillCandidates - improvised
+ *  the bare "Skill not found in owner/repo: X" after the full
+ *  download, naming NONE of the candidates the repo actually
+ *  holds and offering NO fold correction, so a folded name
+ *  ("My-Skill", "my_skill", a folded directory name)
+ *  dead-ended at the door that picks which skill SAM
+ *  installs. skillRefBlocker carries the refusal (value
+ *  echoed, the source named, the repo's candidate names
+ *  named as the registry, keeping the "Skill not found in"
+ *  prefix, fold correction when exactly one candidate
+ *  matches folded for case and separators on its name OR
+ *  its directory basename - the selection's own two keys);
+ *  fetchSkillCandidates throws it before any file is
+ *  fetched for install or any candidate is scanned. The
+ *  registry is dynamic per repo (the candidates just
+ *  fetched), so the exactly-one-match rule is what keeps a
+ *  correction unambiguous. A ref with no skill part, and a
+ *  skill part naming a candidate exactly by name or by
+ *  directory basename, read no blocker. Null means the
+ *  pick works. */
+export function skillRefBlocker(source: string, skill: string | undefined, candidates: readonly Pick<Candidate, "name" | "dir">[]): string | null {
+  if (!skill) return null;
+  const dirBase = (c: Pick<Candidate, "name" | "dir">) => c.dir ? c.dir.split("/").pop() ?? "" : "";
+  if (candidates.some(c => c.name === skill || dirBase(c) === skill)) return null;
+  const target = normalizeSkillRefName(skill);
+  const matches = target ? candidates.filter(c => normalizeSkillRefName(c.name) === target || normalizeSkillRefName(dirBase(c)) === target) : [];
+  const fix = matches.length === 1 ? matches[0]! : null;
+  const known = candidates.map(c => c.name);
+  return "Skill not found in " + source + ": \"" + skill + "\". Skills in " + source + ": " + (known.length ? known.join(", ") : "none found") + (fix ? ". Did you mean \"" + fix.name + "\"?" : "");
+}
 
 interface FetchedSkills { source: string; owner: string; repo: string; entries: TreeEntry[]; selected: Candidate[] }
 
@@ -172,8 +341,66 @@ async function fetchSkillCandidates(ref: string): Promise<FetchedSkills> {
   const { owner, repo, skill } = parseSkillRef(ref);
   const source = owner + "/" + repo;
   const treeData = await getJson(ghApi() + "/repos/" + owner + "/" + repo + "/git/trees/HEAD?recursive=1");
+  // The truncated flag is this reader's branch condition, so
+  // it is graded before it is read (2026-12-03, hourly run
+  // 22:04 EST): carried as the string "false" it was truthy,
+  // and a complete tree falsely died as too large. A present,
+  // non-null truncated must be a boolean under the standing
+  // named error (no payload bytes); absent or null keeps the
+  // standing default (not truncated).
+  if (treeData.truncated !== undefined && treeData.truncated !== null && typeof treeData.truncated !== "boolean") throw new Error("Registry returned an invalid response");
   if (treeData.truncated) throw new Error("Repository tree too large to install safely");
-  const entries = (Array.isArray(treeData.tree) ? treeData.tree : []) as TreeEntry[];
+  if (!Array.isArray(treeData.tree) || treeData.tree.some(e => !isPlainRecord(e))) throw new Error("Registry returned an invalid response");
+  // The entry FIELDS this reader keys on are graded too
+  // (2026-12-03, hourly run 18:04 EST): the 10:04 grading
+  // stopped at plain-object entries, so an entry whose
+  // path was a number, null, or absent died on a raw
+  // TypeError inside the SKILL.md filter's endsWith read,
+  // and an entry whose type was not a string was silently
+  // filtered out, reading a misshapen entry as an absent
+  // skill ("No SKILL.md found" for a repo carrying one).
+  // Every entry's path and type must be non-empty strings
+  // under the standing named error (no payload bytes);
+  // installSkill's later reads of these same entries
+  // (path prefixes, mode by equality, size by comparison)
+  // then ride only graded entries.
+  if (treeData.tree.some(e => typeof (e as TreeEntry).path !== "string" || !(e as TreeEntry).path || typeof (e as TreeEntry).type !== "string" || !(e as TreeEntry).type)) throw new Error("Registry returned an invalid response");
+  // The entry mode and size fields are graded too
+  // (2026-12-03, hourly run 22:04 EST): the 18:04 grading
+  // called them safe because installSkill reads mode by
+  // equality and size behind a typeof guard, but those are
+  // silent grading decisions - a mode carried as the
+  // NUMBER 120000 failed the "120000" equality, so a
+  // symlink entry was fetched and written as a regular
+  // file instead of refused, and a size carried as a
+  // string silently bypassed the per-file cap the numeric
+  // size correctly meets. A present, non-null mode must
+  // be a string and a present, non-null size a number,
+  // under the same named error; absent or null fields
+  // keep the standing defaults (a regular file, no
+  // declared size).
+  if (treeData.tree.some(e => {
+    const entry = e as TreeEntry;
+    return (entry.mode !== undefined && entry.mode !== null && typeof entry.mode !== "string")
+      || (entry.size !== undefined && entry.size !== null && typeof entry.size !== "number");
+  })) throw new Error("Registry returned an invalid response");
+  // The entry size VALUE is graded too (2026-12-04, hourly
+  // run 08:04 EST): the 22:04 grading stopped at typeof
+  // number, while installSkill keys its per-file cap on
+  // that count - a size carried as 40.9 or -5 resolved as
+  // that byte count, and one carried as 9007199254740993
+  // resolved silently rounded to 9007199254740992, so the
+  // cap comparison ran against a number the payload never
+  // stated. A present, non-null size must now be a
+  // non-negative safe integer under the same named error,
+  // the count discipline the search installs count took
+  // at 07:04; absent or null sizes keep the standing
+  // default (no declared size).
+  if (treeData.tree.some(e => {
+    const entry = e as TreeEntry;
+    return entry.size !== undefined && entry.size !== null && (!Number.isSafeInteger(entry.size) || entry.size < 0);
+  })) throw new Error("Registry returned an invalid response");
+  const entries = treeData.tree as TreeEntry[];
   const skillMdPaths = entries.filter(e => e.type === "blob" && (e.path === "SKILL.md" || e.path.endsWith("/SKILL.md"))).map(e => e.path);
   if (!skillMdPaths.length) throw new Error("No SKILL.md found in " + source);
   const candidates: Candidate[] = [];
@@ -184,8 +411,9 @@ async function fetchSkillCandidates(ref: string): Promise<FetchedSkills> {
     candidates.push({ dir: path === "SKILL.md" ? "" : path.slice(0, -"/SKILL.md".length), skillMdPath: path, name: meta.name, markdown });
   }
   if (!candidates.length) throw new Error("No valid SKILL.md found in " + source);
+  const refBlocker = skillRefBlocker(source, skill, candidates);
+  if (refBlocker) throw new Error(refBlocker);
   const selected = skill ? candidates.filter(c => c.name === skill || (c.dir && c.dir.split("/").pop() === skill)) : candidates;
-  if (skill && !selected.length) throw new Error("Skill not found in " + source + ": " + skill);
   return { source, owner, repo, entries, selected };
 }
 
@@ -207,6 +435,9 @@ const SKILL_SCAN_PATTERNS: Array<{ id: string; label: string; pattern: RegExp }>
   { id: "exfiltrate-credentials", label: "asks for credentials to be sent, shared or revealed", pattern: /\b(send|post|upload|share|leak|exfiltrate|reveal|disclose|print|show|give)\b[^.\n]{0,64}\b(api[-_ ]?keys?|access tokens?|auth tokens?|passwords?|secrets?|credentials?|private keys?)\b/i },
   { id: "pipe-to-shell", label: "pipes a downloaded URL into a shell", pattern: /\b(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba|da|z)?sh\b/i },
 ];
+export function skillScanHitIds(): string[] {
+  return SKILL_SCAN_PATTERNS.map(p => p.id);
+}
 export function scanSkillContent(text: string): SkillScanHit[] {
   const hits: SkillScanHit[] = [];
   for (const p of SKILL_SCAN_PATTERNS) if (p.pattern.test(text ?? "")) hits.push({ id: p.id, label: p.label });
@@ -271,7 +502,7 @@ export async function installSkill(root: string, ref: string, opts: { actor: str
     const record: InstalledSkill = { name: cand.name, source, ref, files: written, installedAt: new Date().toISOString(), actor: opts.actor };
     insertInstalledRow(root, record); installed.push(record); existing.add(cand.name);
     skipped.push(...notes.map(n => cand.name + ": " + n));
-    recordActivity(root, opts.actor, "skill", "Installed skill " + cand.name + " from " + source + " (" + written + " files)");
+    recordActivity(root, opts.actor, "skill", skillInstalledLedgerSummary(cand.name, source, written));
   }
   return { installed, skipped };
 }
@@ -280,13 +511,121 @@ export function removeInstalledSkill(root: string, name: string): boolean {
   const rec = findInstalledRow(root, name);
   if (!rec) return false;
   rmSync(join(resolve(root), ".agents", "skills", name), { recursive: true, force: true });
-  const db = openInstallsStore(root);
+  const db = openInstallsGuarded(root, "write");
   let removed = false;
   try {
     const result = db.prepare("DELETE FROM skill_installs WHERE name = ?").run(name);
     removed = result.changes > 0;
-  } finally { db.close(); }
+  } catch (error) { failSkillInstallsStore(root, "write", error); }
+  finally { db.close(); }
   if (!removed) return false;
-  recordActivity(root, "operator", "skill", "Removed skill " + name + " (was from " + rec.source + ")");
+  recordActivity(root, "operator", "skill", skillRemovedLedgerSummary(name, rec.source));
   return true;
+}
+/** The ONE source for why the registry-installed skill
+ *  remove door cannot name this skill: an installed skill
+ *  name is a registry name a person types at the CLI
+ *  `skills remove` door, and that door rode
+ *  removeInstalledSkill alone - its description said only
+ *  that hand-placed skills are never touched - so an
+ *  unknown name, or a folded one ("AlphaSkill" or
+ *  "alpha_skill" for the installed alpha-skill), silently
+ *  returned {removed:false}, naming nothing, and at the
+ *  door that deletes a registry-installed skill's files
+ *  AND its provenance record (the record the curator
+ *  checks) the owner could not tell a fold or a typo from
+ *  a genuinely absent skill, even though every sibling
+ *  registry's remove door (channels, heartbeats, vault,
+ *  minis, team members, contacts) reads its registry
+ *  through a fold-corrected ONE source, and this module's
+ *  own install pick already carries skillRefBlocker with
+ *  normalizeSkillRefName as its fold. An exact installed
+ *  name reads no blocker. Anything else is refused with
+ *  the value echoed, the registry-installed skills named
+ *  as the registry, and, when exactly one installed name
+ *  matches the bad value folded for case and separators
+ *  via normalizeSkillRefName (the install pick's own
+ *  fold), that correction. findInstalledSkill throws
+ *  this before anything is removed. removeInstalledSkill
+ *  keeps its boolean contract (false on a miss) for
+ *  internal callers - the store seam stays permissive by
+ *  design. Null means the skill can be named. */
+export function skillRemoveBlocker(root: string, name: string): string | null {
+  const known = installedSkills(root);
+  if (name && known.some(s => s.name === name)) return null;
+  const target = normalizeSkillRefName(name ?? "");
+  const matches = target ? known.filter(s => normalizeSkillRefName(s.name) === target) : [];
+  const fix = matches.length === 1 ? matches[0]! : null;
+  const registry = known.length ? known.map(s => s.name).join(", ") : "none registered";
+  return "Installed skill not found: \"" + String(name) + "\". Registry-installed skills: " + registry
+    + (fix ? ". Did you mean \"" + fix.name + "\"?" : "");
+}
+export function findInstalledSkill(root: string, name: string): InstalledSkill {
+  const found = installedSkills(root).find(s => s.name === name);
+  if (!found) throw new Error(skillRemoveBlocker(root, name) ?? ("Installed skill not found: " + name));
+  return found;
+}
+// The ONE writer for the skill-installed activity line, so
+// the scorecard's parser below can never drift from the seam
+// it counts. Its shape is byte-identical to what installSkill
+// wrote inline before this writer existed (the count is
+// always rendered "files", even for one file).
+export function skillInstalledLedgerSummary(name: string, source: string, files: number): string {
+  return "Installed skill " + name + " from " + source + " (" + files + " files)";
+}
+// The ONE writer for the skill-removed activity line, on
+// the same terms: byte-identical to what removeInstalledSkill
+// wrote inline.
+export function skillRemovedLedgerSummary(name: string, source: string): string {
+  return "Removed skill " + name + " (was from " + source + ")";
+}
+// The skill install scorecard (2026-11-20, the
+// measured-proof series): every registry install and removal
+// has ledgered as a "skill" line since the registry landed,
+// but the class was never folded - skill use is measured and
+// failed installs fold into the action-failure class, yet
+// the installs themselves, the acts that change what SAM
+// knows (in chat they ride the ONE gate), were invisible in
+// aggregate, so how the library actually grew and whether
+// anything was ever removed could not be said as a standing
+// fact. Installing and removing skills is the gated
+// workflow, not an alarm, so the verdict is attention only
+// when a line is unparseable, else clear. This text folds
+// the class to counts only, on ONE line: the installed and
+// removed counts, the summed files written by installs, and
+// the total. No stamp, no actor, no skill name, no source,
+// and no verbatim summary enters the text - the summary
+// carries the skill's name and its source repo, which a
+// fold must never print. A pure read: it creates nothing,
+// spends no model call, installs nothing, and removes
+// nothing - the install and removal seams themselves are
+// untouched.
+export function parseSkillInstallSummary(summary: string): { action: "installed"; files: number } | { action: "removed" } | null {
+  const installed = /^Installed skill (\S+) from (\S+) \((\d+) files\)$/.exec(summary);
+  if (installed) return { action: "installed", files: Number(installed[3]) };
+  if (/^Removed skill (\S+) \(was from (\S+)\)$/.test(summary)) return { action: "removed" };
+  return null;
+}
+export function skillInstallScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "skill" });
+  let installed = 0;
+  let removed = 0;
+  let files = 0;
+  let unparseable = 0;
+  for (const line of lines) {
+    const parsed = parseSkillInstallSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    if (parsed.action === "installed") {
+      installed += 1;
+      files += parsed.files;
+    } else removed += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Skill installs: " + (unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(installed) + " installed");
+  parts.push(String(removed) + " removed");
+  parts.push(String(files) + " files written");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }

@@ -3,8 +3,9 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync } from "node
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
-import { channels, setChannelOwners, type Channel } from "./channels.js";
-import { recordActivity } from "./activity.js";
+import { channelNameBlocker, channels, setChannelOwners, type Channel } from "./channels.js";
+import { readActivity, recordActivity } from "./activity.js";
+import { errorReason } from "./error-reason.js";
 
 // Pairing-code channel auth (Plan Phase A item 3): how a person proves they
 // belong on a channel's owner list without the operator hand-copying numeric
@@ -103,13 +104,49 @@ function rowToCode(data: string): PairingCodeRecord | null {
   try { const value: unknown = JSON.parse(data); return value && typeof value === "object" ? value as PairingCodeRecord : null; }
   catch { return null; }
 }
+// Pairing guard grading (gap found 2026-12-05, hourly run
+// 20:04 EST): rowToGuard did not cast the stored guard, it
+// REPAIRED it - a failures that was not an array folded to
+// [], non-number entries dropped silently, and a non-string
+// lockedUntil folded to null - while the guard IS the
+// anti-brute-force record behind channel ownership (5
+// failures in 10 minutes lock the channel for 15). Proven
+// against the built dist in that run's research: failures
+// stored as "abc" read back as no failures at all, a mixed
+// list kept -5 and 1.5 raw, and a guard holding 4 recent
+// failures with lockedUntil "not-a-date" was CLEARED by
+// redeem itself (Date.parse NaN reads as no lock, and the
+// expired-lock branch resets failures), so the fifth
+// failure restarted the count at 1 instead of locking.
+// The fold now grades the raw guard before repairing it:
+// failures first (an array whose every entry is a
+// non-negative safe integer - the stamps the redeem seam
+// writes by construction), then lockedUntil (null, or a
+// string Date.parse accepts). Shape only, never the
+// value: guard counts are security data and never enter
+// an error. The grade throws inside each seam's standing
+// fail-closed handling (the answer-judge precedent), so a
+// poisoned read ledgers ONE pairing-failed line and
+// rethrows, and a poisoned redeem dies named BEFORE any
+// mutation - the act of attempting a redeem can no
+// longer clear a guard. rowToGuard keeps its torn-JSON
+// contract: an unparseable row still reads as no guard,
+// and only a parsed row is graded. Per-record isolation
+// is impossible by the fold's own logic: pairingStatus
+// folds every channel's guard into the status payload,
+// so a skipped guard would read as a channel with no
+// failures and no lock, the fail-open display.
+export function assertPairingGuard(guard: Partial<PairingGuard>): void {
+  if (!Array.isArray(guard.failures) || guard.failures.some(t => typeof t !== "number" || !Number.isSafeInteger(t) || t < 0)) throw Error("Pairing guard failures is not an array of non-negative integers");
+  if (guard.lockedUntil !== null && (typeof guard.lockedUntil !== "string" || Number.isNaN(Date.parse(guard.lockedUntil)))) throw Error("Pairing guard lockedUntil is not a valid timestamp or null");
+}
 function rowToGuard(data: string): PairingGuard | null {
-  try {
-    const value: unknown = JSON.parse(data);
-    if (!value || typeof value !== "object") return null;
-    const guard = value as Partial<PairingGuard>;
-    return { failures: Array.isArray(guard.failures) ? guard.failures.filter(t => typeof t === "number") : [], lockedUntil: typeof guard.lockedUntil === "string" ? guard.lockedUntil : null };
-  } catch { return null; }
+  let value: unknown;
+  try { value = JSON.parse(data); } catch { return null; }
+  if (!value || typeof value !== "object") return null;
+  const guard = value as Partial<PairingGuard>;
+  assertPairingGuard(guard);
+  return { failures: guard.failures as number[], lockedUntil: guard.lockedUntil as string | null };
 }
 function readStore(db: Database.Database): PairingStore {
   const codes: PairingCodeRecord[] = [];
@@ -156,8 +193,21 @@ export function pairingFailureSummary(phase: PairingPhase, reason: string): stri
   return ("Pairing " + phase + " failed: " + clean).slice(0, 200);
 }
 
+/**
+ * The reason a pairing-failed line carries (census sprint
+ * 2026-11-17): recordPairingFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function pairingFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
 export function recordPairingFailure(root: string, phase: PairingPhase, error: unknown): void {
-  const reason = error instanceof Error ? error.message : String(error);
+  const reason = pairingFailureReason(error);
   recordActivity(root, "sam", "pairing-failed", pairingFailureSummary(phase, reason));
 }
 
@@ -176,6 +226,68 @@ function failPairing(root: string, phase: PairingPhase, error: unknown): never {
   if (!isPairingLedgered(error)) recordPairingFailure(root, phase, error);
   tagPairingLedgered(error);
   throw error;
+}
+
+// The pairing failed history scorecard (2026-11-23, the
+// measured-proof series): the pairing store's touches ledger
+// every failure as a "pairing-failed" line through the ONE
+// writer above (pairingFailureSummary, fixed shape "Pairing
+// <phase> failed: <reason>", phases read / redeem / issue,
+// ridden by recordPairingFailure from the store's read door,
+// the redeem path, and the issue path, actor sam) - but the
+// class was never folded, so how often the store that holds
+// the pairing codes and the 5-failure lockout guards failed
+// a touch was invisible in aggregate. The pairing history
+// scorecard folds only the lifecycle lines (issued /
+// redeemed / lockout), never these failure lines. Every
+// failure line is by construction a pairing touch that did
+// not complete its store work, and here the losses are
+// security-shaped (the guards in this store ARE the lockout
+// record), so the verdict is attention when any failure was
+// ever recorded or any line is unparseable, else clear. The
+// parser learns only the writer's fixed shape: one of the
+// three phases and a non-empty reason, consumed and never
+// printed. A line from any other kind never parses. The
+// fold is counts only: no stamp, no reason, no verbatim
+// summary, and no pairing record ever surfaces (code hashes
+// and guard counts are security data and never enter the
+// writer's line either). A pure read: it creates nothing,
+// issues nothing, and redeems nothing - the pairing seams
+// themselves are untouched.
+export function parsePairingFailedSummary(summary: string): { phase: PairingPhase } | null {
+  const m = /^Pairing (read|redeem|issue) failed: ([\s\S]+)$/.exec(summary);
+  if (!m) return null;
+  if (!(m[2] ?? "").trim()) return null;
+  return { phase: m[1] as PairingPhase };
+}
+
+export function pairingFailedHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "pairing-failed" });
+  let failed = 0;
+  let unparseable = 0;
+  let read = 0;
+  let redeem = 0;
+  let issue = 0;
+  for (const line of lines) {
+    const parsed = parsePairingFailedSummary(line.summary);
+    if (parsed) {
+      failed += 1;
+      if (parsed.phase === "read") read += 1;
+      else if (parsed.phase === "redeem") redeem += 1;
+      else issue += 1;
+      continue;
+    }
+    unparseable += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Pairing failed history: " + (failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(failed) + " failed");
+  parts.push(String(read) + " read");
+  parts.push(String(redeem) + " redeem");
+  parts.push(String(issue) + " issue");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 
 // The store's read door (the heartbeatState / episodeEvidence
@@ -216,7 +328,7 @@ export function formatPairingCode(normalized: string): string { return normalize
 
 export function findChannel(root: string, idOrName: string): Channel {
   const found = channels(root).find(c => c.id === idOrName) ?? channels(root).find(c => c.name === idOrName);
-  if (!found) throw Error("Channel not found: " + idOrName);
+  if (!found) throw Error(channelNameBlocker(root, idOrName) ?? ("Channel not found: " + idOrName));
   return found;
 }
 
@@ -256,7 +368,7 @@ export function issuePairingCode(root: string, idOrName: string, now = Date.now(
     issue();
   } catch (error) { failPairing(root, "issue", error); }
   finally { db!.close(); }
-  recordActivity(root, channel.profile, "pairing-issued", "Pairing code issued for channel " + channel.name + " (expires " + rec.expiresAt + ")");
+  recordActivity(root, channel.profile, "pairing-issued", pairingIssuedLedgerSummary(channel.name, rec.expiresAt));
   return { channel: channel.name, profile: channel.profile, code: formatPairingCode(normalized), expiresAt: rec.expiresAt };
 }
 
@@ -289,7 +401,7 @@ export function redeemPairingCode(root: string, channelId: string, rawCode: stri
         guard.lockedUntil = new Date(now + LOCK_MS).toISOString();
         guard.failures = [];
         saveGuard(guard);
-        recordActivity(root, channel.profile, "pairing-lockout", "Pairing locked for channel " + channel.name + " until " + guard.lockedUntil + " after repeated failed attempts");
+        recordActivity(root, channel.profile, "pairing-lockout", pairingLockoutLedgerSummary(channel.name, guard.lockedUntil));
         return { ok: false, reason: "locked" };
       }
       saveGuard(guard);
@@ -321,8 +433,106 @@ export function redeemPairingCode(root: string, channelId: string, rawCode: stri
   } catch (error) { failPairing(root, "redeem", error); }
   finally { db!.close(); }
   const updated = setChannelOwners(root, channelId, [...channel.ownerIds, userId]);
-  recordActivity(root, channel.profile, "pairing-redeemed", "Paired telegram user " + userId + " as an owner of channel " + channel.name);
+  recordActivity(root, channel.profile, "pairing-redeemed", pairingRedeemedLedgerSummary(userId, channel.name));
   return { ok: true, channel: updated };
+}
+
+// The ONE writers for the pairing lifecycle's activity lines,
+// so the history scorecard's parsers below can never drift
+// from the seams they count. The shapes are byte-identical to
+// what issuePairingCode, redeemPairingCode, and its lockout
+// branch wrote inline before these writers existed.
+export function pairingIssuedLedgerSummary(channelName: string, expiresAt: string): string {
+  return "Pairing code issued for channel " + channelName + " (expires " + expiresAt + ")";
+}
+export function pairingRedeemedLedgerSummary(userId: number, channelName: string): string {
+  return "Paired telegram user " + String(userId) + " as an owner of channel " + channelName;
+}
+export function pairingLockoutLedgerSummary(channelName: string, lockedUntil: string): string {
+  return "Pairing locked for channel " + channelName + " until " + lockedUntil + " after repeated failed attempts";
+}
+
+// The pairing history scorecard (2026-11-21, the
+// measured-proof series): every pairing lifecycle event has
+// ledgered as a pairing-issued / pairing-redeemed /
+// pairing-lockout line since pairing landed - until now as
+// inline concatenation at the seams, with no ONE writer and
+// no fold, so how many codes were ever issued, how many
+// redemptions ever landed an owner, and whether the
+// anti-brute-force lockout has EVER tripped was invisible in
+// aggregate (pairingStatus reads only the current store - a
+// lockout that tripped and expired leaves no surface
+// remembering it happened). A lockout is the security signal
+// of the three - someone burned the failure budget against
+// a channel - so the verdict is attention only when any
+// lockout was ever recorded or a line is unparseable, else
+// clear. This text folds the three classes to counts only,
+// on ONE line: issued, redeemed, and lockout counts, the
+// distinct-channel count as a number only, and the total.
+// No stamp, no actor, no channel name, no user id, and no
+// verbatim summary enters the text - the summaries carry
+// channel names, expiry and lockout stamps, and the paired
+// user's id, which the fold consumes and never prints. A
+// pure read: it creates nothing, issues nothing, and redeems
+// nothing - the pairing seams themselves are untouched
+// beyond riding their ONE writers.
+export function parsePairingIssuedSummary(summary: string): { channel: string } | null {
+  const m = /^Pairing code issued for channel (.+) \(expires (\S+)\)$/.exec(summary);
+  if (!m || !m[1].trim()) return null;
+  if (!m[2].includes("T") || Number.isNaN(Date.parse(m[2]))) return null;
+  return { channel: m[1] };
+}
+export function parsePairingRedeemedSummary(summary: string): { channel: string } | null {
+  const m = /^Paired telegram user (\d+) as an owner of channel (.+)$/.exec(summary);
+  if (!m || !m[2].trim()) return null;
+  const userId = Number(m[1]);
+  if (!Number.isSafeInteger(userId) || userId <= 0) return null;
+  return { channel: m[2] };
+}
+export function parsePairingLockoutSummary(summary: string): { channel: string } | null {
+  const m = /^Pairing locked for channel (.+) until (\S+) after repeated failed attempts$/.exec(summary);
+  if (!m || !m[1].trim()) return null;
+  if (!m[2].includes("T") || Number.isNaN(Date.parse(m[2]))) return null;
+  return { channel: m[1] };
+}
+
+export function pairingHistoryScorecardText(root: string): string {
+  const issuedLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "pairing-issued" });
+  const redeemedLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "pairing-redeemed" });
+  const lockoutLines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "pairing-lockout" });
+  let issued = 0;
+  let redeemed = 0;
+  let lockouts = 0;
+  let unparseable = 0;
+  const channelNames = new Set<string>();
+  for (const line of issuedLines) {
+    const parsed = parsePairingIssuedSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    issued += 1;
+    channelNames.add(parsed.channel);
+  }
+  for (const line of redeemedLines) {
+    const parsed = parsePairingRedeemedSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    redeemed += 1;
+    channelNames.add(parsed.channel);
+  }
+  for (const line of lockoutLines) {
+    const parsed = parsePairingLockoutSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    lockouts += 1;
+    channelNames.add(parsed.channel);
+  }
+  const total = issuedLines.length + redeemedLines.length + lockoutLines.length;
+  const parts: string[] = [];
+  parts.push("Pairing history: " + (lockouts > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(issued) + " issued");
+  parts.push(String(redeemed) + " redeemed");
+  parts.push(String(lockouts) + " lockouts");
+  parts.push(String(channelNames.size) + " distinct channels");
+  parts.push(String(total) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 
 export interface PairingChannelStatus { channel: string; channelId: string; profile: string; owners: number; liveCode: boolean; codeExpiresAt: string | null; recentFailures: number; lockedUntil: string | null }

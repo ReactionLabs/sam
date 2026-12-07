@@ -4,7 +4,8 @@ import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
 import { minis } from "./minis.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
+import { errorReason } from "./error-reason.js";
 
 // The web door: how a person reaches their mini. Each mini can have one door,
 // addressed by an unguessable key in the path, the same pattern as the
@@ -163,9 +164,76 @@ export function doorFailureSummary(phase:DoorPhase,reason:string):string{
   return ("Door "+phase+" failed: "+clean).slice(0,200);
 }
 
+// The reason a door-failed line carries (census sprint
+// 2026-11-17): recordDoorFailure took error.message alone,
+// discarding error.cause. Now it composes through errorReason
+// (the 04:04 bridge seam): causeless errors keep their plain
+// message, a non-Error reads through String, bot-token segments
+// are redacted, and no record content ever enters the line.
+export function doorFailureReason(error:unknown):string{
+ return errorReason(error);
+}
+
 export function recordDoorFailure(root:string,phase:DoorPhase,error:unknown):void{
-  const reason=error instanceof Error?error.message:String(error);
+  const reason=doorFailureReason(error);
   recordActivity(root,"sam","door-failed",doorFailureSummary(phase,reason));
+}
+
+// The door failed history scorecard (2026-11-23, the
+// measured-proof series): the door store's touches ledger
+// every failure as a "door-failed" line through the ONE
+// writer above (doorFailureSummary, fixed shape "Door
+// <phase> failed: <reason>", capped 200; phases read /
+// resolve, ridden by recordDoorFailure from the load seam,
+// actor sam) - and while self-work's classifyDefect labels
+// single lines and the door history scorecard folds the
+// guard's blocked / lockout kinds, no surface folds this
+// kind, so a dead mini-doors.db - the store every web door
+// rides, where a failed resolve fails closed and a
+// legitimate key holder's door dies outright - could fail
+// every touch with nothing counting the class in aggregate.
+// Every failure line is by construction a store touch that
+// did not complete, so the verdict is attention when any
+// failure was ever recorded or any line is unparseable,
+// else clear. This parser is strict: only the two phases
+// the writer writes parse, and a non-empty reason is
+// required and consumed, never printed - a reason can carry
+// a store path and never surfaces here, and no door record
+// (a door key is a P10 bearer credential) ever enters the
+// fold. A line from any other kind never parses. A pure
+// read: it creates nothing, updates nothing, and reads no
+// door record - the store seams themselves are untouched.
+export function parseDoorFailedSummary(summary:string):{phase:DoorPhase}|null{
+  const m=/^Door (read|resolve) failed: ([\s\S]+)$/.exec(summary);
+  if(!m)return null;
+  if(!(m[2]??"").trim())return null;
+  return {phase:m[1] as DoorPhase};
+}
+
+export function doorFailedHistoryScorecardText(root:string):string{
+  const lines=readActivity(root,Number.MAX_SAFE_INTEGER,{kind:"door-failed"});
+  let failed=0;
+  let unparseable=0;
+  let read=0;
+  let resolveCount=0;
+  for(const line of lines){
+    const parsed=parseDoorFailedSummary(line.summary);
+    if(parsed){
+      failed+=1;
+      if(parsed.phase==="read")read+=1;
+      else resolveCount+=1;
+      continue;
+    }
+    unparseable+=1;
+  }
+  const parts:string[]=[];
+  parts.push("Door failed history: "+(failed>0||unparseable>0?"attention":"clear"));
+  parts.push(String(failed)+" failed");
+  parts.push(String(read)+" read");
+  parts.push(String(resolveCount)+" resolve");
+  parts.push(String(lines.length)+" total");
+  if(unparseable>0)parts.push(String(unparseable)+" unparseable");
+  return parts.join(", ");
 }
 
 function tagDoorLedgered(error:unknown):void{
@@ -213,9 +281,41 @@ export function listDoors(root:string,now=Date.now()):DoorAudit[]{
   const file=load(root);
   return file.doors.map(door=>({mini:door.mini,enabled:door.enabled,expired:now>=Date.parse(doorExpiry(door)),created_at:door.created_at,expires_at:doorExpiry(door),keyVersion:door.keyVersion??1,homeLink:!!door.homeLink,mode:door.mode??"owner",sessions:file.sessions.filter(s=>s.mini===door.mini).length}));
 }
+function foldDoorName(name:string):string{
+  return name.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"");
+}
+/** The ONE source carrying the mini-door name refusal
+ *  (refusal-class sweep, 2026-11-27): issueDoorKey, the ONE
+ *  seam every door key issue rides, refused a name that is
+ *  not a valid door name with the bare "Mini not found" -
+ *  echoing no value, naming none of the valid names, and
+ *  offering no fold correction, so a folded name ("Dip",
+ *  "Second Shift") dead-ended at the door that ISSUES a
+ *  bearer credential. The valid names are a registry: "sam"
+ *  (the core itself - the main SAM gets a door too, not just
+ *  the minis) plus every registered mini. miniDoorBlocker
+ *  carries the refusal (value echoed, door names named as
+ *  the registry, fold correction when exactly one name
+ *  matches folded for case and separators); the registry is
+ *  dynamic per install, so the exactly-one-match rule is
+ *  what keeps a correction unambiguous. issueDoorKey throws
+ *  it before any key is generated or any door row written.
+ *  disableDoor keeps its boolean contract for internal
+ *  callers (an unknown name is a no-op false); the CLI
+ *  door-off door reads the issued-doors registry through
+ *  doorOffBlocker below before it calls it. Null means
+ *  the name can be issued a door. */
+export function miniDoorBlocker(root:string,value:unknown):string|null{
+  const names=["sam",...minis(root).map(m=>m.name)];
+  if(typeof value==="string"&&names.includes(value))return null;
+  const target=typeof value==="string"?foldDoorName(value):"";
+  const matches=target?names.filter(n=>foldDoorName(n)===target):[];
+  const fix=matches.length===1?matches[0]!:null;
+  return "Unknown mini \""+String(value)+"\". Minis: "+names.join(", ")+(fix?". Did you mean \""+fix+"\"?":"");
+}
 export function issueDoorKey(root:string,miniName:string,opts?:{homeLink?:boolean;visitor?:boolean}):string{
-  // "sam" is the core itself: the main SAM gets a door too, not just the minis.
-  if(miniName!=="sam"&&!minis(root).some(m=>m.name===miniName))throw new Error("Mini not found");
+  const nameBlocker=miniDoorBlocker(root,miniName);
+  if(nameBlocker)throw new Error(nameBlocker);
   const key=randomBytes(32).toString("hex");
   const now=new Date();
   // Door mode (P12): an owner door is the mini's own person talking; a
@@ -255,6 +355,67 @@ export function disableDoor(root:string,miniName:string):boolean{
     db.prepare("UPDATE mini_doors SET data = ? WHERE mini = ?").run(JSON.stringify(door),miniName);
     return true;
   }finally{db.close();}
+}
+/** How one issued door is named in a door-off refusal:
+ *  its mini name and its enabled state ONLY. A door's
+ *  key hash is the bearer secret itself and never
+ *  enters a refusal. */
+export function describeDoorState(door:Door):string{
+  return door.mini+" ("+(door.enabled?"enabled":"disabled")+")";
+}
+/** The ONE source carrying the door-off refusal
+ *  (refusal-class sweep, 2026-11-28): the CLI `minis
+ *  door-off <name>` door rode disableDoor alone, so an
+ *  unknown name - or a real mini's name typed folded
+ *  ("SAM", "Second Shift") - silently returned
+ *  {disabled:false} with exit 0, naming nothing, at
+ *  the door that CLOSES a bearer-token web door: a
+ *  door-off the owner believes landed leaves the door
+ *  resolving, and a name with no door issued, and a
+ *  door already disabled, all read exactly the same
+ *  false. The registry for THIS door is the issued
+ *  doors alone - miniDoorBlocker is not its source:
+ *  its registry is door NAMES (sam + the minis, door
+ *  or no door), and a name with no door issued must
+ *  not read as disablable. An exact name carrying an
+ *  enabled door reads no blocker; an exact name whose
+ *  door is already disabled refuses naming that state;
+ *  an exact valid door name with no door issued
+ *  refuses naming that; anything else refuses with
+ *  the value echoed, the issued doors named as the
+ *  registry (name and state only, via
+ *  describeDoorState), and a fold correction when
+ *  exactly one issued door's name matches folded for
+ *  case and separators. Null means the name carries
+ *  an enabled door that can be disabled. */
+export function doorOffBlocker(root:string,value:unknown):string|null{
+  const doors=load(root).doors;
+  const registry=doors.length?doors.map(describeDoorState).join(", "):"none issued";
+  if(typeof value==="string"){
+    const door=doors.find(d=>d.mini===value);
+    if(door){
+      if(door.enabled)return null;
+      return "Door for \""+value+"\" is already disabled. Doors: "+registry;
+    }
+    const names=["sam",...minis(root).map(m=>m.name)];
+    if(names.includes(value))return "No door issued for \""+value+"\" - nothing to disable. Doors: "+registry;
+  }
+  const target=typeof value==="string"?foldDoorName(value):"";
+  const matches=target?doors.filter(d=>foldDoorName(d.mini)===target):[];
+  const fix=matches.length===1?matches[0]!.mini:null;
+  return "Unknown door \""+String(value)+"\". Doors: "+registry+(fix?". Did you mean \""+fix+"\"?":"");
+}
+/** Resolve a door-off target: the exact name of an
+ *  issued, still-enabled door, or throw doorOffBlocker.
+ *  The CLI door-off door resolves through here before
+ *  anything is disabled and disables by the resolved
+ *  name; disableDoor keeps its boolean contract for
+ *  internal callers - the store seam stays permissive
+ *  by design. */
+export function findDoorToDisable(root:string,value:unknown):string{
+  const blocker=doorOffBlocker(root,value);
+  if(blocker)throw new Error(blocker);
+  return value as string;
 }
 export function doorEnabled(root:string,miniName:string):boolean{return load(root).doors.some(d=>d.mini===miniName&&doorLive(d));}
 function keyShapeOk(key:string):boolean{return /^[0-9a-f]{32}$/.test(key)||/^[0-9a-f]{64}$/.test(key);}

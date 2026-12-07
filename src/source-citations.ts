@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { openDatabase } from "./sqlite.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
+import { errorReason } from "./error-reason.js";
 
 /**
  * Perplexity-style source citations for factual answers (Dip ruling
@@ -166,6 +167,23 @@ export function describeToolSources(name: string, args: Record<string, unknown>,
       if (!rec || typeof rec.text !== "string") return [];
       return [{ kind: "doc", descriptor: "morning brief (sam_brief)" }];
     }
+    case "sam_address_book": {
+      // The Address Book (2026-11-16): a recall (show) grounds the
+      // person's entry, a list grounds the index - the reply cites
+      // the people file it actually read. A save is an action and
+      // grounds nothing, exactly like every other write.
+      const action = argStr("action");
+      if (action === "show" && rec && rec.found === true) {
+        const display = typeof rec.display === "string" ? rec.display : argStr("name");
+        const slug = typeof rec.slug === "string" ? rec.slug : "";
+        if (!display) return [];
+        return [{ kind: "doc", descriptor: capDescriptor("Address Book entry: " + display + (slug ? " (.sam/address-book/" + slug + ".md)" : "")) }];
+      }
+      if (action === "list") {
+        return [{ kind: "doc", descriptor: "Address Book index (.sam/address-book/INDEX.md)" }];
+      }
+      return [];
+    }
     default:
       return [];
   }
@@ -224,13 +242,69 @@ export function peekRunSources(chatId: string, userMessageId: string): RunSource
 // crosses two dispatch wrappers is numbered exactly once.
 // ----------------------------------------------------------------
 
+/** The reason a source-citation-failed line carries
+ * (census sprint 2026-11-17): sourceCitationFailureSummary
+ * took error.message alone, discarding error.cause. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no source content ever enters the line. */
+export function sourceCitationFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
 export function sourceCitationFailureSummary(phase: string, error: unknown): string {
-  const reason = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 160);
+  const reason = sourceCitationFailureReason(error).replace(/\s+/g, " ").slice(0, 160);
   return "Source citation " + phase + " failed: " + reason;
 }
 
 function recordSourceFailure(root: string, actor: string, phase: string, error: unknown): void {
   try { recordActivity(root, actor, "source-citation-failed", sourceCitationFailureSummary(phase, error)); } catch { /* the ledger never breaks a turn */ }
+}
+
+// The source citation failed history scorecard (2026-11-22, the
+// measured-proof series): the citation plumbing ledgers every
+// failure as a "source-citation-failed" line through the ONE
+// writer sourceCitationFailureSummary above, ridden by the one
+// seam recordSourceFailure - but the class was never folded, so
+// how often a citation failed to annotate or attach was
+// invisible in aggregate. The existing source-citation
+// scorecards fold only the successful attaches and the
+// rejections, never the failure lines. The parser learns only
+// the two fixed phases the seam writes ("annotate" from
+// annotateToolResult, "attach" from attachReplySources); a
+// reason is consumed and never printed, and a line from any
+// other kind never parses. The fold is counts only: no stamp,
+// no actor, no phase name, no verbatim reason.
+export function parseSourceCitationFailedSummary(summary: string): { phase: string } | null {
+  const m = /^Source citation (annotate|attach) failed: ([\s\S]+)$/.exec(summary);
+  if (!m) return null;
+  const reason = m[2] ?? "";
+  if (!reason.trim()) return null;
+  return { phase: m[1] ?? "" };
+}
+
+export function sourceCitationFailedHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "source-citation-failed" });
+  let failed = 0;
+  let unparseable = 0;
+  const phases = new Set<string>();
+  for (const line of lines) {
+    const parsed = parseSourceCitationFailedSummary(line.summary);
+    if (parsed) {
+      failed += 1;
+      phases.add(parsed.phase);
+      continue;
+    }
+    unparseable += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Source citation failed history: " + (failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(failed) + " failed");
+  parts.push(String(phases.size) + " distinct phases");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 
 export function annotateToolResult(root: string, input: {
@@ -320,6 +394,110 @@ export function processReplySources(root: string, input: { chatId: string; userM
     text = text + "\n\nSources:\n" + sources.map(s => "[" + s.n + "] " + s.descriptor).join("\n");
   }
   return { text, sources, registered, rejectedCount };
+}
+
+// The source-citation rejection scorecard (2026-11-18, the
+// measured-proof series): the citation pass above ledgers
+// every reply that tried to cite a number outside its run's
+// registered sources as a "source-citation-rejected" line,
+// in the one fixed shape processReplySources writes - the
+// rejected count and the registered count that reply was
+// offered. Self-work classifies the kind, but no daily
+// surface ever counted it, so a model that started
+// fabricating citations regularly was invisible until the
+// owner read a reply closely. This text folds the whole
+// ledger's rejection lines to counts only: the replies with
+// rejections, the summed rejected citations, and the summed
+// registered sources. A summary matching the fixed shape's
+// counts in neither place counts as a rejection and
+// contributes no counts, and is never printed. No stamp, no
+// chat id, no actor, no source descriptor, no verbatim
+// summary enters the text, so a day no reply fabricates a
+// citation is byte-identical and P3-silent, and the first
+// new fabricated citation is the news. A pure read: it
+// creates nothing, spends no model call, and retries
+// nothing - the ledger and the citation pass are untouched.
+export function parseSourceCitationRejection(summary: string): { rejected: number; registered: number } | null {
+  const m = /^Source citation rejected in chat [0-9a-f]+: the reply cited (\d+) source number\(s\) outside this run's registered sources \((\d+) registered\);/.exec(summary);
+  if (!m) return null;
+  return { rejected: Number(m[1]), registered: Number(m[2]) };
+}
+export function sourceCitationRejectionScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "source-citation-rejected" });
+  let rejected = 0;
+  let registered = 0;
+  for (const line of lines) {
+    const parsed = parseSourceCitationRejection(line.summary);
+    if (parsed) { rejected += parsed.rejected; registered += parsed.registered; }
+  }
+  const out: string[] = [];
+  out.push("Source citation rejections: " + (lines.length > 0 ? "attention" : "clear"));
+  out.push("Replies with rejections: " + String(lines.length));
+  out.push("Rejected citations: " + String(rejected));
+  out.push("Registered sources: " + String(registered));
+  out.push("Note: counts only, cumulative over the activity ledger - the scorecard never retries a reply or prints a source; a new fabricated citation is the news");
+  return out.join("\n");
+}
+
+// The ONE writer for the positive citation line: a turn that
+// saved a reply with a Sources list attached ledgers exactly
+// this shape (the chat id's first 8, the cited count, the
+// registered count), so the writer and the scorecard's parser
+// below can never drift.
+export function sourceCitationLedgerSummary(chatId: string, cited: number, registered: number): string {
+  return "Sources attached in chat " + chatId.slice(0, 8) + ": " + String(cited) + " cited of " + String(registered) + " registered this run";
+}
+
+// The source-citation scorecard (2026-11-19, the
+// measured-proof series): the rejection scorecard above has
+// counted fabricated citations since 2026-11-18, but the
+// positive class - replies that actually attached a Sources
+// list, ledgered as "source-citation" lines in the one fixed
+// shape sourceCitationLedgerSummary writes - was never
+// folded, so whether SAM grounds its replies at all, and
+// what share of a run's registered sources its replies
+// actually cite, was invisible in aggregate. This text folds
+// the whole ledger's source-citation lines to counts only:
+// the replies with sources, the summed cited and registered
+// counts, and the distinct-chat count as a NUMBER only
+// (counted from the lines' chat ids, which are never
+// printed). A summary matching the fixed shape counts as a
+// reply and contributes nothing else, and is never printed.
+// The verdict is attention only when a line is unparseable,
+// else clear - attached sources are the healthy case, not
+// news by themselves. No stamp, no actor, no chat id, no
+// source descriptor, no verbatim summary enters the text, so
+// a day no reply attaches sources is byte-identical and
+// P3-silent, and a malformed line or a mix shift is the
+// news. A pure read: it creates nothing, spends no model
+// call, and retries nothing - the ledger and the citation
+// pass are untouched.
+export function parseSourceCitation(summary: string): { chatId: string; cited: number; registered: number } | null {
+  const m = /^Sources attached in chat ([0-9a-f]+): (\d+) cited of (\d+) registered this run$/.exec(summary);
+  if (!m) return null;
+  return { chatId: m[1], cited: Number(m[2]), registered: Number(m[3]) };
+}
+export function sourceCitationScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "source-citation" });
+  let cited = 0;
+  let registered = 0;
+  let unparseable = 0;
+  const chats = new Set<string>();
+  for (const line of lines) {
+    const parsed = parseSourceCitation(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    cited += parsed.cited;
+    registered += parsed.registered;
+    chats.add(parsed.chatId);
+  }
+  const out: string[] = [];
+  out.push("Source citations: " + (unparseable > 0 ? "attention" : "clear"));
+  out.push("Replies with sources: " + String(lines.length));
+  out.push("Cited sources: " + String(cited));
+  out.push("Registered sources: " + String(registered));
+  out.push("Distinct chats: " + String(chats.size));
+  out.push("Note: counts only, cumulative over the activity ledger - the scorecard never attaches a source or prints one; a malformed line or a mix shift is the news");
+  return out.join("\n");
 }
 
 // ----------------------------------------------------------------

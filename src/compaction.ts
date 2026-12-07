@@ -1,11 +1,12 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { ChatStore, type ChatCompaction, type ChatMessage } from "./chats.js";
+import { ChatStore, chatShowBlocker, findChatForShow, type ChatCompaction, type ChatMessage, type ChatRecord } from "./chats.js";
 import { MemoryStore } from "./memory.js";
 import { episodeScope } from "./episodes.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
 import { activeSuppressions, needleMatches, recordSuppressionBlock, MemorySuppressedError, type CaptureSuppression } from "./capture-guard.js";
 import { readLawSnapshot, verifyLawAcrossFold, recordFenceIntegrityFailure, fenceIntegrityFailureSummary, digestLaw, type LawSnapshot } from "./fence-integrity.js";
+import { errorReason } from "./error-reason.js";
 
 // Context compression with a memory flush (Plan Phase A, item 2 - the
 // Hermes/OpenClaw runtime spine). Before this, agent-turn built every
@@ -125,9 +126,89 @@ export function compactionFailureSummary(chatId: string, phase: string, reason: 
   return ("Compaction " + phase + " failed for chat " + chatId.slice(0, 8) + ": " + clean).slice(0, 200);
 }
 
+/**
+ * The reason a compaction-failed line carries (census sprint
+ * 2026-11-17): recordCompactionFailure took error.message alone,
+ * discarding error.cause, so a failure whose wrapper hid
+ * its cause was countable but never diagnosable. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no record content ever enters the line. */
+export function compactionFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
 export function recordCompactionFailure(root: string, actor: string, chatId: string, phase: string, error: unknown): void {
-  const reason = error instanceof Error ? error.message : String(error);
+  const reason = compactionFailureReason(error);
   recordActivity(root, actor, "compaction-failed", compactionFailureSummary(chatId, phase, reason));
+}
+
+export type CompactionPhase = "read" | "flush" | "save";
+
+// The compaction failed history scorecard (2026-11-23, the
+// measured-proof series): the fold's three durable steps ledger
+// every failure as a "compaction-failed" line through the ONE
+// writer above (compactionFailureSummary, fixed shape "Compaction
+// <phase> failed for chat <8-char prefix>: <reason>", capped 200;
+// phases read / flush / save, ridden by recordCompactionFailure
+// from the fold seams, actor the acting profile) - and while
+// self-work's classifyDefect labels single lines and the success
+// side carries its own fold (compactionScorecardText over the
+// "compaction" kind), no surface folds this kind, so a wedged
+// fold - a locked or corrupt store is all it takes - could fail
+// every later turn on a chat (a flush failure means the chat
+// never compacts at all) with nothing counting the class in
+// aggregate. Every failure line is by construction a fold step
+// that did not complete, so the verdict is attention when any
+// failure was ever recorded or any line is unparseable, else
+// clear. This parser is strict: only the three phases the writer
+// writes parse, the chat segment must be exactly the writer's
+// 8-char slice (a longer segment never parses), and a non-empty
+// reason is required and consumed, never printed - a reason can
+// carry a store path and never surfaces here, and no chat id
+// beyond its counted prefix, message content, or digest text
+// ever enters the fold (distinct chats surface as a number
+// only). A line from any other kind never parses. A pure read:
+// it creates nothing, updates nothing, and folds nothing - the
+// fold seams themselves are untouched.
+export function parseCompactionFailedSummary(summary: string): { phase: CompactionPhase; chat: string } | null {
+  const m = /^Compaction (read|flush|save) failed for chat ([A-Za-z0-9_-]{8}): ([\s\S]+)$/.exec(summary);
+  if (!m) return null;
+  if (!(m[3] ?? "").trim()) return null;
+  return { phase: m[1] as CompactionPhase, chat: m[2] ?? "" };
+}
+
+export function compactionFailedHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "compaction-failed" });
+  let failed = 0;
+  let unparseable = 0;
+  let read = 0;
+  let flush = 0;
+  let save = 0;
+  const chats = new Set<string>();
+  for (const line of lines) {
+    const parsed = parseCompactionFailedSummary(line.summary);
+    if (parsed) {
+      failed += 1;
+      chats.add(parsed.chat);
+      if (parsed.phase === "read") read += 1;
+      else if (parsed.phase === "flush") flush += 1;
+      else save += 1;
+      continue;
+    }
+    unparseable += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Compaction failed history: " + (failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(failed) + " failed");
+  parts.push(String(read) + " read");
+  parts.push(String(flush) + " flush");
+  parts.push(String(save) + " save");
+  parts.push(String(chats.size) + " distinct chats");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 
 // The fence snapshot reader for both sides of a fold: a profile
@@ -243,8 +324,7 @@ export function buildChatContext(
       covered = boundary;
       compactedNow = true;
       recordActivity(root, profile, "compaction",
-        "Compacted chat " + chatId.slice(0, 8) + ": folded " + foldedCount + " messages (" + covered + " covered), " +
-        (history.length - covered) + " kept verbatim" + (visitor ? ", visitor chat (no memory flush)" : ", memory flush written first"));
+        compactionLedgerSummary(chatId, foldedCount, covered, history.length - covered, visitor));
     }
   }
   let kept = summary ? history.slice(covered) : history.slice(-COMPACT_TRIGGER_MESSAGES);
@@ -255,12 +335,17 @@ export function buildChatContext(
 }
 
 // CLI/manual door onto the same fold: force a compaction of a stored
-// chat now, using its stored profile and visitor flag.
+// chat now, using its stored profile and visitor flag. The lookup
+// rides store.get, so the seam agrees with the chat registry the
+// gates resolve over (list({includeArchived:true})): a stored chat
+// in ANY state is foldable through this door, and only a truly
+// unknown id dies on the bare "Chat not found" internal callers
+// rely on.
 export function forceCompactChat(root: string, chatId: string): ChatContext & { chatId: string } {
   const store = new ChatStore(root);
   let history: ChatMessage[], profile = "sam", visitor = false;
   try {
-    const chat = store.list().find(c => c.id === chatId);
+    const chat = store.get(chatId);
     if (!chat) throw new Error("Chat not found");
     profile = chat.agent_name ?? "sam";
     visitor = chat.visitor === 1;
@@ -269,6 +354,130 @@ export function forceCompactChat(root: string, chatId: string): ChatContext & { 
   return { chatId, ...buildChatContext(root, { chatId, profile, visitor, history, force: true }) };
 }
 
+// The ONE writer for a fold's activity line, so the scorecard's
+// parser below can never drift from the seam it counts.
+export function compactionLedgerSummary(chatId: string, foldedCount: number, covered: number, keptVerbatim: number, visitor: boolean): string {
+  return "Compacted chat " + chatId.slice(0, 8) + ": folded " + foldedCount + " messages (" + covered + " covered), " +
+    keptVerbatim + " kept verbatim" + (visitor ? ", visitor chat (no memory flush)" : ", memory flush written first");
+}
+
+// The compaction scorecard (2026-11-18, the measured-proof
+// series): every successful fold ledgers one "compaction" line
+// carrying the chat id prefix and the fold's counts - but no
+// daily surface ever counted the folds, so a chat that stopped
+// compacting, or a fold habit that started chewing far more
+// history per fold, was invisible in aggregate. This text folds
+// those lines to counts only: the total folds, counts per fixed
+// route bucket (flushed / visitor / other), and the summed
+// folded and kept-verbatim counts parsed from the fixed
+// summaries. A summary matching no fixed shape counts as a fold
+// under "other" and contributes no counts, and no chat id is
+// ever printed. No stamp, no actor, and no verbatim summary
+// enters the text, so a day no chat folds is byte-identical and
+// P3-silent, and the first new fold is the news. A pure read:
+// it creates nothing, spends no model call, and folds nothing -
+// the ledger and the fold seam are untouched, and folding a
+// chat stays compaction's job. The failure side is measured
+// elsewhere: compaction-failed lines feed the self-work queue.
+const COMPACTION_ROUTES = ["flushed", "visitor", "other"] as const;
+export function parseCompactionSummary(summary: string): { folded: number; covered: number; kept: number; route: string } | null {
+  const m = /^Compacted chat \S+: folded (\d+) messages \((\d+) covered\), (\d+) kept verbatim(, visitor chat \(no memory flush\)|, memory flush written first)$/.exec(summary);
+  if (!m) return null;
+  return { folded: Number(m[1]), covered: Number(m[2]), kept: Number(m[3]), route: m[4].startsWith(", visitor") ? "visitor" : "flushed" };
+}
+export function compactionScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "compaction" });
+  const routes: Record<string, number> = {};
+  let folded = 0;
+  let kept = 0;
+  for (const line of lines) {
+    const parsed = parseCompactionSummary(line.summary);
+    const route = parsed ? parsed.route : "other";
+    routes[route] = (routes[route] ?? 0) + 1;
+    if (parsed) { folded += parsed.folded; kept += parsed.kept; }
+  }
+  const routeText = (COMPACTION_ROUTES as readonly string[]).filter(r => routes[r]).map(r => r + " " + String(routes[r])).join(", ") || "none";
+  const out: string[] = [];
+  out.push("Compactions: " + (lines.length > 0 ? "attention" : "clear"));
+  out.push("Folds: " + String(lines.length));
+  out.push("By route: " + routeText);
+  out.push("Messages folded: " + String(folded));
+  out.push("Kept verbatim: " + String(kept));
+  out.push("Note: counts only, cumulative over the activity ledger - the scorecard never folds a chat or prints a chat id or summary; a new fold is the news");
+  return out.join("\n");
+}
+
+/** The compaction gate for the compaction show door
+ *  (refusal-class sweep, 2026-11-29): CLI `compaction show
+ *  <chat>` rode getCompaction directly with a raw id, so
+ *  an unknown id printed {compacted:false} and exited 0 -
+ *  indistinguishable from a real chat that has simply not
+ *  folded yet - and a real COMPACTED chat's id typed folded
+ *  (upper-case, or without its hyphens) printed the same
+ *  {compacted:false}, affirmatively misreporting a folded
+ *  chat as unfolded, at the door the owner uses to read
+ *  back one chat's fold (how much history its summary
+ *  covers). The distinction the door owes is chat-exists
+ *  vs chat-unknown: a registered chat with no fold yet
+ *  legitimately reads compacted:false, so the gate is
+ *  resolution only, over the CHAT registry - and that
+ *  registry already has its ONE source, the chats show
+ *  gate in chats.ts (chatShowBlocker / findChatForShow,
+ *  the registry list({includeArchived:true}) described
+ *  only by id, profile, and state, with the fold
+ *  correction). compactionShowBlocker and
+ *  findChatForCompactionShow are this door's names over
+ *  that same source, so the compaction show door and the
+ *  chats doors can never drift: an exact chat id in ANY
+ *  state reads no blocker (an archived chat's fold stays
+ *  inspectable); anything else refuses with the chats
+ *  gate's own text before anything is read back. The CLI
+ *  door rides the resolved canonical id into
+ *  getCompaction, so a folded spelling of a compacted
+ *  chat refuses with the correction instead of reporting
+ *  compacted:false. getCompaction keeps its null contract
+ *  for internal callers (buildChatContext and the
+ *  compaction tests ride it) - the seam stays permissive
+ *  by design. */
+export function compactionShowBlocker(root: string, value: unknown): string | null {
+  return chatShowBlocker(root, value);
+}
+export function findChatForCompactionShow(root: string, id: string): ChatRecord {
+  return findChatForShow(root, id);
+}
+/** The compaction gate for the compaction run door
+ *  (refusal-class sweep, 2026-11-29): CLI `compaction run
+ *  <chat>` rode forceCompactChat directly with a raw id,
+ *  so an unknown id - or a real chat id typed folded
+ *  (upper-case, or without its hyphens) - died on the bare
+ *  "Chat not found", echoing not even the value, naming no
+ *  registry and offering no fold correction, at the door
+ *  the owner uses to fold one chat's older turns on
+ *  demand. Worse, the seam's own lookup rode the
+ *  active-only list, so even the EXACT id of an archived
+ *  chat died the same way while the show door read its
+ *  fold back fine - the two compaction doors disagreed
+ *  about which chats exist. The gate is resolution only,
+ *  over the same ONE source as the show door (the chats
+ *  show gate in chats.ts), so all three doors can never
+ *  drift: an exact chat id in ANY state reads no blocker;
+ *  anything else refuses with the chats gate's own text
+ *  before anything is folded. The CLI door rides the
+ *  resolved canonical id into forceCompactChat, whose
+ *  lookup now rides store.get so the seam agrees with the
+ *  registry (an archived chat folds through the manual
+ *  door exactly as its fold reads back through show);
+ *  forceCompactChat keeps its bare "Chat not found"
+ *  contract for internal callers that pass a constructed
+ *  id (the eval battery, the capture-guard suite) - the
+ *  seam stays as it is by design. A refused run folds
+ *  nothing and writes no flush. */
+export function compactionRunBlocker(root: string, value: unknown): string | null {
+  return chatShowBlocker(root, value);
+}
+export function findChatForCompactionRun(root: string, id: string): ChatRecord {
+  return findChatForShow(root, id);
+}
 export function getCompaction(root: string, chatId: string): ChatCompaction | null {
   const store = new ChatStore(root);
   try { return store.getCompaction(chatId); } finally { store.close(); }

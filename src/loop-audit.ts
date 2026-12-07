@@ -3,12 +3,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
+import { auditStoreTouch } from "./audit-store-failure.js";
 import { budgetFallbackAnswer, toolBudget, trimHistoryForRetry } from "./budgets.js";
 import { loaderLoopFallbackAnswer } from "./tool-tiers.js";
 import { recordChange, recordVerification, verificationGate, verificationStatus, type VerificationStatus } from "./verification.js";
 import { dueLoops, openLoop, openLoopCount, updateOpenLoop } from "./loops.js";
-import { codeVerificationNote, failureSignature, repeatedFailureStubContent, toolResultError } from "./loop-guards.js";
+import { codeVerificationLedgerNote, codeVerificationOwnerLine, failureSignature, repeatedFailureStubContent, toolResultError, scratchScriptPath, isCodeSearchCall, TurnEconomyGuard, CODE_SEARCH_LIMIT, REACH_CALL_LIMIT } from "./loop-guards.js";
 
 /**
  * The loop audit (HARNESS INTELLIGENCE item 3, Dip 2026-11-11):
@@ -91,7 +92,7 @@ interface CheckSpec { id: string; label: string; missing: string; run: () => boo
 const DIMENSIONS: Array<{ id: string; label: string; checks: CheckSpec[] }> = [
   { id: "verify", label: "Verify before claiming", checks: [
     { id: "verify-gate", label: "the verification gate refuses an unverified change and closes a verified one", missing: "a verification gate that closes only on a fresh build AND test pass after the last change", run: verifyGateCheck },
-    { id: "verify-note", label: "a code-changing chat turn closes with a verification note unless the ledger reads verified", missing: "the deterministic verification note appended to a code-changing chat turn's reply when the ledger does not read verified", run: () => { const note = codeVerificationNote(unverifiedStatus()); return note !== null && note.includes("src/probe.ts") && /not verified/.test(note) && codeVerificationNote({ ...unverifiedStatus(), state: "verified", pendingChanges: [] }) === null && codeVerificationNote({ ...unverifiedStatus(), state: "failed" }) !== null; } },
+    { id: "verify-note", label: "a code-changing chat turn records its verification bookkeeping in the ledger and tells the owner in at most one plain line", missing: "the split verification close (Dip, 2026-11-15): full bookkeeping with file names for the activity ledger, one plain owner sentence with no file list or machinery for the chat reply, both silent when the ledger reads verified", run: () => { const ledger = codeVerificationLedgerNote(unverifiedStatus()); const owner = codeVerificationOwnerLine(unverifiedStatus()); const ownerFailed = codeVerificationOwnerLine({ ...unverifiedStatus(), state: "failed" }); return ledger !== null && ledger.includes("src/probe.ts") && /not verified/.test(ledger) && codeVerificationLedgerNote({ ...unverifiedStatus(), state: "verified", pendingChanges: [] }) === null && codeVerificationLedgerNote({ ...unverifiedStatus(), state: "failed" }) !== null && owner !== null && !owner.includes("src/probe.ts") && !/Verification note/.test(owner) && !owner.includes("\n") && ownerFailed !== null && codeVerificationOwnerLine({ ...unverifiedStatus(), state: "verified", pendingChanges: [] }) === null; } },
   ] },
   { id: "repair", label: "Tool-failure repair", checks: [
     { id: "repair-signature", label: "a repeated call is recognized by name plus stable-ordered arguments", missing: "a failure signature over the tool name and its arguments with stable key ordering", run: () => failureSignature("sam_code", { b: 1, a: { d: 2, c: 3 } }) === failureSignature("sam_code", { a: { c: 3, d: 2 }, b: 1 }) && failureSignature("sam_code", { a: 1 }) !== failureSignature("sam_code", { a: 2 }) && failureSignature("sam_code", { a: 1 }) !== failureSignature("sam_read", { a: 1 }) },
@@ -101,6 +102,28 @@ const DIMENSIONS: Array<{ id: string; label: string; checks: CheckSpec[] }> = [
   { id: "planning", label: "Planning and budget spend", checks: [
     { id: "planning-budgets", label: "budgets tier by route: background goes deeper than chat, chat at least as deep as a heartbeat poll", missing: "route-tiered tool budgets (background deeper than chat, chat at least a heartbeat poll's)", run: () => { const h = toolBudget("heartbeat"); const c = toolBudget("chat"); const b = toolBudget("background"); return b.rounds > c.rounds && b.maxCalls > c.maxCalls && c.maxCalls >= h.maxCalls && c.rounds >= h.rounds; } },
     { id: "planning-due-loops", label: "an open loop is stored, reads back due on its schedule, and counts as open", missing: "the open-loop store: a recorded question that comes due on schedule for the revisit engine", run: dueLoopCheck },
+    { id: "planning-economy", label: "a chat turn cannot escalate into an engineering session: scratch script creations are refused, code digging and research ride named tripwires, and a landed code change earns the digging back", missing: "the turn-economy guard (Dip, 2026-11-15): the scratch-script signature refused at creation, CODE_SEARCH_LIMIT / REACH_CALL_LIMIT wires stubbed past the limit with one ledger line per trip, the behavioral grant on a landed write/edit or a queued coding task", run: () => {
+      if (!scratchScriptPath("sam-find-orch.py") || !scratchScriptPath("tools/sam_grep.py") || !scratchScriptPath("find-routes.py")) return false;
+      if (scratchScriptPath("src/search.py") || scratchScriptPath("src/index.ts") || scratchScriptPath("sam-notes.md") || scratchScriptPath("scripts/install.sh")) return false;
+      if (!isCodeSearchCall("sam_code", { action: "read", path: "src/a.ts" }) || !isCodeSearchCall("sam_code", { action: "python", path: "x.py" }) || !isCodeSearchCall("sam_code", { action: "run", command: "git-log" })) return false;
+      if (isCodeSearchCall("sam_code", { action: "python", path: "x.py", sandbox: "scratch" }) || isCodeSearchCall("sam_code", { action: "run", command: "build" }) || isCodeSearchCall("sam_code", { action: "write", path: "a.py" })) return false;
+      const guard = new TurnEconomyGuard();
+      const missing = () => false;
+      const refused = guard.decide("sam_code", { action: "write", path: "sam-scan.py", content: "x" }, missing);
+      if (!refused || !/Scratch script write refused/.test(refused.stub) || refused.ledger?.kind !== "scratch-write-refused") return false;
+      // Replacing an existing file is project work, never scratch.
+      if (guard.decide("sam_code", { action: "write", path: "sam-scan.py", content: "x" }, () => true) !== null) return false;
+      for (let i = 0; i < CODE_SEARCH_LIMIT; i++) if (guard.decide("sam_code", { action: "read", path: "src/f" + i + ".ts" }, missing) !== null) return false;
+      const tripped = guard.decide("sam_code", { action: "read", path: "src/one-more.ts" }, missing);
+      if (!tripped || tripped.ledger?.kind !== "spelunk-tripwire" || !tripped.steer) return false;
+      // The grant is behavioral: a landed edit lifts the wire.
+      guard.noteSuccess("sam_code", { action: "edit", path: "src/f0.ts" });
+      if (guard.decide("sam_code", { action: "read", path: "src/still-fine.ts" }, missing) !== null) return false;
+      const research = new TurnEconomyGuard();
+      for (let i = 0; i < REACH_CALL_LIMIT; i++) if (research.decide("sam_reach", { channel: "web", action: "search", query: "q" + i }, missing) !== null) return false;
+      const researchTripped = research.decide("sam_reach", { channel: "web", action: "search", query: "one more" }, missing);
+      return !!researchTripped && researchTripped.ledger?.kind === "research-tripwire";
+    } },
   ] },
   { id: "endings", label: "Honest endings", checks: [
     { id: "endings-budget", label: "a budget ending names the checks that did not run and says the answer is incomplete", missing: "an honest budget fallback (the unfinished checks named, the answer marked incomplete)", run: () => { const text = budgetFallbackAnswer(["sam_code"], ["sam_brief"], 6); return text.includes("sam_brief") && /incomplete/.test(text); } },
@@ -194,6 +217,10 @@ function auditStoreExists(root: string): boolean {
  *  no store at all creates nothing. */
 export function readLoopAudit(root: string): LoopAudit | null {
   if (!auditStoreExists(root)) return null;
+  return auditStoreTouch(root, "loop-audit", "read", () => readLoopAuditRecord(root));
+}
+
+function readLoopAuditRecord(root: string): LoopAudit | null {
   const db = openAuditStore(root);
   try {
     const row = db.prepare("SELECT data FROM loop_audit WHERE id = 1").get() as { data: string } | undefined;
@@ -203,10 +230,12 @@ export function readLoopAudit(root: string): LoopAudit | null {
 }
 
 function saveLoopAudit(root: string, audit: LoopAudit): void {
-  const db = openAuditStore(root);
-  try {
-    db.prepare("INSERT INTO loop_audit (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data").run(JSON.stringify(audit));
-  } finally { db.close(); }
+  auditStoreTouch(root, "loop-audit", "write", () => {
+    const db = openAuditStore(root);
+    try {
+      db.prepare("INSERT INTO loop_audit (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data").run(JSON.stringify(audit));
+    } finally { db.close(); }
+  });
 }
 
 /** Run the audit over the live loop machinery and stores: build
@@ -215,14 +244,111 @@ function saveLoopAudit(root: string, audit: LoopAudit): void {
 export function runLoopAudit(root: string): LoopAudit {
   const audit = buildLoopAudit(root);
   saveLoopAudit(root, audit);
-  recordActivity(root, "sam", "loop-audit", "Loop audit recorded: " + String(audit.overall.passed) + "/" + String(audit.overall.total) + " checks, " + String(audit.findings.length) + " finding(s), verification " + audit.live.verification + ", open loops " + String(audit.live.openLoops) + " (" + String(audit.live.dueLoops) + " due)");
+  recordActivity(root, "sam", "loop-audit", loopAuditLedgerSummary(audit.overall.passed, audit.overall.total, audit.findings.length, audit.live.verification, audit.live.openLoops, audit.live.dueLoops));
   return audit;
 }
 
+// The ONE writer for the loop audit's activity line, so the
+// scorecard's parser below can never drift from the seam it
+// counts. The shape is byte-identical to what runLoopAudit
+// wrote inline before this writer existed.
+export function loopAuditLedgerSummary(passed: number, total: number, findings: number, verification: LoopLiveState["verification"], openLoops: number, dueLoops: number): string {
+  return "Loop audit recorded: " + String(passed) + "/" + String(total) + " checks, " + String(findings) + " finding(s), verification " + verification + ", open loops " + String(openLoops) + " (" + String(dueLoops) + " due)";
+}
+
+// The loop audit history scorecard (2026-11-20, the
+// measured-proof series): the audit's ledger class
+// (loop-audit) has ledgered one line per recorded run since
+// the audit landed, but the class was never folded - the
+// audit's own surfaces execute a run (loop-audit run) or
+// read the last one (loop-audit show, over a singleton
+// store holding ONE row), so how many runs ever recorded,
+// whether any run ever carried a finding, and how the live
+// loop state the audit measures (the verification ledger's
+// state, the open and due loop counts) has moved across
+// runs were invisible as a trend; a run that dropped a
+// check and later recovered would leave no daily surface
+// remembering it happened. Runs are the audit's own acts,
+// so the verdict is attention only when any finding was
+// ever recorded, any run measured a failed verification,
+// or a line is unparseable, else clear - a finding or a
+// failed verification is the news, and the verification
+// mix and loop counts ride the counts so the measured
+// install's state is visible without alarming on an
+// unverified reading (pending changes are ordinary work).
+// This text folds the class to counts only, on ONE line:
+// runs, the summed findings, the latest run's passed/total
+// checks, counts per fixed verification bucket, the latest
+// open and due loop counts, the peak open-loop count, and
+// the total. No stamp, no actor, no finding text, and no
+// verbatim summary enters the text - a finding names the
+// loop machinery that is missing and never surfaces here.
+// A pure read: it creates nothing, runs no audit, and
+// spends no model call - the audit seam itself is
+// untouched.
+export function parseLoopAuditSummary(summary: string): { passed: number; total: number; findings: number; verification: LoopLiveState["verification"]; openLoops: number; dueLoops: number } | null {
+  const m = /^Loop audit recorded: (\d+)\/(\d+) checks, (\d+) finding\(s\), verification (clean|verified|failed|unverified), open loops (\d+) \((\d+) due\)$/.exec(summary);
+  if (!m) return null;
+  const passed = Number(m[1]);
+  const total = Number(m[2]);
+  const openLoops = Number(m[5]);
+  const dueLoops = Number(m[6]);
+  if (total < 1 || passed > total || dueLoops > openLoops) return null;
+  return { passed, total, findings: Number(m[3]), verification: m[4] as LoopLiveState["verification"], openLoops, dueLoops };
+}
+
+export function loopAuditHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "loop-audit" });
+  let runs = 0;
+  let findings = 0;
+  let latestPassed = 0;
+  let latestTotal = 0;
+  let clean = 0;
+  let verified = 0;
+  let failed = 0;
+  let unverified = 0;
+  let latestOpen = 0;
+  let latestDue = 0;
+  let peakOpen = 0;
+  let unparseable = 0;
+  for (const line of lines) {
+    const parsed = parseLoopAuditSummary(line.summary);
+    if (!parsed) { unparseable += 1; continue; }
+    runs += 1;
+    findings += parsed.findings;
+    latestPassed = parsed.passed;
+    latestTotal = parsed.total;
+    if (parsed.verification === "clean") clean += 1;
+    else if (parsed.verification === "verified") verified += 1;
+    else if (parsed.verification === "failed") failed += 1;
+    else unverified += 1;
+    latestOpen = parsed.openLoops;
+    latestDue = parsed.dueLoops;
+    if (parsed.openLoops > peakOpen) peakOpen = parsed.openLoops;
+  }
+  const parts: string[] = [];
+  parts.push("Loop audit history: " + (findings > 0 || failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(runs) + " runs");
+  parts.push(String(findings) + " findings");
+  parts.push("latest " + String(latestPassed) + "/" + String(latestTotal) + " checks");
+  parts.push("verification clean " + String(clean) + " / verified " + String(verified) + " / failed " + String(failed) + " / unverified " + String(unverified));
+  parts.push("latest open loops " + String(latestOpen));
+  parts.push("latest due loops " + String(latestDue));
+  parts.push("peak open loops " + String(peakOpen));
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
+}
+
 /** The audit as plain text (the sam-loop-audit script job's
- *  stdout shape): the scorecard a person reads. */
+ *  stdout shape): the scorecard a person reads. It carries NO
+ *  clock reading - the recorded record keeps `at`, but the
+ *  text is P3-diffed by the daily script job, and an ISO stamp
+ *  is a date fact that would announce "changed" every day at
+ *  an identical score. Only the facts ride the text: the pass
+ *  counts, the named findings, the live loop state. */
 export function loopAuditText(audit: LoopAudit): string {
-  const lines: string[] = ["Loop audit - " + audit.at + " - " + String(audit.overall.passed) + "/" + String(audit.overall.total) + " checks passed"];
+  const lines: string[] = ["Loop audit - " + String(audit.overall.passed) + "/" + String(audit.overall.total) + " checks passed"];
   for (const dim of audit.dimensions) lines.push("- " + dim.label + ": " + String(dim.passed) + "/" + String(dim.total));
   if (audit.findings.length) {
     lines.push("", "Findings:");

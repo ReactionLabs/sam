@@ -3,7 +3,8 @@ import { join, resolve } from "node:path";
 import { openDatabase } from "./sqlite.js";
 import { ChatStore } from "./chats.js";
 import { isManagedChat, type ChatSearchHit } from "./chat-manage.js";
-import { recordActivity } from "./activity.js";
+import { readActivity, recordActivity } from "./activity.js";
+import { errorReason } from "./error-reason.js";
 
 /**
  * Clickable chat-history citations (GitHub issue #92, Dip 2026-11-14).
@@ -129,15 +130,80 @@ export interface ProcessedReply {
  * ledgers one citation-rejected line (never the reply text, never
  * the claimed id's target, which may not exist at all).
  */
+/** The ONE writer for the citation-rejected line, so the
+ * scorecard's parser below can never drift from the seam it
+ * counts. Its shape is byte-identical to what the citation
+ * pass wrote inline before this writer existed: the chat's
+ * 8-char prefix and the count of hits the run had recorded -
+ * never the reply text, never the claimed id. */
+export function citationRejectedLedgerSummary(chatId: string, hits: number): string {
+  return "Citation rejected in chat " + chatId.slice(0, 8) + ": the reply's marker named a source outside this run's chat-search results (" + hits + " hit(s) recorded); no citation attached";
+}
+
 export function processReplyCitations(root: string, input: { chatId: string; userMessageId: string | null; actor: string; text: string }): ProcessedReply {
   const hits = input.userMessageId ? consumeSearchHits(input.chatId, input.userMessageId) : [];
   const { text, messageIds } = extractCitationMarkers(input.text);
   if (!messageIds.length) return { text, hit: null, rejected: false };
   const hit = validateCitation(hits, messageIds[0]);
   if (hit) return { text, hit, rejected: false };
-  recordActivity(root, input.actor, "citation-rejected",
-    "Citation rejected in chat " + input.chatId.slice(0, 8) + ": the reply's marker named a source outside this run's chat-search results (" + hits.length + " hit(s) recorded); no citation attached");
+  recordActivity(root, input.actor, "citation-rejected", citationRejectedLedgerSummary(input.chatId, hits.length));
   return { text, hit: null, rejected: true };
+}
+
+// The citation rejected history scorecard (2026-11-24, the
+// measured-proof series): the citation pass ledgers every
+// fabricated chat citation as a "citation-rejected" line
+// through the ONE writer above (citationRejectedLedgerSummary,
+// fixed shape "Citation rejected in chat <8-char prefix>: the
+// reply's marker named a source outside this run's chat-search
+// results (<N> hit(s) recorded); no citation attached") - and
+// while self-work's classifyDefect labels single lines, the
+// chat citation scorecard folds only the successful attaches,
+// the chat-citation-failed fold counts the attach store's
+// failures, and the citation-rejection scorecard folds the
+// DIFFERENT "source-citation-rejected" kind (the reach path's
+// number citations), so no surface folds this kind: a model
+// that starts fabricating chat-history citations - markers
+// naming sources its own search never returned, the exact
+// fabrication shape the pass exists to strip - ships clean
+// replies with nothing counting the class in aggregate. Every
+// rejection line is by construction a fabricated marker that
+// was stripped, so the verdict is attention when any
+// rejection was ever recorded or any line is unparseable,
+// else clear. This parser is strict: only the writer's fixed
+// shape parses (an 8-char lowercase-hex chat prefix, the
+// writer's own slice of a chat id; a non-negative hit count,
+// consumed and never printed), and a line from any other kind
+// never parses. A pure read: it creates nothing, spends no
+// model call, and cites nothing - the citation pass itself is
+// untouched.
+export function parseCitationRejectedSummary(summary: string): { chat: string; hits: number } | null {
+  const m = /^Citation rejected in chat ([0-9a-f]{8}): the reply's marker named a source outside this run's chat-search results \((\d+) hit\(s\) recorded\); no citation attached$/.exec(summary);
+  if (!m) return null;
+  return { chat: m[1] ?? "", hits: Number(m[2]) };
+}
+
+export function citationRejectedHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "citation-rejected" });
+  let rejected = 0;
+  let unparseable = 0;
+  const chats = new Set<string>();
+  for (const line of lines) {
+    const parsed = parseCitationRejectedSummary(line.summary);
+    if (parsed) {
+      rejected += 1;
+      chats.add(parsed.chat);
+      continue;
+    }
+    unparseable += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Citation rejected history: " + (rejected > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(rejected) + " rejected");
+  parts.push(String(chats.size) + " distinct chats");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 
 // ----------------------------------------------------------------
@@ -150,13 +216,69 @@ function citationsDbFile(root: string): string {
   return join(resolve(root), ".sam", "chat-citations.db");
 }
 
+/** The reason a chat-citation-failed line carries (census
+ * sprint 2026-11-17): chatCitationFailureSummary took
+ * error.message alone, discarding error.cause. Now it
+ * composes through errorReason (the 04:04 bridge seam):
+ * causeless errors keep their plain message, a non-Error
+ * reads through String, bot-token segments are redacted,
+ * and no citation content ever enters the line. */
+export function chatCitationFailureReason(error: unknown): string {
+  return errorReason(error);
+}
+
 export function chatCitationFailureSummary(phase: string, error: unknown): string {
-  const reason = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 160);
+  const reason = chatCitationFailureReason(error).replace(/\s+/g, " ").slice(0, 160);
   return "Chat citation " + phase + " failed: " + reason;
 }
 
 function recordCitationFailure(root: string, actor: string, phase: string, error: unknown): void {
   try { recordActivity(root, actor, "chat-citation-failed", chatCitationFailureSummary(phase, error)); } catch { /* the ledger never breaks a turn */ }
+}
+
+// The chat citation failed history scorecard (2026-11-22, the
+// measured-proof series): the citation attach path ledgers every
+// failure as a "chat-citation-failed" line through the ONE writer
+// chatCitationFailureSummary above - but the class was never
+// folded, so how often a reply's citation failed to attach (the
+// reply carries on without its "Found in chat history" link) was
+// invisible in aggregate. The existing chat-citation scorecard
+// folds only the successful attaches, never the failure lines.
+// The parser learns only the one fixed phase the seam writes
+// ("attach": the sole recordCitationFailure call site is the
+// store write in attachCitation); a reason is consumed and never
+// printed, and a line from any other kind never parses. The fold
+// is counts only: no stamp, no actor, no phase name, no verbatim
+// reason.
+export function parseChatCitationFailedSummary(summary: string): { phase: string } | null {
+  const m = /^Chat citation (attach) failed: ([\s\S]+)$/.exec(summary);
+  if (!m) return null;
+  const reason = m[2] ?? "";
+  if (!reason.trim()) return null;
+  return { phase: m[1] ?? "" };
+}
+
+export function chatCitationFailedHistoryScorecardText(root: string): string {
+  const lines = readActivity(root, Number.MAX_SAFE_INTEGER, { kind: "chat-citation-failed" });
+  let failed = 0;
+  let unparseable = 0;
+  const phases = new Set<string>();
+  for (const line of lines) {
+    const parsed = parseChatCitationFailedSummary(line.summary);
+    if (parsed) {
+      failed += 1;
+      phases.add(parsed.phase);
+      continue;
+    }
+    unparseable += 1;
+  }
+  const parts: string[] = [];
+  parts.push("Chat citation failed history: " + (failed > 0 || unparseable > 0 ? "attention" : "clear"));
+  parts.push(String(failed) + " failed");
+  parts.push(String(phases.size) + " distinct phases");
+  parts.push(String(lines.length) + " total");
+  if (unparseable > 0) parts.push(String(unparseable) + " unparseable");
+  return parts.join(", ");
 }
 
 export function attachCitation(root: string, input: { messageId: string; chatId: string; actor: string; hit: ChatSearchHit }): boolean {

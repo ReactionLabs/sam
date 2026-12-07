@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, realpathSync, writeFileSync, renameSync, unlinkSync, openSync, closeSync, mkdirSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, writeFileSync, renameSync, unlinkSync, openSync, closeSync, mkdirSync } from "node:fs";
 import { recordChange } from "./verification.js";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -57,6 +57,199 @@ export function inspectProposal(root:string,id:string) {
   const original=readEditableFile(root,proposal.path);
   const stale=hash(Buffer.from(original))!==proposal.originalHash;
   return {file,proposal,original,stale};
+}
+export type EditProposalSummary = { id:string; path?:string };
+/** The edit proposal registry: the .sam/edit-<id>.json files
+ *  proposeEdit writes. Only the id (from the file name) and the
+ *  target path (parsed defensively) are ever surfaced; a
+ *  proposal's replacement content and digest never leave the
+ *  store through this list. Unreadable or malformed files are
+ *  described by id alone rather than failing the listing. */
+export function listEditProposals(root:string):EditProposalSummary[] {
+  const dir=proposalDir(root);
+  const summaries:EditProposalSummary[]=[];
+  for(const name of readdirSync(dir)) {
+    const match=/^edit-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json$/.exec(name);
+    if(!match) continue;
+    let path:string|undefined;
+    try {
+      const parsed=JSON.parse(readFileSync(join(dir,name),"utf8")) as {path?:unknown};
+      if(typeof parsed.path==="string") path=parsed.path;
+    } catch { /* described by id alone */ }
+    summaries.push(path?{id:match[1],path}:{id:match[1]});
+  }
+  return summaries.sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
+}
+function normalizeEditProposalId(id:string):string {
+  return id.toLowerCase().replace(/[^a-z0-9]+/g,"");
+}
+function describeEditProposal(p:EditProposalSummary):string {
+  return p.path?p.id+" (path \""+p.path+"\")":p.id;
+}
+/** The edit proposal gate for the edit review door
+ *  (refusal-class sweep, 2026-11-29): CLI `edit review <id>`
+ *  rode reviewEdit -> inspectProposal with a raw id, so an
+ *  unknown well-formed UUID died on a raw filesystem ENOENT
+ *  leaking the workspace path, and a real proposal id typed
+ *  folded (upper-case) died on the bare "Invalid proposal ID"
+ *  (inspectProposal's regex is lower-case only), naming no
+ *  registry and offering no fold correction, at the door the
+ *  owner uses to review a proposed replacement before
+ *  deciding on it. editReviewBlocker is the ONE source over
+ *  the edit proposal registry for this door: an exact id
+ *  reads no blocker (review is a pure read; it never writes
+ *  the target); anything else refuses with the value echoed
+ *  and the edit proposals named as the registry, each
+ *  described ONLY by id and target path via
+ *  describeEditProposal - a proposal's replacement content
+ *  and digest are the owner's pending work and never enter a
+ *  refusal - plus a fold correction when exactly one proposal
+ *  id matches folded for case and separators via
+ *  normalizeEditProposalId. findEditProposalForReview resolves
+ *  an exact id or throws the blocker, and the CLI door rides
+ *  the resolved canonical id into reviewEdit. inspectProposal
+ *  keeps its bare contracts for internal callers (review-ai's
+ *  deterministic pass and reject ride it directly once their
+ *  doors have resolved; apply resolves through its own gate) -
+ *  the seam stays as it is by design. */
+function editProposalRegistryBlocker(root:string,value:unknown):string|null {
+  const items=listEditProposals(root);
+  if(typeof value==="string" && items.some(p=>p.id===value)) return null;
+  const registry=items.length?items.map(describeEditProposal).join(", "):"none";
+  const target=typeof value==="string"?normalizeEditProposalId(value):"";
+  const matches=target?items.filter(p=>normalizeEditProposalId(p.id)===target):[];
+  const fix=matches.length===1?matches[0]:null;
+  return "Unknown edit proposal \""+String(value)+"\". Edit proposals: "+registry+(fix?". Did you mean \""+fix.id+"\"?":"");
+}
+function findEditProposalInRegistry(root:string,id:string,blocker:(root:string,value:unknown)=>string|null):EditProposalSummary {
+  const found=listEditProposals(root).find(p=>p.id===id);
+  if(found) return found;
+  throw new Error(blocker(root,id)??"Unknown edit proposal \""+id+"\"");
+}
+export function editReviewBlocker(root:string,value:unknown):string|null {
+  return editProposalRegistryBlocker(root,value);
+}
+export function findEditProposalForReview(root:string,id:string):EditProposalSummary {
+  return findEditProposalInRegistry(root,id,editReviewBlocker);
+}
+/** The edit proposal gate for the edit review-ai door
+ *  (refusal-class sweep, 2026-11-29): CLI `edit review-ai
+ *  <id>` rode reviewEditWithAi -> reviewEdit ->
+ *  inspectProposal with a raw id, so an unknown well-formed
+ *  UUID died on a raw filesystem ENOENT leaking the
+ *  workspace path, and a real proposal id typed folded
+ *  (upper-case) died on the bare "Invalid proposal ID",
+ *  naming no registry and offering no fold correction, at
+ *  the door the owner uses to get an independent advisory
+ *  AI review of a proposed replacement. Worse than the
+ *  review door's shape: the CLI checked model configuration
+ *  BEFORE the id was ever resolved, so on an unconfigured
+ *  install a wrong id died on a configuration error instead,
+ *  and the resolution now happens before any provider is
+ *  constructed, so a wrong id never spends a model call.
+ *  editReviewAiBlocker is the ONE source over the edit
+ *  proposal registry for this door; it shares the review
+ *  door's registry logic through
+ *  editProposalRegistryBlocker so the two review doors can
+ *  never drift: an exact id reads no blocker (review-ai is
+ *  advisory only and never applies or writes the target);
+ *  anything else refuses with the value echoed and the edit
+ *  proposals named as the registry, each described ONLY by
+ *  id and target path via describeEditProposal - a
+ *  proposal's replacement content and digest never enter a
+ *  refusal - plus a fold correction when exactly one
+ *  proposal id matches folded for case and separators via
+ *  normalizeEditProposalId. findEditProposalForReviewAi
+ *  resolves an exact id or throws the blocker, and the CLI
+ *  door rides the resolved canonical id into
+ *  reviewEditWithAi. inspectProposal keeps its bare
+ *  contracts for internal callers (reviewEditWithAi's own
+ *  deterministic pass and stale re-checks, and reject, ride
+ *  it directly once their doors have resolved; apply
+ *  resolves through its own gate) - the seam stays as it
+ *  is by design. */
+export function editReviewAiBlocker(root:string,value:unknown):string|null {
+  return editProposalRegistryBlocker(root,value);
+}
+export function findEditProposalForReviewAi(root:string,id:string):EditProposalSummary {
+  return findEditProposalInRegistry(root,id,editReviewAiBlocker);
+}
+/** The edit proposal gate for the edit reject door
+ *  (refusal-class sweep, 2026-11-29): CLI `edit reject
+ *  <id>` rode rejectEdit -> inspectProposal with a raw id,
+ *  so an unknown well-formed UUID died on a raw filesystem
+ *  ENOENT leaking the workspace path, and a real proposal
+ *  id typed folded (upper-case) died on the bare "Invalid
+ *  proposal ID", naming no registry and offering no fold
+ *  correction, at the door the owner uses to discard a
+ *  proposed replacement without modifying its target.
+ *  editRejectBlocker is the ONE source over the edit
+ *  proposal registry for this door; it shares the review
+ *  doors' registry logic through
+ *  editProposalRegistryBlocker so all three edit doors can
+ *  never drift: an exact id reads no blocker (the gate is
+ *  resolution only - rejectEdit's own act of discarding
+ *  the proposal stays the ONE source for the reject
+ *  itself, and the target file is never touched by either
+ *  the gate or the reject); anything else refuses with the
+ *  value echoed and the edit proposals named as the
+ *  registry, each described ONLY by id and target path via
+ *  describeEditProposal - a proposal's replacement content
+ *  and digest never enter a refusal - plus a fold
+ *  correction when exactly one proposal id matches folded
+ *  for case and separators via normalizeEditProposalId.
+ *  findEditProposalForReject resolves an exact id or throws
+ *  the blocker, and the CLI door rides the resolved
+ *  canonical id into rejectEdit. inspectProposal and
+ *  rejectEdit keep their bare contracts for internal
+ *  callers (apply resolves through its own gate below) -
+ *  the seam stays as it is by design. */
+export function editRejectBlocker(root:string,value:unknown):string|null {
+  return editProposalRegistryBlocker(root,value);
+}
+export function findEditProposalForReject(root:string,id:string):EditProposalSummary {
+  return findEditProposalInRegistry(root,id,editRejectBlocker);
+}
+/** The edit proposal gate for the edit apply door
+ *  (refusal-class sweep, 2026-11-29): CLI `edit apply
+ *  --id <uuid> --confirm <sha256>` rode applyEdit with a
+ *  raw id, so an unknown well-formed UUID died on a raw
+ *  filesystem ENOENT leaking the workspace path, and a
+ *  real proposal id typed folded (upper-case) died on
+ *  the bare "Invalid proposal ID or digest" (applyEdit's
+ *  id regex is lower-case only and folds the id and
+ *  digest verdicts into one line), naming no registry
+ *  and offering no fold correction, at the door the
+ *  owner uses to land a reviewed replacement onto its
+ *  target - the one WRITING door in the edit family.
+ *  editApplyBlocker is the ONE source over the edit
+ *  proposal registry for this door; it shares the
+ *  sibling doors' registry logic through
+ *  editProposalRegistryBlocker so all four edit doors
+ *  can never drift: an exact id reads no blocker (the
+ *  gate is resolution only - applyEdit's own digest,
+ *  integrity, and staleness checks stay the ONE source
+ *  for whether a resolved proposal can be applied);
+ *  anything else refuses with the value echoed and the
+ *  edit proposals named as the registry, each described
+ *  ONLY by id and target path via describeEditProposal
+ *  - a proposal's replacement content and digest never
+ *  enter a refusal - plus a fold correction when exactly
+ *  one proposal id matches folded for case and
+ *  separators via normalizeEditProposalId.
+ *  findEditProposalForApply resolves an exact id or
+ *  throws the blocker, and the CLI door rides the
+ *  resolved canonical id into applyEdit. A refused
+ *  apply writes nothing and consumes nothing: the
+ *  target stays byte-identical and the proposal stays
+ *  pending. applyEdit keeps its bare contracts for
+ *  internal callers - the seam stays as it is by
+ *  design. */
+export function editApplyBlocker(root:string,value:unknown):string|null {
+  return editProposalRegistryBlocker(root,value);
+}
+export function findEditProposalForApply(root:string,id:string):EditProposalSummary {
+  return findEditProposalInRegistry(root,id,editApplyBlocker);
 }
 export function rejectEdit(root:string,id:string) {
   const inspected=inspectProposal(root,id);
