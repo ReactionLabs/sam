@@ -428,6 +428,54 @@ export function assertDoorHomeLink(door:Door):void{
   if(door.homeLink!==undefined&&typeof door.homeLink!=="boolean")throw new Error("Door homeLink is not a boolean");
 }
 
+// Stored keyVersion shape grading (gap found 2026-12-07,
+// hourly run 09:04 EST, proven in that run's research):
+// rowToDoor casts each stored row's JSON straight to Door,
+// so keyVersion rode the fold ungraded while keyVersion IS
+// the audit's record of which key generation a door
+// carries: listDoors (the P10 audit) is its one consumer
+// and prints door.keyVersion ?? 1 raw. Beside clean
+// controls, a door stored with keyVersion "2" (the
+// string), "1", 42, 0, -1, 1.5, true, {}, or [] read back
+// raw and the audit printed each verbatim - a version no
+// writer ever wrote reported as the record's true
+// generation - and the door's key still resolved for
+// every misshape; keyVersion null read 1 only by the ??
+// fold's accident, a corrupt record silently masquerading
+// as a legacy v1 door. The writers grade the shape by
+// construction (issueDoorKey writes keyVersion: 2, a real
+// integer, on every new record, and no writer in the
+// repo's history ever wrote an explicit 1) - the read
+// fold is the one place it rides bare. Two shapes are
+// deliberately NOT misshapes: an absent keyVersion
+// (records written before versions existed, including
+// the legacy mini-doors.json import, read as version 1
+// by the ?? fold's design, the standing legacy read) and
+// a positive integer (1 is the legacy generation the fold
+// itself names, 2 is the current writer, and a future
+// generation is an integer by construction). The central
+// load() fold now grades every door it returns through
+// assertDoorKeyVersion beside assertDoorEnabled,
+// assertDoorMode, assertDoorKeyHash, and
+// assertDoorHomeLink (undefined and a positive integer
+// pass; anything else dies on "Door keyVersion is not a
+// valid key version", shape only, never the value - a
+// door record never enters an error), with the grade
+// running after load's store touch closes (the enabled
+// precedent: a shape failure is not a store failure and
+// ledgers no door-failed line of its own). disableDoor
+// grades its own direct rowToDoor read the same way,
+// beside its enabled, mode, keyHash, and homeLink
+// grades, so a write against a misshapen record fails at
+// its read instead of patching blind. rowToDoor keeps
+// its torn-JSON contract (an unparseable row still reads
+// as no door; only a parsed record is graded). With this
+// grade the door store's writer-shaped fields are all
+// graded: enabled, mode, keyHash, homeLink, keyVersion.
+export function assertDoorKeyVersion(door:Door):void{
+  if(door.keyVersion!==undefined&&(!Number.isInteger(door.keyVersion)||(door.keyVersion as number)<1))throw new Error("Door keyVersion is not a valid key version");
+}
+
 function load(root:string,phase:DoorPhase="read"):DoorFile{
   if(!storeExists(root))return {doors:[],sessions:[]};
   let db:Database.Database;
@@ -436,13 +484,13 @@ function load(root:string,phase:DoorPhase="read"):DoorFile{
   try{file={doors:readDoors(db!),sessions:readSessions(db!)};}
   catch(error){failDoor(root,phase,error);}
   finally{db!.close();}
-  // The enabled, mode, keyHash, and homeLink grades (see
-  // assertDoorEnabled / assertDoorMode /
-  // assertDoorKeyHash / assertDoorHomeLink) run after
-  // the store touch closes: a shape failure is not a
-  // store failure and ledgers no door-failed line of
-  // its own.
-  for(const door of file.doors){assertDoorEnabled(door);assertDoorMode(door);assertDoorKeyHash(door);assertDoorHomeLink(door);}
+  // The enabled, mode, keyHash, homeLink, and keyVersion
+  // grades (see assertDoorEnabled / assertDoorMode /
+  // assertDoorKeyHash / assertDoorHomeLink /
+  // assertDoorKeyVersion) run after the store touch
+  // closes: a shape failure is not a store failure and
+  // ledgers no door-failed line of its own.
+  for(const door of file.doors){assertDoorEnabled(door);assertDoorMode(door);assertDoorKeyHash(door);assertDoorHomeLink(door);assertDoorKeyVersion(door);}
   return file;
 }
 // The store's read door (the readPairingStore precedent): the full
@@ -534,13 +582,14 @@ export function disableDoor(root:string,miniName:string):boolean{
   try{
     const row=db.prepare("SELECT data FROM mini_doors WHERE mini = ?").get(miniName) as {data:string}|undefined;
     const door=row?rowToDoor(row.data):null;
-    // The enabled, mode, keyHash, and homeLink grades
-    // (see assertDoorEnabled / assertDoorMode /
-    // assertDoorKeyHash / assertDoorHomeLink) ride this
-    // door's own direct read too: a write against a
+    // The enabled, mode, keyHash, homeLink, and
+    // keyVersion grades (see assertDoorEnabled /
+    // assertDoorMode / assertDoorKeyHash /
+    // assertDoorHomeLink / assertDoorKeyVersion) ride
+    // this door's own direct read too: a write against a
     // misshapen record fails at its read instead of
     // patching blind.
-    if(door){assertDoorEnabled(door);assertDoorMode(door);assertDoorKeyHash(door);assertDoorHomeLink(door);}
+    if(door){assertDoorEnabled(door);assertDoorMode(door);assertDoorKeyHash(door);assertDoorHomeLink(door);assertDoorKeyVersion(door);}
     if(!door||!door.enabled)return false;
     door.enabled=false;
     db.prepare("UPDATE mini_doors SET data = ? WHERE mini = ?").run(JSON.stringify(door),miniName);
