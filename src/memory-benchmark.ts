@@ -16,16 +16,24 @@
  *      a 31-group built-in synonym lexicon, light suffix
  *      stemming), threshold score >= 3, limit 5, scanned
  *      over the newest 500 scoped records;
- *   3. merge: keyword hits keep their order, semantic hits
- *      append records the keyword path missed, section is
- *      capped at 5 records. Episode-sourced records are
- *      excluded from this section by design (they ride the
- *      recency section instead) - two design-check queries
- *      below prove that exclusion and are scored separately.
- * There are NO embeddings anywhere in the current stack.
- * This harness replicates the merge verbatim (same helpers,
- * same limits, same scope: actor "sam" -> scope "core") so
- * the numbers describe the shipped path, not a stand-in.
+ *   3. merge: mergeRecallHits in recall.ts - keyword hits
+ *      keep their order, semantic hits append records the
+ *      keyword path missed, the freshness pass orders
+ *      near-restatements newest-first, section is capped
+ *      at 5 records. Episode-sourced records are excluded
+ *      from this section by design (they ride the recency
+ *      section instead) unless the Memory V2 opt-in is on -
+ *      the session queries below prove the exclusion on
+ *      the default path and are scored separately, and a
+ *      second full run with the opt-in on prices it.
+ * The Lane B baseline (2026-12-06) was measured on the
+ * pre-V2 stack: no freshness term in any ranking path and
+ * NO embeddings anywhere. This harness calls the shipped
+ * helpers and the shipped merge (same limits, same scope:
+ * actor "sam" -> scope "core") so the numbers describe
+ * the shipped path, not a stand-in. The hybrid embedding
+ * path has its own harness (memory-benchmark-hybrid.ts)
+ * because it is async and provider-backed.
  *
  * Corpus: 65 planted facts in a scratch workspace (never
  * the live store): preferences, standing rules / law,
@@ -61,16 +69,18 @@
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
 import { MemoryStore, type MemoryKind, type MemoryRecord } from "./memory.js";
-import { recallTerms, searchRecallHits, semanticRecallHits } from "./recall.js";
+import { mergeRecallHits, recallTerms, searchRecallHits, semanticRecallHits, type RecallHitOptions } from "./recall.js";
 
-const SCOPES = ["core"];
+export const BENCH_SCOPES = ["core"];
+const SCOPES = BENCH_SCOPES;
 
-interface Fact { key: string; kind: MemoryKind; content: string; source?: string; aliases?: string[] }
+export interface Fact { key: string; kind: MemoryKind; content: string; source?: string; aliases?: string[] }
 
-const FACTS: Fact[] = [
+export const FACTS: Fact[] = [
   // Preferences
   { key: "cortado", kind: "observation", content: "Dip's morning drink is a cortado with two shots of espresso from the corner cafe.", aliases: ["morning drink order", "coffee order"] },
   { key: "tea", kind: "observation", content: "Dip keeps a box of green tea at his desk for afternoon slumps." },
@@ -146,10 +156,10 @@ const FACTS: Fact[] = [
   { key: "ep-key", kind: "observation", source: "episode:chat-sam", content: "Episode: on November 19 the Second Shift connector key was minted and wired to the second-shift profile." },
 ];
 
-type Category = "exact" | "paraphrase" | "folded" | "negative";
-interface Query { q: string; category: Category; targets: string[] }
+export type Category = "exact" | "paraphrase" | "folded" | "negative";
+export interface Query { q: string; category: Category; targets: string[] }
 
-const QUERIES: Query[] = [
+export const QUERIES: Query[] = [
   // Exact wording (shares distinctive content words with the target)
   { q: "cortado two shots espresso", category: "exact", targets: ["cortado"] },
   { q: "trading positions capped SOL per setup", category: "exact", targets: ["tradecap"] },
@@ -202,7 +212,7 @@ const QUERIES: Query[] = [
 // only through the 2-newest-episodes recency section, which is
 // not topic-driven. Scored as their own category, kept out of
 // the headline recall numbers.
-const SESSION_QUERIES: Query[] = [
+export const SESSION_QUERIES: Query[] = [
   { q: "Grease Police video rework approved", category: "exact", targets: ["ep-gpvideo"] },
   { q: "connector key minted November", category: "exact", targets: ["ep-key"] },
   { q: "Grok Bot root access Nines box", category: "exact", targets: ["ep-grok"] },
@@ -218,11 +228,11 @@ const SESSION_QUERIES: Query[] = [
 // must never surface and the new one must. "unpatched" leaves
 // both live (a contradiction nobody patched): the pass bar is
 // the NEWER fact ranking above the older one in the merged top 5.
-interface SupersessionScenario {
+export interface SupersessionScenario {
   name: string; mode: "patched" | "unpatched";
   oldFact: string; newFact: string; query: string;
 }
-const SUPERSESSION_FILLERS: Fact[] = [
+export const SUPERSESSION_FILLERS: Fact[] = [
   { key: "f-cortado", kind: "observation", content: "Dip's morning drink is a cortado with two shots of espresso from the corner cafe." },
   { key: "f-vinyl", kind: "observation", content: "Dip prefers vinyl records over streaming for weekend listening." },
   { key: "f-cole", kind: "observation", content: "Cole is Dip's son; he is in third grade at Trinity School." },
@@ -232,23 +242,31 @@ const SUPERSESSION_FILLERS: Fact[] = [
   { key: "f-zen", kind: "observation", content: "ZenBusiness Banking closed on November 30, 2026 with an empty account." },
   { key: "f-caps", kind: "observation", content: "Sam's session caps were lifted on December 5 by Dip's ruling." },
 ];
-const SUPERSESSION_SCENARIOS: SupersessionScenario[] = [
+export const SUPERSESSION_SCENARIOS: SupersessionScenario[] = [
   { name: "approval pack, patched", mode: "patched", oldFact: "The JAKS approval pack for Week 13 goes to John only.", newFact: "The JAKS approval pack for Week 13 goes to Allen and John.", query: "who receives the JAKS approval pack" },
   { name: "approval pack, unpatched", mode: "unpatched", oldFact: "The JAKS approval pack for Week 13 goes to John only.", newFact: "The JAKS approval pack for Week 13 goes to Allen and John.", query: "who receives the JAKS approval pack" },
   { name: "phone number, patched", mode: "patched", oldFact: "Second Shift's business phone number is 813-555-0100.", newFact: "Second Shift's business phone number is 813-368-8602, published in the marketing footer.", query: "Second Shift business phone number" },
   { name: "phone number, unpatched", mode: "unpatched", oldFact: "Second Shift's business phone number is 813-555-0100.", newFact: "Second Shift's business phone number is 813-368-8602, published in the marketing footer.", query: "Second Shift business phone number" },
 ];
 
-/** The merged message-relevant hit list, replicated from
- *  buildRecallBlock: keyword hits first (their order kept),
- *  semantic hits appended, section capped at 5. */
-function mergedHits(store: MemoryStore, root: string, message: string): { merged: MemoryRecord[]; keyword: MemoryRecord[]; semantic: MemoryRecord[] } {
+/** The merged message-relevant hit list. Since Memory V2
+ *  (Lane H) the merge itself is production code
+ *  (mergeRecallHits in recall.ts: keyword order kept,
+ *  semantic hits appended, the freshness pass over the
+ *  pool, capped at 5), so this harness calls the shipped
+ *  merge instead of replicating it - the numbers describe
+ *  the path buildRecallBlock runs, by construction. The
+ *  Lane B baseline numbers were taken with the merge
+ *  replicated verbatim from the pre-V2 buildRecallBlock;
+ *  the two merges differ only by the freshness pass. */
+export function mergedHits(store: MemoryStore, root: string, message: string, opts?: RecallHitOptions): { merged: MemoryRecord[]; keyword: MemoryRecord[]; semantic: MemoryRecord[] } {
   const terms = recallTerms(message);
   if (!terms.length) return { merged: [], keyword: [], semantic: [] };
-  const keyword = searchRecallHits(root, "sam", store, terms.join(" OR "), SCOPES);
-  const semantic = semanticRecallHits(store, message, SCOPES);
-  const seen = new Set(keyword.map(r => r.id));
-  const merged = [...keyword, ...semantic.filter(r => !seen.has(r.id))].slice(0, 5);
+  const keyword = searchRecallHits(root, "sam", store, terms.join(" OR "), SCOPES, undefined, opts);
+  const semantic = semanticRecallHits(store, message, SCOPES, 5, opts);
+  const poolIds = [...keyword, ...semantic].map(r => r.id);
+  const sequences = poolIds.length > 1 ? store.sequences(poolIds) : new Map<string, number>();
+  const merged = mergeRecallHits(keyword, semantic, sequences);
   return { merged, keyword, semantic };
 }
 
@@ -275,9 +293,9 @@ function main(): void {
       // and FTS page-cache costs. Recall results are taken from
       // the measured pass (the path is deterministic).
       for (const query of [...QUERIES, ...SESSION_QUERIES]) mergedHits(store, root, query.q);
-      const run = (queries: Query[]): Row[] => queries.map(query => {
+      const run = (queries: Query[], opts?: RecallHitOptions): Row[] => queries.map(query => {
         const start = performance.now();
-        const { merged, keyword, semantic } = mergedHits(store, root, query.q);
+        const { merged, keyword, semantic } = mergedHits(store, root, query.q, opts);
         const ms = performance.now() - start;
         const keys = merged.map(r => keyOf.get(r.id) ?? "?");
         const inTop = (list: MemoryRecord[], n: number): boolean =>
@@ -303,7 +321,7 @@ function main(): void {
       const latP95 = lat[Math.floor(lat.length * 0.95)] ?? 0;
       const latMax = lat[lat.length - 1] ?? 0;
 
-      console.log("SAM MEMORY BENCHMARK - current retrieval baseline");
+      console.log("SAM MEMORY BENCHMARK - current retrieval (this branch's shipped path)");
       console.log("Corpus: " + FACTS.length + " planted facts | Queries: " + QUERIES.length + " scored + " + SESSION_QUERIES.length + " session + " + SUPERSESSION_SCENARIOS.length + " supersession scenarios");
       console.log("");
       const cats: Category[] = ["exact", "paraphrase", "folded", "negative"];
@@ -344,6 +362,45 @@ function main(): void {
       }
       summary["session"] = { n: sessionRows.length, topicRecall5: sHit5 / sessionRows.length };
 
+      // Episodes opt-in path (Memory V2, Lane H): the same
+      // corpus and queries with episode records allowed
+      // into the topic path (includeEpisodes), reported as
+      // its own block - the default run above is the
+      // shipped default and remains the bar's subject;
+      // this block prices the opt-in honestly, including
+      // whatever it costs the other categories.
+      console.log("");
+      console.log("Episodes opt-in path (includeEpisodes: episode records compete in the topic path):");
+      const optIn: Record<string, unknown> = {};
+      const optRows = run(QUERIES, { includeEpisodes: true });
+      for (const cat of cats) {
+        const inCat = optRows.filter(r => r.category === cat);
+        if (cat === "negative") {
+          const clean = inCat.filter(r => r.falsePositives === 0).length;
+          const fps = inCat.reduce((a, r) => a + r.falsePositives, 0);
+          console.log("  negative   n=" + inCat.length + "  precision (empty top 5) " + pct(clean, inCat.length) + "  false-positive records shown: " + fps);
+          optIn[cat] = { n: inCat.length, precisionEmpty: clean / inCat.length, falsePositives: fps };
+        } else {
+          const cr1 = inCat.filter(r => r.hit1).length;
+          const cr5 = inCat.filter(r => r.hit5).length;
+          console.log("  " + cat.padEnd(10) + " n=" + inCat.length + "  recall@1 " + pct(cr1, inCat.length) + "  recall@5 " + pct(cr5, inCat.length));
+          optIn[cat] = { n: inCat.length, recall1: cr1 / inCat.length, recall5: cr5 / inCat.length };
+        }
+      }
+      const optPositives = optRows.filter(r => r.targets.length > 0);
+      const oR1 = optPositives.filter(r => r.hit1).length;
+      const oR5 = optPositives.filter(r => r.hit5).length;
+      console.log("  OVERALL positive n=" + optPositives.length + "  recall@1 " + pct(oR1, optPositives.length) + "  recall@5 " + pct(oR5, optPositives.length));
+      optIn["overall"] = { positives: optPositives.length, recall1: oR1 / optPositives.length, recall5: oR5 / optPositives.length };
+      const optSessionRows = run(SESSION_QUERIES, { includeEpisodes: true });
+      const osHit5 = optSessionRows.filter(r => r.hit5).length;
+      console.log("  session    n=" + optSessionRows.length + "  topic recall@5 " + pct(osHit5, optSessionRows.length));
+      for (const r of optSessionRows) {
+        console.log("    " + (r.hit5 ? "SURFACED" : "MISSED") + "  \"" + r.q + "\" -> [" + r.topKeys.join(", ") + "]");
+      }
+      optIn["session"] = { n: optSessionRows.length, topicRecall5: osHit5 / optSessionRows.length };
+      summary["episodesOptIn"] = optIn;
+
       // Supersession scenarios, each in its own scratch store.
       console.log("");
       console.log("Supersession scenarios:");
@@ -382,4 +439,4 @@ function main(): void {
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
-main();
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();

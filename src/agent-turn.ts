@@ -24,6 +24,7 @@ import { noteCapTrip, recordSessionTurn, sessionCapReply, sessionCapStatus } fro
 import { closeRateLimitEpisode, isRateLimitError, openRateLimitEpisode, RATE_LIMIT_GRACE_MESSAGE } from "./rate-limit.js";
 import { isProviderOverloadError, PROVIDER_OVERLOAD_MESSAGE, providerRetryLedgerSummary } from "./provider-retry.js";
 import { buildRecallBlock } from "./recall.js";
+import { buildRecallBlockWithEmbeddings, embeddingProviderFromEnv } from "./embeddings.js";
 import { assembleTurnMessages } from "./prompt-assembly.js";
 import { createTurnControl, TurnInvalidatedError, MODEL_REQUEST_TIMEOUT_MS, OWNER_TURN_DEADLINE_MS, turnDeadlineFallbackAnswer, type TurnControl } from "./turn-control.js";
 import { REASONING_BLOCKED_REPLY, isReasoningNarration, narrationChannelLedgerSummary, reasoningBlockedLedgerSummary, reasoningNarrationSignals } from "./reply-guard.js";
@@ -557,7 +558,16 @@ async function runChatTurnInner(root:string,chatId:string,content:string,opts?:{
   // words are not the owner's world) and never on heartbeat or
   // background routes (standing prompts, not a returning owner).
   let recallBlock="";
-  if(!visitor&&route==="chat"){try{recallBlock=buildRecallBlock(root,{actor:profileName,message:content,sessionStart:!history.some(m=>m.role==="assistant")});}catch{/* recall never breaks a turn */}}
+  if(!visitor&&route==="chat"){try{
+    // Hybrid retrieval (Memory V2): only when an embedding
+    // provider is configured in the environment. The hybrid
+    // builder falls back to the plain lexical block on any
+    // embedding failure, and with no provider configured
+    // this line is the pre-V2 call, byte for byte.
+    const embProvider=embeddingProviderFromEnv(process.env);
+    const recallOpts={actor:profileName,message:content,sessionStart:!history.some(m=>m.role==="assistant")};
+    recallBlock=embProvider?await buildRecallBlockWithEmbeddings(root,recallOpts,embProvider):buildRecallBlock(root,recallOpts);
+  }catch{/* recall never breaks a turn */}}
   const systemContent=composeSystemPrompt({
     base:CAPABILITY_STATEMENT+"\n"+DASHBOARD_NOTE,
     style:PLAIN_STYLE_INSTRUCTION,
