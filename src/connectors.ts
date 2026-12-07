@@ -132,6 +132,50 @@ export function assertConnectorAllowedTools(connector:Connector):void{
   throw error;
  }
 }
+// The enabled grade (gap found 2026-12-07, hourly run
+// 00:04 EST): rowToConnector cast each stored row's JSON
+// straight to Connector, so enabled rode the fold
+// ungraded while enabled IS the connector on/off switch
+// and every consumer reads it by truthiness (getConnector
+// refuses only when !c.enabled, mcpCall refuses only
+// when !c.enabled, testConnector and the turn loops ride
+// the same field). Proven against the built dist on
+// scratch beside one clean control: a connector stored
+// with enabled "false" and with enabled 42 read back raw
+// through connectors() and getConnector() RETURNED the
+// record as enabled in both cases - a connector meant to
+// be off, or whose flag is corrupt, runs; 0, null, and
+// an absent enabled read back raw and read as disabled
+// only by accident of falsiness, unnamed at the
+// connector seam. The writers grade the shape by
+// construction (addConnector and addConnectorVault both
+// store enabled:true; updateConnector patches through
+// the read) - the read fold was the one place it rode
+// bare. The readers (connectors(), findConnectorRow -
+// rowToConnector's only consumers) now grade every
+// returned record through assertConnectorEnabled beside
+// assertConnectorAllowedTools (a real boolean passes -
+// true and false are both standing reads, false being
+// the disabled read getConnector names "not found or
+// disabled"; anything else dies on "Connector enabled is
+// not a boolean", shape only, never a value), with the
+// grade running after both doors' store-touch try closes
+// so a shape failure ledgers no connector-failed line of
+// its own (failConnector skips the ledger for a
+// shape-tagged error). updateConnector rides
+// findConnectorRow, so a write against a misshapen record
+// fails at its read instead of patching blind.
+// rowToConnector keeps its torn-JSON contract (an
+// unparseable row still reads as no connector; only a
+// parsed record is graded).
+export function assertConnectorEnabled(connector:Connector):void{
+ const enabled=(connector as {enabled?:unknown}).enabled;
+ if(typeof enabled!=="boolean"){
+  const error=new Error("Connector enabled is not a boolean") as Error&{connectorShape?:boolean};
+  error.connectorShape=true;
+  throw error;
+ }
+}
 export function isConnectorShapeError(error:unknown):boolean{
  return error!==null&&typeof error==="object"&&(error as {connectorShape?:boolean}).connectorShape===true;
 }
@@ -320,11 +364,12 @@ export function connectors(root:string):Connector[]{
   for(const row of rows){const connector=rowToConnector(row.data);if(connector)items.push(connector);}
  }catch(error){failConnector(root,"read",error);}
  finally{db!.close();}
- // The allowed-tools grade (see assertConnectorAllowedTools)
- // runs after the store touch closes: a shape failure is
+ // The allowed-tools and enabled grades (see
+ // assertConnectorAllowedTools / assertConnectorEnabled)
+ // run after the store touch closes: a shape failure is
  // not a store failure and ledgers no connector-failed
  // line of its own.
- for(const connector of items)assertConnectorAllowedTools(connector);
+ for(const connector of items){assertConnectorAllowedTools(connector);assertConnectorEnabled(connector);}
  return items;
 }
 // The connector-pin field gate (gap found 2026-11-25,
@@ -382,10 +427,11 @@ function findConnectorRow(root:string,id:string):Connector|null{
   const row=db.prepare("SELECT data FROM connectors WHERE id = ?").get(id) as {data:string}|undefined;
   found=row?rowToConnector(row.data):null;
  }finally{db.close();}
- // The allowed-tools grade (see assertConnectorAllowedTools)
- // runs after the store touch closes, for the same reason
+ // The allowed-tools and enabled grades (see
+ // assertConnectorAllowedTools / assertConnectorEnabled)
+ // run after the store touch closes, for the same reason
  // as in connectors().
- if(found)assertConnectorAllowedTools(found);
+ if(found){assertConnectorAllowedTools(found);assertConnectorEnabled(found);}
  return found;
 }
 function insertConnectorRow(root:string,item:Connector):void{
