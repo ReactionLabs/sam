@@ -338,6 +338,51 @@ export function assertDoorMode(door:Door):void{
   if(door.mode!==undefined&&door.mode!=="owner"&&door.mode!=="visitor")throw new Error("Door mode is not a valid door mode");
 }
 
+// Stored keyHash shape grading (gap found 2026-12-07, hourly
+// run 07:04 EST, proven in that run's research): rowToDoor
+// casts each stored row's JSON straight to Door, so keyHash
+// rode the fold ungraded while keyHash IS the P10 bearer
+// credential's stored half: the three key resolvers
+// (doorForKey, doorModeForKey, doorHomeLink) loop over EVERY
+// door the fold returns and run Buffer.from(door.keyHash,
+// "hex") plus a length check and timingSafeEqual against the
+// presented key's hash. Beside one clean control, a door
+// stored with keyHash 42, null, true, {}, or absent made
+// doorForKey throw a raw TypeError out of Buffer.from - and
+// because the loop touches every live door, ONE misshapen
+// record kills key resolution for every door on the install,
+// with an engine error that is neither the named door-failed
+// ledger shape (the throw happens after load returns, outside
+// its failDoor seam) nor a clean invalid-key null. A door
+// stored with keyHash "zzzz" (non-hex), "" (empty), or a
+// truncated 32-hex string read back raw and silently never
+// matched: the real key holder's door reads exactly like a
+// wrong key, a dead credential with no named cause anywhere.
+// The writers grade the shape by construction (issueDoorKey
+// stores hashKey(key), a sha256 hex digest: exactly 64
+// lowercase hex chars, and every fixture and the legacy
+// import path carry that same writer shape) - the read fold
+// is the one place it rides bare. The central load() fold now
+// grades every door it returns through assertDoorKeyHash
+// beside assertDoorEnabled and assertDoorMode (a string of
+// exactly 64 lowercase hex chars passes; anything else dies
+// on "Door keyHash is not a valid key hash", shape only,
+// never the value - a door record never enters an error, and
+// the hash, while not the key itself, is credential material
+// that stays out of errors on the same rule), with the grade
+// running after load's store touch closes (the enabled /
+// mode precedent: a shape failure is not a store failure and
+// ledgers no door-failed line of its own). disableDoor
+// grades its own direct rowToDoor read the same way, beside
+// its enabled and mode grades, so a write against a
+// misshapen record fails at its read instead of patching
+// blind. rowToDoor keeps its torn-JSON contract (an
+// unparseable row still reads as no door; only a parsed
+// record is graded).
+export function assertDoorKeyHash(door:Door):void{
+  if(typeof door.keyHash!=="string"||!/^[0-9a-f]{64}$/.test(door.keyHash))throw new Error("Door keyHash is not a valid key hash");
+}
+
 function load(root:string,phase:DoorPhase="read"):DoorFile{
   if(!storeExists(root))return {doors:[],sessions:[]};
   let db:Database.Database;
@@ -346,11 +391,12 @@ function load(root:string,phase:DoorPhase="read"):DoorFile{
   try{file={doors:readDoors(db!),sessions:readSessions(db!)};}
   catch(error){failDoor(root,phase,error);}
   finally{db!.close();}
-  // The enabled and mode grades (see assertDoorEnabled /
-  // assertDoorMode) run after the store touch closes: a
-  // shape failure is not a store failure and ledgers no
+  // The enabled, mode, and keyHash grades (see
+  // assertDoorEnabled / assertDoorMode /
+  // assertDoorKeyHash) run after the store touch closes:
+  // a shape failure is not a store failure and ledgers no
   // door-failed line of its own.
-  for(const door of file.doors){assertDoorEnabled(door);assertDoorMode(door);}
+  for(const door of file.doors){assertDoorEnabled(door);assertDoorMode(door);assertDoorKeyHash(door);}
   return file;
 }
 // The store's read door (the readPairingStore precedent): the full
@@ -442,11 +488,12 @@ export function disableDoor(root:string,miniName:string):boolean{
   try{
     const row=db.prepare("SELECT data FROM mini_doors WHERE mini = ?").get(miniName) as {data:string}|undefined;
     const door=row?rowToDoor(row.data):null;
-    // The enabled and mode grades (see assertDoorEnabled /
-    // assertDoorMode) ride this door's own direct read too:
-    // a write against a misshapen record fails at its read
-    // instead of patching blind.
-    if(door){assertDoorEnabled(door);assertDoorMode(door);}
+    // The enabled, mode, and keyHash grades (see
+    // assertDoorEnabled / assertDoorMode /
+    // assertDoorKeyHash) ride this door's own direct read
+    // too: a write against a misshapen record fails at its
+    // read instead of patching blind.
+    if(door){assertDoorEnabled(door);assertDoorMode(door);assertDoorKeyHash(door);}
     if(!door||!door.enabled)return false;
     door.enabled=false;
     db.prepare("UPDATE mini_doors SET data = ? WHERE mini = ?").run(JSON.stringify(door),miniName);
