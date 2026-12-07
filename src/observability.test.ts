@@ -57,7 +57,7 @@ test("GET /api/status requires the dashboard token and returns the observability
   let log = "";
   try {
     const url = await new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("dashboard did not start\n" + log)), 8000);
+      const timer = setTimeout(() => reject(new Error("dashboard did not start\n" + log)), 30000); // hang guard, not a speed claim
       child.stdout?.on("data", (chunk: Buffer) => {
         log += chunk.toString("utf8");
         const match = /http:\/\/127\.0\.0\.1:18771\/dashboard\/([0-9a-f]+)/.exec(log);

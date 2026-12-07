@@ -64,7 +64,11 @@ test("depth, concurrency, and the parent budget pool are caps", async () => {
     const second = spawnSubagent(root, { prompt: "two", rounds: 1, maxCalls: 1 }, { complete: hold });
     const started = Date.now();
     while (listSubagents(root).filter(s => s.status === "running").length < 2) {
-      if (Date.now() - started > 3000) throw new Error("children did not start");
+      // A hang guard, not a speed claim: the cap assertions
+      // below need both children running, whenever they get
+      // there. The old 3000ms bound could expire under load
+      // before two healthy children had started.
+      if (Date.now() - started > 30000) throw new Error("children did not start");
       await new Promise(r => setTimeout(r, 10));
     }
     await assert.rejects(() => spawnSubagent(root, { prompt: "three", rounds: 1, maxCalls: 1 }, { complete: text("no") }), new RegExp("concurrency cap is " + SUBAGENT_MAX_CONCURRENT));

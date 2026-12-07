@@ -70,7 +70,11 @@ test("daemon serves status and stops over workspace-local socket", async () => {
     }
     const duplicate = spawn(process.execPath, [join(import.meta.dirname, "cli.js"), "--workspace", dir, "daemon", "serve"], { env, stdio: "ignore" });
     try {
-      const exit = await Promise.race([new Promise<number | null>(r => duplicate.once("exit", r)), delay(3000).then(() => null)]);
+      // The 30s race bound is a hang guard, not a speed claim:
+      // the duplicate must boot the whole CLI before it can
+      // notice the live socket and exit 1, and under load that
+      // boot alone overran the old 3s bound on a healthy build.
+      const exit = await Promise.race([new Promise<number | null>(r => duplicate.once("exit", r)), delay(30000).then(() => null)]);
       assert.equal(exit, 1, "Second daemon must not steal live socket");
     } finally { duplicate.kill(); }
     assert.equal((await requestDaemon(dir, "ping", 1500, env)).instance, reply.instance);
@@ -92,7 +96,7 @@ test("daemon serves status and stops over workspace-local socket", async () => {
     assert.equal(stop.status, 0, stop.stderr);
     assert.equal(JSON.parse(stop.stdout).ok, true);
     assert.equal(stop.stdout.includes(token), false);
-    const exit = await Promise.race([new Promise<number | null>(r => child.once("exit", r)), delay(3000).then(() => null)]);
+    const exit = await Promise.race([new Promise<number | null>(r => child.once("exit", r)), delay(30000).then(() => null)]);
     assert.equal(exit, 0);
     assert.equal(logs.join("").includes(token), false, "daemon logs must not contain the control token");
   } finally {
