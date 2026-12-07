@@ -243,6 +243,56 @@ export function assertConnectorCredential(connector:Connector):void{
   throw error;
  }
 }
+// The name grade (gap found 2026-12-07, hourly run
+// 02:04 EST): rowToConnector cast each stored row's JSON
+// straight to Connector, so name rode the fold ungraded
+// while name IS the connector's human identity and its
+// name-addressing key (addConnector's duplicate check is
+// c.name === name, connectorPinId / connectorPinBlocker
+// match and fold c.name, connector-pairing's rebind
+// refusal is c.name === name, stack watch names its
+// connector pick, status / CLI / self-audit print it
+// raw). Proven against the built dist on scratch beside
+// one clean control: a connector stored with name 42
+// read back raw and connectorPinBlocker died on a raw
+// TypeError ((value ?? '').toLowerCase is not a
+// function) at the pin gate; name "" read back raw with
+// a blank registry label in the pin refusal; "Bad\nName!"
+// and a 65-char name read back raw; null and an absent
+// name read back raw unnamed. The writers grade the
+// shape by construction (addConnector and
+// addConnectorVault both refuse a name failing
+// namePattern) - the read fold was the one place it
+// rode bare. The readers (connectors(), findConnectorRow
+// - rowToConnector's only consumers) now grade every
+// returned record through assertConnectorName beside
+// assertConnectorAllowedTools, assertConnectorEnabled,
+// and assertConnectorCredential (a string matching the
+// writers' namePattern passes; anything else dies on
+// "Connector name is not a valid connector name", shape
+// only, never a value), with the grade running after
+// both doors' store-touch try closes so a shape failure
+// ledgers no connector-failed line of its own
+// (failConnector skips the ledger for a shape-tagged
+// error). No diagnostic exemption is needed (the
+// channel-name precedent's heartbeat gate has no
+// connector analogue: the one defensive reader, code.ts's
+// env-name scrub, already wraps connectors() in
+// try/catch, and the pin gate that died rides
+// connectors() itself, so the grade fixes it at the
+// source). updateConnector rides findConnectorRow, so a
+// write against a misshapen record fails at its read
+// instead of patching blind. rowToConnector keeps its
+// torn-JSON contract (an unparseable row still reads as
+// no connector; only a parsed record is graded).
+export function assertConnectorName(connector:Connector):void{
+ const name=(connector as {name?:unknown}).name;
+ if(typeof name!=="string"||!namePattern.test(name)){
+  const error=new Error("Connector name is not a valid connector name") as Error&{connectorShape?:boolean};
+  error.connectorShape=true;
+  throw error;
+ }
+}
 export function isConnectorShapeError(error:unknown):boolean{
  return error!==null&&typeof error==="object"&&(error as {connectorShape?:boolean}).connectorShape===true;
 }
@@ -431,13 +481,13 @@ export function connectors(root:string):Connector[]{
   for(const row of rows){const connector=rowToConnector(row.data);if(connector)items.push(connector);}
  }catch(error){failConnector(root,"read",error);}
  finally{db!.close();}
- // The allowed-tools, enabled, and credential-source
- // grades (see assertConnectorAllowedTools /
- // assertConnectorEnabled / assertConnectorCredential)
- // run after the store touch closes: a shape failure is
- // not a store failure and ledgers no connector-failed
- // line of its own.
- for(const connector of items){assertConnectorAllowedTools(connector);assertConnectorEnabled(connector);assertConnectorCredential(connector);}
+ // The allowed-tools, enabled, credential-source, and
+ // name grades (see assertConnectorAllowedTools /
+ // assertConnectorEnabled / assertConnectorCredential /
+ // assertConnectorName) run after the store touch
+ // closes: a shape failure is not a store failure and
+ // ledgers no connector-failed line of its own.
+ for(const connector of items){assertConnectorAllowedTools(connector);assertConnectorEnabled(connector);assertConnectorCredential(connector);assertConnectorName(connector);}
  return items;
 }
 // The connector-pin field gate (gap found 2026-11-25,
@@ -495,12 +545,12 @@ function findConnectorRow(root:string,id:string):Connector|null{
   const row=db.prepare("SELECT data FROM connectors WHERE id = ?").get(id) as {data:string}|undefined;
   found=row?rowToConnector(row.data):null;
  }finally{db.close();}
- // The allowed-tools, enabled, and credential-source
- // grades (see assertConnectorAllowedTools /
- // assertConnectorEnabled / assertConnectorCredential)
- // run after the store touch closes, for the same reason
- // as in connectors().
- if(found){assertConnectorAllowedTools(found);assertConnectorEnabled(found);assertConnectorCredential(found);}
+ // The allowed-tools, enabled, credential-source, and
+ // name grades (see assertConnectorAllowedTools /
+ // assertConnectorEnabled / assertConnectorCredential /
+ // assertConnectorName) run after the store touch
+ // closes, for the same reason as in connectors().
+ if(found){assertConnectorAllowedTools(found);assertConnectorEnabled(found);assertConnectorCredential(found);assertConnectorName(found);}
  return found;
 }
 function insertConnectorRow(root:string,item:Connector):void{
