@@ -272,6 +272,63 @@ export function assertContactNoDraft(contact: Contact): void {
     throw error;
   }
 }
+// The name grade (gap found 2026-12-07, hourly run
+// 17:04 EST, proven in that run's research; built
+// 2026-12-07, hourly run 18:04 EST): rowToContact cast
+// each stored row's JSON straight to Contact, so name
+// rode the fold ungraded beside the noDraft grade,
+// while name IS the contact record's identity token -
+// the row key is the slug, contactRegistryBlocker and
+// the scorecard name records by it, and
+// writeAddressBook builds each person's file path from
+// it (personFilePath joins the Address Book dir with
+// contact.name + ".md"). Proven against the built dist
+// on scratch beside one clean control: a contact stored
+// with name 42, "", " sam", null, true, {}, [], or
+// absent read back raw through listContacts and
+// getContact, unnamed; and a contact stored with name
+// "../escape" read back raw and writeAddressBook wrote
+// escape.md OUTSIDE the address-book directory (into
+// .sam/ itself) - a misshapen name is not only a broken
+// lookup, it is a path escape at the render every
+// mutation rides. The writers grade the shape by
+// construction (upsertContact stores
+// name = contactSlug(display); the legacy migration
+// imports any non-empty string name) - the read fold
+// was the one place it rode bare. The readers
+// (listContacts and findContactRow - rowToContact's
+// only consumers) now grade every returned record
+// through assertContactName beside assertContactNoDraft
+// (a non-empty string that is its own trim and carries
+// no path separator and is not a dot segment passes -
+// the mini id grade's union of the writers' shapes,
+// plus the one refusal the render path itself demands:
+// a name with "/" or "\" in it, or "." / "..", is a
+// path, not a name, and the Address Book join would
+// carry it out of the directory; anything else dies on
+// "Contact name is not a valid contact name", shape
+// only, never a value), with the grade
+// running after both doors' store-touch try closes so a
+// shape failure ledgers no contact-failed line of its
+// own (failContact skips the ledger for a shape-tagged
+// error, the noDraft precedent). getContact,
+// draftBlockedFor, updateContact, and upsertContact ride
+// the graded reads, so a write against a misshapen
+// record fails at its read instead of preserving the
+// misshape - and the Address Book render can no longer
+// be handed a name that walks out of its directory.
+// rowToContact keeps its torn-JSON contract (an
+// unparseable row still reads as no contact; only a
+// parsed record is graded).
+export function assertContactName(contact: Contact): void {
+  const name = (contact as { name?: unknown }).name;
+  if (typeof name !== "string" || name !== name.trim() || name.length < 1
+    || name.includes("/") || name.includes("\\") || name === "." || name === "..") {
+    const error = new Error("Contact name is not a valid contact name") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
 export function isContactShapeError(error: unknown): boolean {
   return error !== null && typeof error === "object" && (error as { contactShape?: boolean }).contactShape === true;
 }
@@ -288,10 +345,11 @@ export function listContacts(root: string): Contact[] {
     for (const row of rows) { const contact = rowToContact(row.data); if (contact) items.push(contact); }
   } catch (error) { failContact(root, "read", error); }
   finally { db!.close(); }
-  // The shape grades (assertContactNoDraft) run after
-  // the store touch closes, so a shape failure ledgers
-  // no contact-failed line of its own.
-  for (const contact of items) assertContactNoDraft(contact);
+  // The shape grades (assertContactNoDraft,
+  // assertContactName) run after the store touch
+  // closes, so a shape failure ledgers no
+  // contact-failed line of its own.
+  for (const contact of items) { assertContactNoDraft(contact); assertContactName(contact); }
   return items;
 }
 function findContactRow(root: string, slug: string): Contact | null {
@@ -302,10 +360,11 @@ function findContactRow(root: string, slug: string): Contact | null {
     const row = db.prepare("SELECT data FROM contacts WHERE name = ?").get(slug) as { data: string } | undefined;
     found = row ? rowToContact(row.data) : null;
   } finally { db.close(); }
-  // The shape grade (assertContactNoDraft) runs after
-  // the store touch closes, so a shape failure ledgers
-  // no contact-failed line of its own.
-  if (found) assertContactNoDraft(found);
+  // The shape grades (assertContactNoDraft,
+  // assertContactName) run after the store touch
+  // closes, so a shape failure ledgers no
+  // contact-failed line of its own.
+  if (found) { assertContactNoDraft(found); assertContactName(found); }
   return found;
 }
 function insertContactRow(root: string, item: Contact): void {
