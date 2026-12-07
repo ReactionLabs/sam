@@ -223,9 +223,57 @@ export function isContactLedgered(error: unknown): boolean {
 }
 
 function failContact(root: string, phase: ContactPhase, error: unknown): never {
-  if (!isContactLedgered(error)) recordContactFailure(root, phase, error);
+  if (!isContactLedgered(error) && !isContactShapeError(error)) recordContactFailure(root, phase, error);
   tagContactLedgered(error);
   throw error;
+}
+// The noDraft grade (gap found 2026-12-07, hourly run
+// 16:04 EST): rowToContact cast each stored row's JSON
+// straight to Contact, so noDraft rode the fold
+// ungraded while noDraft IS the one hard permission a
+// contact record carries - draftBlockedFor returns the
+// contact when contact.noDraft is truthy and the
+// drafting path refuses outright on it; the dashboard
+// contacts render and own-tools read the same field by
+// truthiness. Proven against the built dist on scratch
+// beside one clean control: a contact stored with
+// noDraft "false" (the string) read back raw through
+// listContacts and draftBlockedFor BLOCKED the person -
+// the stored intent inverted, because every consumer
+// reads the flag by truthiness; 42, {}, and [] blocked
+// the same way; 0, null, and an absent noDraft read
+// back raw unnamed and read as draftable only by
+// accident of falsiness. The writers grade the shape
+// by construction (upsertContact stores !!input.noDraft
+// on both the create and patch paths) - the read fold
+// was the one place it rode bare. The readers
+// (listContacts and findContactRow - rowToContact's
+// only consumers) now grade every returned record
+// through assertContactNoDraft (a real boolean passes -
+// true and false are both standing reads, false being
+// the draftable read; anything else dies on "Contact
+// noDraft is not a boolean", shape only, never a
+// value), with the grade running after both doors'
+// store-touch try closes so a shape failure ledgers no
+// contact-failed line of its own (failContact skips
+// the ledger for a shape-tagged error, the connector
+// precedent). getContact, draftBlockedFor,
+// updateContact, and upsertContact ride the graded
+// reads, so a write against a misshapen record fails
+// at its read instead of preserving the misshape.
+// rowToContact keeps its torn-JSON contract (an
+// unparseable row still reads as no contact; only a
+// parsed record is graded).
+export function assertContactNoDraft(contact: Contact): void {
+  const noDraft = (contact as { noDraft?: unknown }).noDraft;
+  if (typeof noDraft !== "boolean") {
+    const error = new Error("Contact noDraft is not a boolean") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
+export function isContactShapeError(error: unknown): boolean {
+  return error !== null && typeof error === "object" && (error as { contactShape?: boolean }).contactShape === true;
 }
 export function contactSlug(name: string): string {
   return (name ?? "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
@@ -234,21 +282,31 @@ export function listContacts(root: string): Contact[] {
   if (!storeExists(root)) return [];
   let db: Database.Database;
   try { db = openContactsStore(root); } catch (error) { failContact(root, "read", error); }
+  const items: Contact[] = [];
   try {
     const rows = db!.prepare("SELECT data FROM contacts ORDER BY rowid").all() as Array<{ data: string }>;
-    const items: Contact[] = [];
     for (const row of rows) { const contact = rowToContact(row.data); if (contact) items.push(contact); }
-    return items;
   } catch (error) { failContact(root, "read", error); }
   finally { db!.close(); }
+  // The shape grades (assertContactNoDraft) run after
+  // the store touch closes, so a shape failure ledgers
+  // no contact-failed line of its own.
+  for (const contact of items) assertContactNoDraft(contact);
+  return items;
 }
 function findContactRow(root: string, slug: string): Contact | null {
   if (!storeExists(root)) return null;
   const db = openContactsStore(root);
+  let found: Contact | null = null;
   try {
     const row = db.prepare("SELECT data FROM contacts WHERE name = ?").get(slug) as { data: string } | undefined;
-    return row ? rowToContact(row.data) : null;
+    found = row ? rowToContact(row.data) : null;
   } finally { db.close(); }
+  // The shape grade (assertContactNoDraft) runs after
+  // the store touch closes, so a shape failure ledgers
+  // no contact-failed line of its own.
+  if (found) assertContactNoDraft(found);
+  return found;
 }
 function insertContactRow(root: string, item: Contact): void {
   const db = openContactsStore(root);
