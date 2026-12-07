@@ -165,7 +165,7 @@ export function memoryStoreLedgerRoot(path: string): string | null {
   return basename(dir) === ".sam" ? dirname(dir) : null;
 }
 
-const MEMORY_STORE_VALIDATION = [/^Invalid memory kind/, /^Memory requires content and provenance$/, /^Memory exceeds size limit$/, /^Memory record exceeds the hot-memory budget/, /^Invalid memory scope/, /^Invalid memory alias/, /^Invalid result limit$/];
+const MEMORY_STORE_VALIDATION = [/^Invalid memory kind/, /^Memory requires content and provenance$/, /^Memory exceeds size limit$/, /^Memory record exceeds the hot-memory budget/, /^Invalid memory scope/, /^Invalid memory alias/, /^Invalid result limit$/, /^Embedding model is required$/, /^Embedding vector is empty$/];
 
 function isMemoryStoreValidation(error: unknown): boolean {
   if (error instanceof MemorySuppressedError) return true;
@@ -286,6 +286,13 @@ export class MemoryStore {
         INSERT INTO memory_search(rowid,content,source) VALUES(new.rowid,new.content,new.source);
       END;
     `);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS memory_vectors (
+        record_id TEXT PRIMARY KEY, model TEXT NOT NULL,
+        dims INTEGER NOT NULL, vector BLOB NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `);
     const columns=db.pragma("table_info(memory_records)") as Array<{name:string}>;
     if(!columns.some(c=>c.name==="scope")){
       db.exec("ALTER TABLE memory_records ADD COLUMN scope TEXT NOT NULL DEFAULT 'core'");
@@ -367,6 +374,82 @@ export class MemoryStore {
       JOIN memory_records m ON m.rowid=s.rowid
       WHERE memory_search MATCH ? AND m.archived_at IS NULL${scopeSql}
       ORDER BY bm25(memory_search),m.created_at DESC LIMIT ?`).all(query,...(scopes&&scopes.length?scopes:[]),limit) as RawRecord[]).map(toRecord);
+    });
+  }
+  /** Insertion sequence (the table's rowid) per record id.
+   *  created_at is a millisecond timestamp: records written
+   *  back to back tie on it (measured 2026-12-07: 41 of 50
+   *  consecutive add pairs shared a millisecond), so wall
+   *  time alone cannot order two statements of the same
+   *  fact. The rowid is the store's own monotonic write
+   *  order - records are archived, never deleted, so a
+   *  live record's rowid never gets reused by a later
+   *  write - and it is the freshness tiebreak recall's
+   *  ranking rides when timestamps tie. Unknown ids are
+   *  simply absent from the map. */
+  sequences(ids:string[]):Map<string,number> {
+    return this.touch("read",()=>{
+    const out=new Map<string,number>();
+    if(!ids.length)return out;
+    const rows=this.db.prepare("SELECT id, rowid AS seq FROM memory_records WHERE id IN ("+ids.map(()=>"?").join(",")+")").all(...ids) as Array<{id:string;seq:number}>;
+    for(const row of rows)out.set(row.id,row.seq);
+    return out;
+    });
+  }
+  /** Store (or replace) one record's embedding vector for
+   *  a named embedding model. Vectors live in the SAME
+   *  database as the records (memory_vectors, created in
+   *  the constructor above) - the openDatabase single door
+   *  is untouched and no second engine exists. One vector
+   *  per record: re-embedding under a new model replaces
+   *  the old model's row, so a model switch re-indexes
+   *  instead of accumulating stale geometry. The vector
+   *  is stored as a little-endian Float32 blob. */
+  setRecordVector(recordId:string,model:string,vector:ArrayLike<number>):void {
+    return this.touch("write",()=>{
+    if(!model.trim())throw new Error("Embedding model is required");
+    if(!vector.length)throw new Error("Embedding vector is empty");
+    const buf=Buffer.from(new Float32Array(vector).buffer,0,vector.length*4);
+    this.db.prepare(`INSERT INTO memory_vectors (record_id,model,dims,vector,created_at) VALUES (?,?,?,?,?)
+      ON CONFLICT(record_id) DO UPDATE SET model=excluded.model,dims=excluded.dims,vector=excluded.vector,created_at=excluded.created_at`)
+      .run(recordId,model,vector.length,buf,new Date().toISOString());
+    });
+  }
+  /** Every live record carrying a vector for this model,
+   *  scope-fenced exactly like list/search, each with its
+   *  vector read back as floats. A record whose stored
+   *  blob is shorter than its declared dims reads with
+   *  the floats the blob actually holds (the similarity
+   *  scorer treats a dimension mismatch as no signal). */
+  recordVectors(model:string,scopes?:string[]):Array<{record:MemoryRecord;vector:Float32Array}> {
+    return this.touch("read",()=>{
+    const scopeSql=scopes&&scopes.length?" AND m.scope IN ("+scopes.map(()=>"?").join(",")+")":"";
+    const scopeArgs=scopes&&scopes.length?scopes:[];
+    const rows=this.db.prepare(`SELECT m.*, v.vector AS vec, v.dims AS dims FROM memory_vectors v
+      JOIN memory_records m ON m.id=v.record_id
+      WHERE v.model=? AND m.archived_at IS NULL${scopeSql}`).all(model,...scopeArgs) as Array<RawRecord&{vec:Buffer;dims:number}>;
+    return rows.map(row=>{
+      const count=Math.min(row.dims,Math.floor(row.vec.byteLength/4));
+      const view=new Float32Array(row.vec.buffer,row.vec.byteOffset,count);
+      return {record:toRecord(row),vector:new Float32Array(view)};
+    });
+    });
+  }
+  /** Live records with NO vector row for this model yet,
+   *  newest first - the embedding indexer's work list.
+   *  A record embedded under a different model counts as
+   *  missing here, which is what makes a model switch
+   *  re-index the store. */
+  listMissingVectors(model:string,scopes?:string[],limit=500):MemoryRecord[] {
+    return this.touch("read",()=>{
+    if(!Number.isInteger(limit)||limit<1||limit>5000)throw new Error("Invalid result limit");
+    const scopeSql=scopes&&scopes.length?" AND m.scope IN ("+scopes.map(()=>"?").join(",")+")":"";
+    const scopeArgs=scopes&&scopes.length?scopes:[];
+    const rows=this.db.prepare(`SELECT m.* FROM memory_records m
+      LEFT JOIN memory_vectors v ON v.record_id=m.id AND v.model=?
+      WHERE m.archived_at IS NULL AND v.record_id IS NULL${scopeSql}
+      ORDER BY m.created_at DESC LIMIT ?`).all(model,...scopeArgs,limit) as RawRecord[];
+    return rows.map(toRecord);
     });
   }
   listAll():MemoryRecord[] {

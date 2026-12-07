@@ -212,12 +212,12 @@ export function semanticScore(record: MemoryRecord, message: string, queryStems:
  *  shared content word is the keyword path's territory and
  *  too weak to dress as semantics. Scan is capped at the
  *  newest 500 scoped records so a big store stays cheap. */
-export function semanticRecallHits(store: Pick<MemoryStore, "list">, message: string, scopes: string[], limit = 5): MemoryRecord[] {
+export function semanticRecallHits(store: Pick<MemoryStore, "list">, message: string, scopes: string[], limit = 5, opts?: RecallHitOptions): MemoryRecord[] {
   const queryStems = expandedQueryStems(message);
   if (!queryStems.size) return [];
   const scored: Array<{ record: MemoryRecord; score: number }> = [];
   for (const record of store.list(undefined, scopes).slice(0, 500)) {
-    if (record.source.startsWith("episode:")) continue;
+    if (!opts?.includeEpisodes && record.source.startsWith("episode:")) continue;
     const score = semanticScore(record, message, queryStems);
     if (score >= 3) scored.push({ record, score });
   }
@@ -295,17 +295,158 @@ export function recallFailedHistoryScorecardText(root: string): string {
   return parts.join(", ");
 }
 
+/** Options the two message-relevant hit paths share.
+ *  includeEpisodes is the Memory V2 session-recall opt-in
+ *  (see recallEpisodesEnabled): episode-sourced records
+ *  are excluded from the topic path BY DESIGN (they ride
+ *  the recency section instead), and only an owner who
+ *  turned the opt-in on lets them compete here. Absent
+ *  or false reads exactly as the pre-V2 path. */
+export interface RecallHitOptions { includeEpisodes?: boolean }
+
+/** Whether episode records may enter the message-relevant
+ *  topic path for this actor (Memory V2, Lane H). SAM's
+ *  configuration is environment-only (config.ts), so the
+ *  opt-in is config: SAM_RECALL_EPISODES=1/true/yes turns
+ *  it on for every profile, 0/false/no turns it off for
+ *  every profile, and SAM_RECALL_EPISODES_PROFILES names
+ *  a comma-separated list of profiles it is on for. The
+ *  default - neither variable set - is OFF, and the
+ *  default path stays byte-identical to the pre-V2
+ *  behavior. buildRecallBlock also takes a per-call
+ *  includeEpisodes override, which wins over this. */
+export function recallEpisodesEnabled(actor: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const flag = (env.SAM_RECALL_EPISODES ?? "").trim().toLowerCase();
+  if (flag === "1" || flag === "true" || flag === "yes") return true;
+  if (flag === "0" || flag === "false" || flag === "no") return false;
+  const profiles = (env.SAM_RECALL_EPISODES_PROFILES ?? "").split(",").map(s => s.trim()).filter(Boolean);
+  return profiles.includes(actor);
+}
+
 /** The message-relevant search, guarded: a dead FTS search
  *  ledgers one recall-failed:search line and reads as no hits,
  *  so the episode and standing sections still assemble. */
-export function searchRecallHits(root: string, actor: string, store: Pick<MemoryStore, "search">, query: string, scopes: string[], onFailure?: (error: unknown) => void): MemoryRecord[] {
+export function searchRecallHits(root: string, actor: string, store: Pick<MemoryStore, "search">, query: string, scopes: string[], onFailure?: (error: unknown) => void, opts?: RecallHitOptions): MemoryRecord[] {
   try {
-    return store.search(query, 5, scopes).filter(r => !r.source.startsWith("episode:"));
+    return store.search(query, 5, scopes).filter(r => opts?.includeEpisodes || !r.source.startsWith("episode:"));
   } catch (error) {
     if (onFailure) onFailure(error);
     else recordRecallFailure(root, actor, "search", error);
     return [];
   }
+}
+
+// Freshness-aware ranking (Memory V2, Lane H, Dip ruling
+// 2026-12-06: improvements must prove against the Lane B
+// baseline). The baseline's supersession finding: when a
+// fact changes and nobody runs the notes patch, BOTH the
+// old and the new record stay live, and neither ranking
+// path had a freshness term - bm25 put the STALE fact at
+// #1 in both unpatched scenarios (0/2). The patch verb
+// works (patched 2/2) but raw ranking answered a changed
+// fact with its old version on top.
+//
+// The term added here is deliberately narrow, because the
+// rest of the ranking is measured and must not regress:
+// it permutes NOTHING except records that are
+// near-restatements of one another - the shape of "the
+// same fact stated twice". Two records are in one
+// freshness group when the overlap coefficient of their
+// stemmed content token sets (shared tokens over the
+// SMALLER set) reaches FRESHNESS_OVERLAP_MIN: a
+// restatement keeps most of the shorter statement's
+// vocabulary, while two different facts about one topic
+// (pricing vs the phone number, the cortado vs the flat
+// white) share only a few topic words and never group.
+// Inside a group, the later statement wins: created_at
+// newest first, ties broken by the store's insertion
+// sequence (MemoryStore.sequences) because created_at
+// is a millisecond stamp and consecutive writes tie on
+// it (41 of 50 measured pairs). A group is emitted at
+// the position of its earliest member, so an unrelated
+// record is never leapfrogged by a group it does not
+// belong to - only the group's own members reorder, and
+// the stale member can fall past the section cap while
+// its fresh replacement stays. Records enter and leave
+// the list exactly as the underlying paths chose them;
+// this pass only orders. Governance is untouched:
+// archived records never reach here (both paths read
+// live records only), law precedence lives in the prompt
+// assembly, and the capture guard binds at write time.
+export const FRESHNESS_OVERLAP_MIN = 0.5;
+
+/** A record's stemmed content token set - the same
+ *  tokenization the local semantic path scores with. */
+export function contentStemSet(record: MemoryRecord): Set<string> {
+  const out = new Set<string>();
+  for (const raw of semanticTokens(record.content)) out.add(stemToken(raw));
+  return out;
+}
+
+/** Overlap coefficient of two token sets: shared tokens
+ *  over the smaller set. 1 means one statement's whole
+ *  vocabulary lives inside the other's. */
+export function topicalOverlap(a: Set<string>, b: Set<string>): number {
+  if (!a.size || !b.size) return 0;
+  let shared = 0;
+  for (const token of a) if (b.has(token)) shared++;
+  return shared / Math.min(a.size, b.size);
+}
+
+export function freshnessRank(hits: MemoryRecord[], sequences: Map<string, number>): MemoryRecord[] {
+  if (hits.length < 2) return hits;
+  const sets = hits.map(contentStemSet);
+  const parent = hits.map((_, i) => i);
+  const find = (i: number): number => {
+    let root = i;
+    while (parent[root] !== root) root = parent[root];
+    while (parent[i] !== root) { const next = parent[i]; parent[i] = root; i = next; }
+    return root;
+  };
+  for (let i = 0; i < hits.length; i++) {
+    for (let j = i + 1; j < hits.length; j++) {
+      if (topicalOverlap(sets[i], sets[j]) >= FRESHNESS_OVERLAP_MIN) {
+        const a = find(i), b = find(j);
+        if (a !== b) parent[b] = a;
+      }
+    }
+  }
+  const groups = new Map<number, number[]>();
+  hits.forEach((_, i) => {
+    const root = find(i);
+    const group = groups.get(root) ?? [];
+    group.push(i);
+    groups.set(root, group);
+  });
+  const emitted = new Set<number>();
+  const out: MemoryRecord[] = [];
+  hits.forEach((_, i) => {
+    const root = find(i);
+    if (emitted.has(root)) return;
+    emitted.add(root);
+    const members = (groups.get(root) ?? [i]).slice().sort((x, y) => {
+      const a = hits[x], b = hits[y];
+      const byTime = (b.created_at ?? "").localeCompare(a.created_at ?? "");
+      if (byTime) return byTime;
+      const bySeq = (sequences.get(b.id) ?? 0) - (sequences.get(a.id) ?? 0);
+      if (bySeq) return bySeq;
+      return x - y;
+    });
+    for (const m of members) out.push(hits[m]);
+  });
+  return out;
+}
+
+/** The merged message-relevant list, the ONE merge the
+ *  shipped path and the benchmark both ride: keyword
+ *  hits keep their order, semantic hits append the
+ *  records rewording found, the freshness pass orders
+ *  near-restatements newest-first over the whole pool,
+ *  and the section caps at the limit. */
+export function mergeRecallHits(keywordHits: MemoryRecord[], semanticHits: MemoryRecord[], sequences: Map<string, number>, limit = 5): MemoryRecord[] {
+  const seen = new Set(keywordHits.map(r => r.id));
+  const pool = [...keywordHits, ...semanticHits.filter(r => !seen.has(r.id))];
+  return freshnessRank(pool, sequences).slice(0, limit);
 }
 
 function line(record: MemoryRecord, clip: number): string {
@@ -347,7 +488,7 @@ function loopLine(l: OpenLoop): string {
   return "- Open loop (look again " + l.dueAt.slice(0, 10) + "): " + l.question.replace(/\s+/g, " ").slice(0, 180) + " - watching for: " + l.watchFor.replace(/\s+/g, " ").slice(0, 140);
 }
 
-export function buildRecallBlock(root: string, opts: { actor: string; message: string; sessionStart?: boolean }): string {
+export function buildRecallBlock(root: string, opts: { actor: string; message: string; sessionStart?: boolean; includeEpisodes?: boolean; messageHits?: MemoryRecord[] }): string {
   // One ledger line per failed seam per call, however many
   // touches that seam makes (the decisions and episodes reads
   // share the list seam).
@@ -421,15 +562,36 @@ export function buildRecallBlock(root: string, opts: { actor: string; message: s
     }
     const terms = recallTerms(opts.message);
     if (terms.length) {
-      const keywordHits = searchRecallHits(root, opts.actor, store, terms.join(" OR "), scopes, error => fail("search", error));
-      // Semantic path merged in: keyword hits keep their order
-      // (the cheap fallback is also the most literal signal),
-      // semantic hits add what rewording would have missed.
-      let semanticHits: MemoryRecord[] = [];
-      try { semanticHits = semanticRecallHits(store, opts.message, scopes); }
-      catch (error) { fail("semantic", error); }
-      const seen = new Set(keywordHits.map(r => r.id));
-      const hits = [...keywordHits, ...semanticHits.filter(r => !seen.has(r.id))].slice(0, 5);
+      // Episode opt-in (Memory V2): the per-call override
+      // wins; otherwise the actor's config decides. Off is
+      // the default and reads exactly as the pre-V2 path.
+      const includeEpisodes = opts.includeEpisodes ?? recallEpisodesEnabled(opts.actor);
+      let hits: MemoryRecord[];
+      if (opts.messageHits) {
+        // Precomputed hits (the hybrid embedding path in
+        // embeddings.ts) ride the same section assembly;
+        // the merge and freshness ordering already ran.
+        hits = opts.messageHits;
+      } else {
+        const keywordHits = searchRecallHits(root, opts.actor, store, terms.join(" OR "), scopes, error => fail("search", error), { includeEpisodes });
+        // Semantic path merged in: keyword hits keep their order
+        // (the cheap fallback is also the most literal signal),
+        // semantic hits add what rewording would have missed.
+        let semanticHits: MemoryRecord[] = [];
+        try { semanticHits = semanticRecallHits(store, opts.message, scopes, 5, { includeEpisodes }); }
+        catch (error) { fail("semantic", error); }
+        // The freshness pass needs the pool's insertion
+        // sequences; a dead read ledgers one list line and
+        // degrades to timestamp-only ordering, never a
+        // broken turn.
+        let sequences = new Map<string, number>();
+        const poolIds = [...keywordHits, ...semanticHits].map(r => r.id);
+        if (poolIds.length > 1) {
+          try { sequences = store.sequences(poolIds); }
+          catch (error) { fail("list", error); }
+        }
+        hits = mergeRecallHits(keywordHits, semanticHits, sequences);
+      }
       // The hits formatting rides the list guard too
       // (2026-12-04, hourly run 14:04 EST): it used to run
       // unguarded after the search, so a misshapen hit threw
