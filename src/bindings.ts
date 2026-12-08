@@ -302,6 +302,53 @@ export function assertBindingPeer(binding: Binding): void {
   if (binding.peer === null) return;
   if (typeof binding.peer !== "string" || binding.peer !== binding.peer.trim() || binding.peer.length < 1 || binding.peer.length > 128 || /[\u0000-\u001f\u007f]/.test(binding.peer)) throw Error("Binding peer is not a valid binding peer");
 }
+// CreatedAt shape grading (gap found 2026-12-08, hourly
+// run 11:04 EST): the fifth and last field of the bindings
+// registry grading series. rowToBinding cast each stored
+// row's JSON straight to Binding, so createdAt rode the
+// fold ungraded beside the profile, channelId, id, and
+// peer grades while createdAt IS the binding's birth
+// stamp: listBindings returns it raw into the CLI
+// bindings view and the dashboard status payload, and
+// the resolver routes on a record whose stamp may be
+// garbage. Proven against the built dist on scratch
+// beside one clean control: bindings stored with
+// createdAt 42, "", "not-a-date", null, true, {}, [], or
+// "2026-13-45T99:99:99Z" all read back raw through
+// listBindings, and the resolver returned the bound
+// profile via peer on every one. The writers grade the
+// shape by construction (setBinding stamps createdAt as
+// new Date().toISOString(); the legacy migration imports
+// createdAt ungraded, only the id checked); the readers
+// (listBindings, findBindingRow, findPairRow -
+// rowToBinding's only consumers) now grade every record
+// they return through this seam beside
+// assertBindingProfile, assertBindingChannelId,
+// assertBindingId, and assertBindingPeer, in the same
+// positions those grades occupy: a stored createdAt that
+// is not a string with a finite Date.parse (the writers'
+// shape, the contact and mini createdAt grades' shape)
+// dies on this named plain Error (the shape only, never
+// the value). The grade runs outside listBindings'
+// store-touch try on purpose, so a shape failure ledgers
+// no binding-failed line of its own - the resolver
+// catches it exactly like a failed read, ledgers ONE
+// binding-failed resolve line, and falls back to the
+// channel default, so the dead rule is countable instead
+// of the record's stamp silently lying. Per-record
+// isolation is impossible by the fold's own logic:
+// listBindings folds the whole registry into the
+// resolver and the status payload, so a skipped record
+// would silently drop a routing rule. rowToBinding keeps
+// its torn-JSON contract (an unparseable row still reads
+// as no binding; only a parsed record is graded).
+// setBinding and the legacy migration write every
+// createdAt by construction, so a value outside the
+// shape exists only from a pre-grade record or a hand
+// edit of bindings.db.
+export function assertBindingCreatedAt(binding: Binding): void {
+  if (typeof binding.createdAt !== "string" || !Number.isFinite(Date.parse(binding.createdAt))) throw Error("Binding createdAt is not a valid timestamp");
+}
 function storeExists(root: string): boolean {
   return existsSync(bindingsDbFile(root)) || existsSync(storePath(root));
 }
@@ -396,10 +443,10 @@ export function listBindings(root: string, ctx?: { channel: Channel }): Binding[
   // (see assertBindingProfile): a shape failure ledgers
   // no binding-failed line of its own here. The
   // channelId, id, and peer grades (see
-  // assertBindingChannelId, assertBindingId, and
-  // assertBindingPeer) run in the same place, for the
-  // same reason.
-  for (const binding of items) { assertBindingProfile(binding); assertBindingChannelId(binding); assertBindingId(binding); assertBindingPeer(binding); }
+  // assertBindingChannelId, assertBindingId,
+  // assertBindingPeer, and assertBindingCreatedAt) run
+  // in the same place, for the same reason.
+  for (const binding of items) { assertBindingProfile(binding); assertBindingChannelId(binding); assertBindingId(binding); assertBindingPeer(binding); assertBindingCreatedAt(binding); }
   return items;
 }
 function findBindingRow(root: string, id: string): Binding | null {
@@ -410,7 +457,7 @@ function findBindingRow(root: string, id: string): Binding | null {
     const row = db.prepare("SELECT data FROM bindings WHERE id = ?").get(id) as { data: string } | undefined;
     found = row ? rowToBinding(row.data) : null;
   } finally { db.close(); }
-  if (found) { assertBindingProfile(found); assertBindingChannelId(found); assertBindingId(found); assertBindingPeer(found); }
+  if (found) { assertBindingProfile(found); assertBindingChannelId(found); assertBindingId(found); assertBindingPeer(found); assertBindingCreatedAt(found); }
   return found;
 }
 function findPairRow(root: string, channelId: string, peer: string | null): Binding | null {
@@ -418,7 +465,7 @@ function findPairRow(root: string, channelId: string, peer: string | null): Bind
   const db = openBindingsStore(root);
   try {
     const rows = db.prepare("SELECT data FROM bindings ORDER BY rowid").all() as Array<{ data: string }>;
-    for (const row of rows) { const binding = rowToBinding(row.data); if (binding) { assertBindingProfile(binding); assertBindingChannelId(binding); assertBindingId(binding); assertBindingPeer(binding); if (binding.channelId === channelId && binding.peer === peer) return binding; } }
+    for (const row of rows) { const binding = rowToBinding(row.data); if (binding) { assertBindingProfile(binding); assertBindingChannelId(binding); assertBindingId(binding); assertBindingPeer(binding); assertBindingCreatedAt(binding); if (binding.channelId === channelId && binding.peer === peer) return binding; } }
     return null;
   } finally { db.close(); }
 }
