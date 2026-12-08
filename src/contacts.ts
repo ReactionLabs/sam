@@ -624,6 +624,59 @@ export function assertContactEmail(contact: Contact): void {
     throw error;
   }
 }
+// The phone grade (gap found 2026-12-08, hourly run
+// 01:04 EST): rowToContact cast each stored row's JSON
+// straight to Contact, so phone rode the fold ungraded
+// beside the noDraft, name, display, note, createdAt,
+// updatedAt, relationship, and email grades, while
+// phone IS the person's number as the owner recorded
+// it - renderPersonFile prints it verbatim as the
+// person's "- Phone:" line, renderAddressBookIndex
+// falls back to it in the index detail line when no
+// email is present, and the contacts tool surface
+// hands it to the model as the person's phone. Proven
+// against the built dist on scratch beside one clean
+// control: a contact stored with phone 42, "",
+// " 555-0100 ", null, true, {}, [], or a 61-char string
+// read back raw through listContacts, unnamed; a
+// stored 42 rendered the page line as "- Phone: 42"
+// (an object renders "[object Object]"); and a 61-char
+// value read back raw past the writers' 60 cap. Absent
+// read back as absent, which is the standing
+// legitimate read for an optional field: a card never
+// invents a number, so absence is not a misshape. The
+// writers grade the shape by construction
+// (upsertContact stores phone = cleanField(input.phone,
+// 60): trimmed, empty becomes absent, over 60 refused)
+// - the read fold was the one place it rode bare. The
+// readers (listContacts and findContactRow -
+// rowToContact's only consumers) now grade every
+// returned record through assertContactPhone beside
+// the standing grades (absent passes; a present value
+// passes only as a string that is its own trim, 1 to
+// 60 chars - the writers' shape; anything else dies on
+// "Contact phone is not a valid contact phone", shape
+// only, never a value - a phone is a person's number
+// and never enters an error), with the grade running
+// after both doors' store-touch try closes so a shape
+// failure ledgers no contact-failed line of its own
+// (failContact skips the ledger for a shape-tagged
+// error, the noDraft precedent). getContact,
+// draftBlockedFor, updateContact, and upsertContact
+// ride the graded reads, so a write against a
+// misshapen record fails at its read instead of
+// preserving the misshape. rowToContact keeps its
+// torn-JSON contract (an unparseable row still reads
+// as no contact; only a parsed record is graded).
+export function assertContactPhone(contact: Contact): void {
+  const phone = (contact as { phone?: unknown }).phone;
+  if (phone === undefined) return;
+  if (typeof phone !== "string" || phone !== phone.trim() || phone.length < 1 || phone.length > 60) {
+    const error = new Error("Contact phone is not a valid contact phone") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
 export function isContactShapeError(error: unknown): boolean {
   return error !== null && typeof error === "object" && (error as { contactShape?: boolean }).contactShape === true;
 }
@@ -645,10 +698,10 @@ export function listContacts(root: string): Contact[] {
   // assertContactNote, assertContactCreatedAt,
   // assertContactUpdatedAt,
   // assertContactRelationship,
-  // assertContactEmail) run
+  // assertContactEmail, assertContactPhone) run
   // after the store touch closes, so a shape failure
   // ledgers no contact-failed line of its own.
-  for (const contact of items) { assertContactNoDraft(contact); assertContactName(contact); assertContactDisplay(contact); assertContactNote(contact); assertContactCreatedAt(contact); assertContactUpdatedAt(contact); assertContactRelationship(contact); assertContactEmail(contact); }
+  for (const contact of items) { assertContactNoDraft(contact); assertContactName(contact); assertContactDisplay(contact); assertContactNote(contact); assertContactCreatedAt(contact); assertContactUpdatedAt(contact); assertContactRelationship(contact); assertContactEmail(contact); assertContactPhone(contact); }
   return items;
 }
 function findContactRow(root: string, slug: string): Contact | null {
@@ -664,10 +717,10 @@ function findContactRow(root: string, slug: string): Contact | null {
   // assertContactNote, assertContactCreatedAt,
   // assertContactUpdatedAt,
   // assertContactRelationship,
-  // assertContactEmail) run
+  // assertContactEmail, assertContactPhone) run
   // after the store touch closes, so a shape failure
   // ledgers no contact-failed line of its own.
-  if (found) { assertContactNoDraft(found); assertContactName(found); assertContactDisplay(found); assertContactNote(found); assertContactCreatedAt(found); assertContactUpdatedAt(found); assertContactRelationship(found); assertContactEmail(found); }
+  if (found) { assertContactNoDraft(found); assertContactName(found); assertContactDisplay(found); assertContactNote(found); assertContactCreatedAt(found); assertContactUpdatedAt(found); assertContactRelationship(found); assertContactEmail(found); assertContactPhone(found); }
   return found;
 }
 function insertContactRow(root: string, item: Contact): void {
