@@ -326,6 +326,47 @@ export function assertDraftSubject(draft: Draft): void {
 export function assertDraftBody(draft: Draft): void {
   if (typeof draft.body !== "string" || draft.body !== draft.body.trim() || draft.body.length < 1 || draft.body.length > 8000) throw new Error("Draft body is not a valid draft body");
 }
+// Draft createdAt grading (gap found 2026-12-08, hourly
+// run 18:04 EST): rowToDraft cast each stored row's
+// JSON straight to Draft, so createdAt rode the fold
+// ungraded beside the status, actor, to, channel,
+// subject, and body grades while createdAt IS the
+// draft's creation stamp: listDrafts returns it raw
+// into the CLI drafts views and the dashboard status
+// payload, describeDraft prints it in registry
+// refusals ("created <createdAt>"), and readers sort
+// and slice on it as a timestamp, so a stored misshape
+// serves as a false creation time for the owner's
+// outbound words. Proven against the built dist on
+// scratch beside one clean control in this run's
+// research: drafts stored with createdAt 42, "",
+// "not-a-date", null, true, {}, [], or absent all read
+// back raw through listDrafts AND getDraft unnamed.
+// The writers' only stored shape is createDraft's
+// stamp: a new Date().toISOString() at creation, so
+// every record the writers store carries a string
+// Date.parse reads to a finite time. The legacy
+// migration imports drafts.json rows checking only a
+// non-empty string id, so a pre-grade record or a hand
+// edit of the data column reaches the fold intact.
+// The readers (listDrafts, findDraftRow - rowToDraft's
+// only consumers) now grade every returned record
+// through assertDraftCreatedAt beside assertDraftStatus,
+// assertDraftActor, assertDraftTo, assertDraftChannel,
+// assertDraftSubject, and assertDraftBody, in the same
+// positions those grades occupy: anything else dies on
+// "Draft createdAt is not a valid timestamp", shape
+// only, never a value, no draft-failed ledger line of
+// its own - the grades run after the store touch
+// closes, and the row seam tags its grade error
+// ledgered so the getDraft / updateDraft failDraft
+// wrappers rethrow it without counting a store failure
+// that never happened. rowToDraft keeps its torn-JSON
+// contract. This is the drafts registry grading series'
+// seventh field.
+export function assertDraftCreatedAt(draft: Draft): void {
+  if (typeof draft.createdAt !== "string" || !Number.isFinite(Date.parse(draft.createdAt))) throw new Error("Draft createdAt is not a valid timestamp");
+}
 function storeExists(root: string): boolean {
   return existsSync(draftsDbFile(root)) || existsSync(draftsPath(root));
 }
@@ -454,13 +495,13 @@ export function listDrafts(root: string): Draft[] {
     for (const row of rows) { const draft = rowToDraft(row.data); if (draft) items.push(draft); }
   } catch (error) { failDraft(root, "read", error); }
   finally { db!.close(); }
-  // The status, actor, to, channel, subject, and body grades (see
+  // The status, actor, to, channel, subject, body, and createdAt grades (see
   // assertDraftStatus, assertDraftActor,
   // assertDraftTo, assertDraftChannel,
-  // assertDraftSubject, and assertDraftBody) run after
+  // assertDraftSubject, assertDraftBody, and assertDraftCreatedAt) run after
   // the store touch closes, so a shape failure
   // ledgers no draft-failed line of its own.
-  for (const draft of items) { assertDraftStatus(draft); assertDraftActor(draft); assertDraftTo(draft); assertDraftChannel(draft); assertDraftSubject(draft); assertDraftBody(draft); }
+  for (const draft of items) { assertDraftStatus(draft); assertDraftActor(draft); assertDraftTo(draft); assertDraftChannel(draft); assertDraftSubject(draft); assertDraftBody(draft); assertDraftCreatedAt(draft); }
   return items;
 }
 function findDraftRow(root: string, id: string): Draft | null {
@@ -471,16 +512,16 @@ function findDraftRow(root: string, id: string): Draft | null {
     const row = db.prepare("SELECT data FROM drafts WHERE id = ?").get(id) as { data: string } | undefined;
     found = row ? rowToDraft(row.data) : null;
   } finally { db.close(); }
-  // The status, actor, to, channel, subject, and body grades (see
+  // The status, actor, to, channel, subject, body, and createdAt grades (see
   // assertDraftStatus, assertDraftActor,
   // assertDraftTo, assertDraftChannel,
-  // assertDraftSubject, and assertDraftBody) run after
+  // assertDraftSubject, assertDraftBody, and assertDraftCreatedAt) run after
   // the store touch closes, exactly as in listDrafts;
   // their error is tagged ledgered so the getDraft /
   // updateDraft failDraft wrappers rethrow it without
   // counting a store failure that never happened.
   if (found) {
-    try { assertDraftStatus(found); assertDraftActor(found); assertDraftTo(found); assertDraftChannel(found); assertDraftSubject(found); assertDraftBody(found); }
+    try { assertDraftStatus(found); assertDraftActor(found); assertDraftTo(found); assertDraftChannel(found); assertDraftSubject(found); assertDraftBody(found); assertDraftCreatedAt(found); }
     catch (error) { tagDraftLedgered(error); throw error; }
   }
   return found;
