@@ -470,6 +470,53 @@ export function assertContactCreatedAt(contact: Contact): void {
     throw error;
   }
 }
+// The updatedAt grade (gap found 2026-12-07, hourly run
+// 22:04 EST): rowToContact cast each stored row's JSON
+// straight to Contact, so updatedAt rode the fold
+// ungraded beside the noDraft, name, display, note, and
+// createdAt grades, while updatedAt IS the contact
+// record's recency stamp - addressBookOrder's stamp
+// chain sorts every people surface on it as a string,
+// renderPersonFile prints its day slice as the person's
+// Last mentioned line, and the dashboard contacts sort
+// compares it as a string. Proven against the built
+// dist on scratch beside one clean control: a contact
+// stored with updatedAt 42, "", "not-a-date", null,
+// true, {}, [], or absent read back raw through
+// listContacts, unnamed (a stored 42 parses through
+// Date.parse to the year 2042, so a misshapen record
+// would sort as the most recently touched person on
+// every surface). The writers grade the shape by
+// construction (upsertContact stamps
+// new Date().toISOString() on create and on patch) -
+// the read fold was the one place it rode bare. The
+// readers (listContacts and findContactRow -
+// rowToContact's only consumers) now grade every
+// returned record through assertContactUpdatedAt
+// beside the standing grades (a string Date.parse
+// reads to a finite time passes - the createdAt
+// grade's shape: shape plus parseability, never a
+// value ruling; anything else dies on "Contact
+// updatedAt is not a valid timestamp", shape only,
+// never a value), with the grade running after both
+// doors' store-touch try closes so a shape failure
+// ledgers no contact-failed line of its own (failContact
+// skips the ledger for a shape-tagged error, the
+// noDraft precedent). getContact, draftBlockedFor,
+// updateContact, and upsertContact ride the graded
+// reads, so a write against a misshapen record fails
+// at its read instead of preserving the misshape.
+// rowToContact keeps its torn-JSON contract (an
+// unparseable row still reads as no contact; only a
+// parsed record is graded).
+export function assertContactUpdatedAt(contact: Contact): void {
+  const updatedAt = (contact as { updatedAt?: unknown }).updatedAt;
+  if (typeof updatedAt !== "string" || !Number.isFinite(Date.parse(updatedAt))) {
+    const error = new Error("Contact updatedAt is not a valid timestamp") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
 export function isContactShapeError(error: unknown): boolean {
   return error !== null && typeof error === "object" && (error as { contactShape?: boolean }).contactShape === true;
 }
@@ -488,10 +535,11 @@ export function listContacts(root: string): Contact[] {
   finally { db!.close(); }
   // The shape grades (assertContactNoDraft,
   // assertContactName, assertContactDisplay,
-  // assertContactNote, assertContactCreatedAt) run
+  // assertContactNote, assertContactCreatedAt,
+  // assertContactUpdatedAt) run
   // after the store touch closes, so a shape failure
   // ledgers no contact-failed line of its own.
-  for (const contact of items) { assertContactNoDraft(contact); assertContactName(contact); assertContactDisplay(contact); assertContactNote(contact); assertContactCreatedAt(contact); }
+  for (const contact of items) { assertContactNoDraft(contact); assertContactName(contact); assertContactDisplay(contact); assertContactNote(contact); assertContactCreatedAt(contact); assertContactUpdatedAt(contact); }
   return items;
 }
 function findContactRow(root: string, slug: string): Contact | null {
@@ -504,10 +552,11 @@ function findContactRow(root: string, slug: string): Contact | null {
   } finally { db.close(); }
   // The shape grades (assertContactNoDraft,
   // assertContactName, assertContactDisplay,
-  // assertContactNote, assertContactCreatedAt) run
+  // assertContactNote, assertContactCreatedAt,
+  // assertContactUpdatedAt) run
   // after the store touch closes, so a shape failure
   // ledgers no contact-failed line of its own.
-  if (found) { assertContactNoDraft(found); assertContactName(found); assertContactDisplay(found); assertContactNote(found); assertContactCreatedAt(found); }
+  if (found) { assertContactNoDraft(found); assertContactName(found); assertContactDisplay(found); assertContactNote(found); assertContactCreatedAt(found); assertContactUpdatedAt(found); }
   return found;
 }
 function insertContactRow(root: string, item: Contact): void {
