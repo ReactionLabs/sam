@@ -154,6 +154,49 @@ const DRAFT_ACTOR_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;
 export function assertDraftActor(draft: Draft): void {
   if (typeof draft.actor !== "string" || !DRAFT_ACTOR_PATTERN.test(draft.actor)) throw new Error("Draft actor is not a valid draft actor");
 }
+// Draft to grading (gap found 2026-12-08, hourly run
+// 14:04 EST): rowToDraft cast each stored row's JSON
+// straight to Draft, so to rode the fold ungraded
+// beside the status and actor grades while to IS the
+// draft's recipient: listDrafts returns it raw into
+// the CLI drafts views and the dashboard status
+// payload, createDraft's ledger line is "Drafted
+// <channel> to <to>" (the draft scorecard parses that
+// line), and createDraft's no-drafts contact fence
+// (draftBlockedFor) keys on the recipient name, so a
+// stored misshape names nobody the fence or the owner
+// can account for. Proven against the built dist on
+// scratch beside one clean control in that run's
+// research: drafts stored with to "", "  padded  ",
+// " lead", "trail ", 42, null, true, {}, [], or a
+// 121-char string all read back raw through
+// listDrafts and getDraft unnamed. The writers' only
+// shape is draftShapeBlocker's recipient rule, which
+// createDraft enforces at write time (a string that
+// is its own trim, 1 to 120 chars; createDraft stores
+// the trimmed value), and the ONE gate's draft
+// executor names its recipient through that same
+// shape at proposal time. The legacy migration
+// imports drafts.json rows checking only a non-empty
+// string id, so a pre-grade record or a hand edit of
+// the data column reaches the fold intact. The
+// readers (listDrafts, findDraftRow - rowToDraft's
+// only consumers) now grade every returned record
+// through assertDraftTo beside assertDraftStatus and
+// assertDraftActor, in the same positions those
+// grades occupy: anything else dies on "Draft to is
+// not a valid draft recipient", shape only, never a
+// value, no draft-failed ledger line of its own - the
+// grades run after the store touch closes, and the
+// row seam tags its grade error ledgered so the
+// getDraft / updateDraft failDraft wrappers rethrow
+// it without counting a store failure that never
+// happened. rowToDraft keeps its torn-JSON contract.
+// This is the drafts registry grading series' third
+// field.
+export function assertDraftTo(draft: Draft): void {
+  if (typeof draft.to !== "string" || draft.to !== draft.to.trim() || draft.to.length < 1 || draft.to.length > 120) throw new Error("Draft to is not a valid draft recipient");
+}
 function storeExists(root: string): boolean {
   return existsSync(draftsDbFile(root)) || existsSync(draftsPath(root));
 }
@@ -282,11 +325,12 @@ export function listDrafts(root: string): Draft[] {
     for (const row of rows) { const draft = rowToDraft(row.data); if (draft) items.push(draft); }
   } catch (error) { failDraft(root, "read", error); }
   finally { db!.close(); }
-  // The status and actor grades (see assertDraftStatus
-  // and assertDraftActor) run after the store touch
-  // closes, so a shape failure ledgers no draft-failed
-  // line of its own.
-  for (const draft of items) { assertDraftStatus(draft); assertDraftActor(draft); }
+  // The status, actor, and to grades (see
+  // assertDraftStatus, assertDraftActor, and
+  // assertDraftTo) run after the store touch closes,
+  // so a shape failure ledgers no draft-failed line
+  // of its own.
+  for (const draft of items) { assertDraftStatus(draft); assertDraftActor(draft); assertDraftTo(draft); }
   return items;
 }
 function findDraftRow(root: string, id: string): Draft | null {
@@ -297,14 +341,15 @@ function findDraftRow(root: string, id: string): Draft | null {
     const row = db.prepare("SELECT data FROM drafts WHERE id = ?").get(id) as { data: string } | undefined;
     found = row ? rowToDraft(row.data) : null;
   } finally { db.close(); }
-  // The status and actor grades (see assertDraftStatus
-  // and assertDraftActor) run after the store touch
-  // closes, exactly as in listDrafts; their error is
-  // tagged ledgered so the getDraft / updateDraft
-  // failDraft wrappers rethrow it without counting a
-  // store failure that never happened.
+  // The status, actor, and to grades (see
+  // assertDraftStatus, assertDraftActor, and
+  // assertDraftTo) run after the store touch closes,
+  // exactly as in listDrafts; their error is tagged
+  // ledgered so the getDraft / updateDraft failDraft
+  // wrappers rethrow it without counting a store
+  // failure that never happened.
   if (found) {
-    try { assertDraftStatus(found); assertDraftActor(found); }
+    try { assertDraftStatus(found); assertDraftActor(found); assertDraftTo(found); }
     catch (error) { tagDraftLedgered(error); throw error; }
   }
   return found;
