@@ -845,6 +845,66 @@ export function assertContactSpecial(contact: Contact): void {
     throw error;
   }
 }
+// The firstMentionedAt grade (gap found 2026-12-08,
+// hourly run 05:04 EST): rowToContact cast each stored
+// row's JSON straight to Contact, so firstMentionedAt
+// rode the fold ungraded beside the noDraft, name,
+// display, note, createdAt, updatedAt, relationship,
+// email, phone, handles, notes, and special grades,
+// while firstMentionedAt IS the person's first day in
+// SAM's memory - renderPersonFile prints its day slice
+// as the "- First mentioned:" line (falling back to
+// createdAt only on null/undefined), the contacts tool
+// surface slices it for the model, and upsertContact's
+// patch path backfills it from createdAt only when it
+// is falsy, so a stored misshape is preserved forever
+// instead of healed. Proven against the built dist on
+// scratch beside one clean control: a contact stored
+// with firstMentionedAt 42, "", "not-a-date", null,
+// true, {}, [], or 0 read back raw through
+// listContacts, unnamed; 42, true, and {} crashed
+// renderPersonFile outright ("iso.slice is not a
+// function"), "not-a-date" printed verbatim as the
+// first-mentioned day, [] printed an empty day, null
+// silently fell back to createdAt, and "" and 0
+// suppressed the line only by accident of falsiness.
+// Absent read back as absent, which is the standing
+// legitimate read for an optional field: a card never
+// invents a first mention, so absence is not a
+// misshape (the patch path backfills it on the next
+// write). The writers grade the shape by construction
+// (upsertContact stamps new Date().toISOString() on
+// create and backfills the stored createdAt, itself
+// now graded, on patch) - the read fold was the one
+// place it rode bare. The readers (listContacts and
+// findContactRow - rowToContact's only consumers) now
+// grade every returned record through
+// assertContactFirstMentionedAt beside the standing
+// grades (absent passes; a present value passes only
+// as a string Date.parse reads to a finite time - the
+// createdAt grade's shape: shape plus parseability,
+// never a value ruling; anything else dies on
+// "Contact firstMentionedAt is not a valid timestamp",
+// shape only, never a value), with the grade running
+// after both doors' store-touch try closes so a shape
+// failure ledgers no contact-failed line of its own
+// (failContact skips the ledger for a shape-tagged
+// error, the noDraft precedent). getContact,
+// draftBlockedFor, updateContact, and upsertContact
+// ride the graded reads, so a write against a
+// misshapen record fails at its read instead of
+// preserving the misshape. rowToContact keeps its
+// torn-JSON contract (an unparseable row still reads
+// as no contact; only a parsed record is graded).
+export function assertContactFirstMentionedAt(contact: Contact): void {
+  const firstMentionedAt = (contact as { firstMentionedAt?: unknown }).firstMentionedAt;
+  if (firstMentionedAt === undefined) return;
+  if (typeof firstMentionedAt !== "string" || !Number.isFinite(Date.parse(firstMentionedAt))) {
+    const error = new Error("Contact firstMentionedAt is not a valid timestamp") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
 export function isContactShapeError(error: unknown): boolean {
   return error !== null && typeof error === "object" && (error as { contactShape?: boolean }).contactShape === true;
 }
@@ -868,10 +928,11 @@ export function listContacts(root: string): Contact[] {
   // assertContactRelationship,
   // assertContactEmail, assertContactPhone,
   // assertContactHandles, assertContactNotes,
-  // assertContactSpecial) run
+  // assertContactSpecial,
+  // assertContactFirstMentionedAt) run
   // after the store touch closes, so a shape failure
   // ledgers no contact-failed line of its own.
-  for (const contact of items) { assertContactNoDraft(contact); assertContactName(contact); assertContactDisplay(contact); assertContactNote(contact); assertContactCreatedAt(contact); assertContactUpdatedAt(contact); assertContactRelationship(contact); assertContactEmail(contact); assertContactPhone(contact); assertContactHandles(contact); assertContactNotes(contact); assertContactSpecial(contact); }
+  for (const contact of items) { assertContactNoDraft(contact); assertContactName(contact); assertContactDisplay(contact); assertContactNote(contact); assertContactCreatedAt(contact); assertContactUpdatedAt(contact); assertContactRelationship(contact); assertContactEmail(contact); assertContactPhone(contact); assertContactHandles(contact); assertContactNotes(contact); assertContactSpecial(contact); assertContactFirstMentionedAt(contact); }
   return items;
 }
 function findContactRow(root: string, slug: string): Contact | null {
@@ -889,10 +950,11 @@ function findContactRow(root: string, slug: string): Contact | null {
   // assertContactRelationship,
   // assertContactEmail, assertContactPhone,
   // assertContactHandles, assertContactNotes,
-  // assertContactSpecial) run
+  // assertContactSpecial,
+  // assertContactFirstMentionedAt) run
   // after the store touch closes, so a shape failure
   // ledgers no contact-failed line of its own.
-  if (found) { assertContactNoDraft(found); assertContactName(found); assertContactDisplay(found); assertContactNote(found); assertContactCreatedAt(found); assertContactUpdatedAt(found); assertContactRelationship(found); assertContactEmail(found); assertContactPhone(found); assertContactHandles(found); assertContactNotes(found); assertContactSpecial(found); }
+  if (found) { assertContactNoDraft(found); assertContactName(found); assertContactDisplay(found); assertContactNote(found); assertContactCreatedAt(found); assertContactUpdatedAt(found); assertContactRelationship(found); assertContactEmail(found); assertContactPhone(found); assertContactHandles(found); assertContactNotes(found); assertContactSpecial(found); assertContactFirstMentionedAt(found); }
   return found;
 }
 function insertContactRow(root: string, item: Contact): void {
