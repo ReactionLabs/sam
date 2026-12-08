@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -29,6 +29,25 @@ function repo(): string {
   return dir;
 }
 
+// proposeDelegation's proposal-time binary gate reads
+// process.env, so the tests that propose must install a fake
+// operative binary there (the delegate-chat-gate pattern) and
+// restore the previous value after. Without this they only
+// passed on machines with an ambient codex on PATH and failed
+// every clean CI run; these tests pin the store, not the gate.
+function installFakeCodex(): () => void {
+  const dir = mkdtempSync(join(tmpdir(), "sam-delegations-fakebin-"));
+  const bin = join(dir, "fake-codex");
+  writeFileSync(bin, "#!/bin/sh\necho hi\n", { mode: 0o700 });
+  chmodSync(bin, 0o700);
+  const prev = process.env.SAM_CODEX_BIN;
+  process.env.SAM_CODEX_BIN = bin;
+  return () => {
+    if (prev === undefined) delete process.env.SAM_CODEX_BIN; else process.env.SAM_CODEX_BIN = prev;
+    rmSync(dir, { recursive: true, force: true });
+  };
+}
+
 function legacyJob(id: string, branch: string, extra: Partial<Delegation> = {}): Delegation {
   return {
     id, actionId: "action-" + id, adapter: "codex", repo: "/tmp/repo", branch, prompt: "do the thing",
@@ -42,6 +61,7 @@ function legacyJob(id: string, branch: string, extra: Partial<Delegation> = {}):
 test("delegations store: a legacy delegations.json imports in order, fields intact, file renamed not deleted", () => {
   const root = fresh();
   const source = repo();
+  const restore = installFakeCodex();
   try {
     mkdirSync(join(root, ".sam"), { recursive: true });
     const first = legacyJob("del-1", "sam/first");
@@ -63,12 +83,13 @@ test("delegations store: a legacy delegations.json imports in order, fields inta
     assert.deepEqual(listDelegations(root).map(d => d.id), ["del-1", "del-2", added.id]);
     assert.equal(getDelegation(root, "action-del-3")?.id, added.id);
     assert.equal(existsSync(join(root, ".sam", "delegations.json")), false);
-  } finally { rmSync(root, { recursive: true, force: true }); rmSync(source, { recursive: true, force: true }); }
+  } finally { restore(); rmSync(root, { recursive: true, force: true }); rmSync(source, { recursive: true, force: true }); }
 });
 
 test("delegations store: a malformed or non-array legacy file imports nothing and is left in place", () => {
   const root = fresh();
   const source = repo();
+  const restore = installFakeCodex();
   try {
     mkdirSync(join(root, ".sam"), { recursive: true });
     writeFileSync(join(root, ".sam", "delegations.json"), "{ not json");
@@ -82,7 +103,7 @@ test("delegations store: a malformed or non-array legacy file imports nothing an
     const added = proposeDelegation(root, { actor: "sam", adapter: "codex", repo: source, branch: "sam/over-malformed", prompt: "over malformed", timeoutMs: 5_000 }, () => ({ id: "action-over" }));
     assert.equal(getDelegation(root, added.id)?.status, "pending");
     assert.equal(existsSync(join(root, ".sam", "delegations.json")), true);
-  } finally { rmSync(root, { recursive: true, force: true }); rmSync(source, { recursive: true, force: true }); }
+  } finally { restore(); rmSync(root, { recursive: true, force: true }); rmSync(source, { recursive: true, force: true }); }
 });
 
 test("delegations store: a pure read on an empty install creates nothing", () => {
@@ -98,6 +119,7 @@ test("delegations store: a pure read on an empty install creates nothing", () =>
 test("delegations store: interleaved proposals and a single-row update all survive (no whole-file lost update)", () => {
   const root = fresh();
   const source = repo();
+  const restore = installFakeCodex();
   try {
     const a = proposeDelegation(root, { actor: "sam", adapter: "codex", repo: source, branch: "sam/alpha", prompt: "alpha", timeoutMs: 5_000 }, () => ({ id: "action-alpha" }));
     const b = proposeDelegation(root, { actor: "sam", adapter: "codex", repo: source, branch: "sam/beta", prompt: "beta", timeoutMs: 5_000 }, () => ({ id: "action-beta" }));
@@ -110,7 +132,7 @@ test("delegations store: interleaved proposals and a single-row update all survi
     assert.equal(items[0].summary, "alpha corrected");
     assert.equal(items[1].branch, "sam/beta");
     assert.equal(getDelegation(root, "action-beta")?.id, b.id);
-  } finally { rmSync(root, { recursive: true, force: true }); rmSync(source, { recursive: true, force: true }); }
+  } finally { restore(); rmSync(root, { recursive: true, force: true }); rmSync(source, { recursive: true, force: true }); }
 });
 
 test("delegations store: a cancel over a migrated legacy record persists in the DB", () => {
