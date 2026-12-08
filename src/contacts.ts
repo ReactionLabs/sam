@@ -329,6 +329,51 @@ export function assertContactName(contact: Contact): void {
     throw error;
   }
 }
+// The display grade (gap found 2026-12-07, hourly run
+// 19:04 EST): rowToContact cast each stored row's JSON
+// straight to Contact, so display rode the fold
+// ungraded beside the noDraft and name grades, while
+// display IS the person's human-facing heading -
+// renderPersonFile heads the Address Book page with
+// it, renderAddressBookIndex prints it bold, and
+// addressBookOrder sorts on it. Proven against the
+// built dist on scratch beside one clean control: a
+// contact stored with display 42, "", " sam", null,
+// true, {}, [], or absent read back raw through
+// listContacts and getContact, unnamed; a stored 42
+// rendered the page head "# 42" (an object renders
+// "# [object Object]"); and a 500-char display read
+// back raw past the writers' 120 cap. The writers
+// grade the shape by construction (upsertContact
+// stores display = the trimmed input name, refusing a
+// display over 120 chars and any name with no slug) -
+// the read fold was the one place it rode bare. The
+// readers (listContacts and findContactRow -
+// rowToContact's only consumers) now grade every
+// returned record through assertContactDisplay beside
+// assertContactNoDraft and assertContactName (a string
+// that is its own trim, 1 to 120 chars, passes - the
+// writers' shape; anything else dies on "Contact
+// display is not a valid contact display", shape only,
+// never a value), with the grade running after both
+// doors' store-touch try closes so a shape failure
+// ledgers no contact-failed line of its own (failContact
+// skips the ledger for a shape-tagged error, the
+// noDraft precedent). getContact, draftBlockedFor,
+// updateContact, and upsertContact ride the graded
+// reads, so a write against a misshapen record fails
+// at its read instead of preserving the misshape.
+// rowToContact keeps its torn-JSON contract (an
+// unparseable row still reads as no contact; only a
+// parsed record is graded).
+export function assertContactDisplay(contact: Contact): void {
+  const display = (contact as { display?: unknown }).display;
+  if (typeof display !== "string" || display !== display.trim() || display.length < 1 || display.length > 120) {
+    const error = new Error("Contact display is not a valid contact display") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
 export function isContactShapeError(error: unknown): boolean {
   return error !== null && typeof error === "object" && (error as { contactShape?: boolean }).contactShape === true;
 }
@@ -346,10 +391,10 @@ export function listContacts(root: string): Contact[] {
   } catch (error) { failContact(root, "read", error); }
   finally { db!.close(); }
   // The shape grades (assertContactNoDraft,
-  // assertContactName) run after the store touch
-  // closes, so a shape failure ledgers no
-  // contact-failed line of its own.
-  for (const contact of items) { assertContactNoDraft(contact); assertContactName(contact); }
+  // assertContactName, assertContactDisplay) run
+  // after the store touch closes, so a shape failure
+  // ledgers no contact-failed line of its own.
+  for (const contact of items) { assertContactNoDraft(contact); assertContactName(contact); assertContactDisplay(contact); }
   return items;
 }
 function findContactRow(root: string, slug: string): Contact | null {
@@ -361,10 +406,10 @@ function findContactRow(root: string, slug: string): Contact | null {
     found = row ? rowToContact(row.data) : null;
   } finally { db.close(); }
   // The shape grades (assertContactNoDraft,
-  // assertContactName) run after the store touch
-  // closes, so a shape failure ledgers no
-  // contact-failed line of its own.
-  if (found) { assertContactNoDraft(found); assertContactName(found); }
+  // assertContactName, assertContactDisplay) run
+  // after the store touch closes, so a shape failure
+  // ledgers no contact-failed line of its own.
+  if (found) { assertContactNoDraft(found); assertContactName(found); assertContactDisplay(found); }
   return found;
 }
 function insertContactRow(root: string, item: Contact): void {
