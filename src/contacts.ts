@@ -967,6 +967,69 @@ export function assertContactLastMentionedAt(contact: Contact): void {
     throw error;
   }
 }
+// The sourceChats grade (gap found 2026-12-08,
+// hourly run 07:04 EST): rowToContact cast each stored
+// row's JSON straight to Contact, so sourceChats rode
+// the fold ungraded beside the noDraft, name, display,
+// note, createdAt, updatedAt, relationship, email,
+// phone, handles, notes, special, firstMentionedAt,
+// and lastMentionedAt grades, while sourceChats IS
+// the person's provenance in SAM's memory -
+// renderPersonFile prints it as the "- Source chats:"
+// line, and upsertContact's patch path folds the
+// stored list into a Set, adds the new chat, and keeps
+// the last 20. Proven against the built dist on
+// scratch beside one clean control: a contact stored
+// with sourceChats 42, "chat-bbb", "", null, true, {},
+// [], ["chat-a", 42], [""], or 21 entries read back
+// raw through listContacts, unnamed; the bare string
+// crashed renderPersonFile outright
+// ("contact.sourceChats.join is not a function"), the
+// mixed array rendered "- Source chats: chat-a, 42"
+// (a number served as a chat id), [""] rendered an
+// empty source line, and a patch over the stored bare
+// string "chat-xyz" exploded it into
+// ["c","h","a","t","-","x","y","z","chat-new"] - the
+// Set dedupe iterated the string's characters, so the
+// misshape is not just preserved, it is amplified
+// into fake provenance. Absent read back as absent,
+// which is the standing legitimate read for an
+// optional field: a card never invents a source chat,
+// so absence is not a misshape. The writers grade the
+// shape by construction (create stores [sourceChat]
+// only when a source chat is named; patch stores the
+// deduped Set capped at slice(-20), so a stored list
+// is always 1 to 20 non-empty strings) - the read
+// fold was the one place it rode bare. The readers
+// (listContacts and findContactRow - rowToContact's
+// only consumers) now grade every returned record
+// through assertContactSourceChats beside the
+// standing grades (absent passes; a present value
+// passes only as an array of 1 to 20 strings, each at
+// least 1 char - the writers' shape; anything else
+// dies on "Contact sourceChats is not a valid contact
+// sourceChats", shape only, never a value - source
+// chats are the person's provenance and never enter
+// an error), with the grade running after both doors'
+// store-touch try closes so a shape failure ledgers
+// no contact-failed line of its own (failContact
+// skips the ledger for a shape-tagged error, the
+// noDraft precedent). getContact, draftBlockedFor,
+// updateContact, and upsertContact ride the graded
+// reads, so a write against a misshapen record fails
+// at its read instead of preserving or amplifying
+// the misshape. rowToContact keeps its torn-JSON
+// contract (an unparseable row still reads as no
+// contact; only a parsed record is graded).
+export function assertContactSourceChats(contact: Contact): void {
+  const sourceChats = (contact as { sourceChats?: unknown }).sourceChats;
+  if (sourceChats === undefined) return;
+  if (!Array.isArray(sourceChats) || sourceChats.length < 1 || sourceChats.length > 20 || sourceChats.some(c => typeof c !== "string" || c.length < 1)) {
+    const error = new Error("Contact sourceChats is not a valid contact sourceChats") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
 export function isContactShapeError(error: unknown): boolean {
   return error !== null && typeof error === "object" && (error as { contactShape?: boolean }).contactShape === true;
 }
@@ -992,10 +1055,11 @@ export function listContacts(root: string): Contact[] {
   // assertContactHandles, assertContactNotes,
   // assertContactSpecial,
   // assertContactFirstMentionedAt,
-  // assertContactLastMentionedAt) run
+  // assertContactLastMentionedAt,
+  // assertContactSourceChats) run
   // after the store touch closes, so a shape failure
   // ledgers no contact-failed line of its own.
-  for (const contact of items) { assertContactNoDraft(contact); assertContactName(contact); assertContactDisplay(contact); assertContactNote(contact); assertContactCreatedAt(contact); assertContactUpdatedAt(contact); assertContactRelationship(contact); assertContactEmail(contact); assertContactPhone(contact); assertContactHandles(contact); assertContactNotes(contact); assertContactSpecial(contact); assertContactFirstMentionedAt(contact); assertContactLastMentionedAt(contact); }
+  for (const contact of items) { assertContactNoDraft(contact); assertContactName(contact); assertContactDisplay(contact); assertContactNote(contact); assertContactCreatedAt(contact); assertContactUpdatedAt(contact); assertContactRelationship(contact); assertContactEmail(contact); assertContactPhone(contact); assertContactHandles(contact); assertContactNotes(contact); assertContactSpecial(contact); assertContactFirstMentionedAt(contact); assertContactLastMentionedAt(contact); assertContactSourceChats(contact); }
   return items;
 }
 function findContactRow(root: string, slug: string): Contact | null {
@@ -1015,10 +1079,11 @@ function findContactRow(root: string, slug: string): Contact | null {
   // assertContactHandles, assertContactNotes,
   // assertContactSpecial,
   // assertContactFirstMentionedAt,
-  // assertContactLastMentionedAt) run
+  // assertContactLastMentionedAt,
+  // assertContactSourceChats) run
   // after the store touch closes, so a shape failure
   // ledgers no contact-failed line of its own.
-  if (found) { assertContactNoDraft(found); assertContactName(found); assertContactDisplay(found); assertContactNote(found); assertContactCreatedAt(found); assertContactUpdatedAt(found); assertContactRelationship(found); assertContactEmail(found); assertContactPhone(found); assertContactHandles(found); assertContactNotes(found); assertContactSpecial(found); assertContactFirstMentionedAt(found); assertContactLastMentionedAt(found); }
+  if (found) { assertContactNoDraft(found); assertContactName(found); assertContactDisplay(found); assertContactNote(found); assertContactCreatedAt(found); assertContactUpdatedAt(found); assertContactRelationship(found); assertContactEmail(found); assertContactPhone(found); assertContactHandles(found); assertContactNotes(found); assertContactSpecial(found); assertContactFirstMentionedAt(found); assertContactLastMentionedAt(found); assertContactSourceChats(found); }
   return found;
 }
 function insertContactRow(root: string, item: Contact): void {
