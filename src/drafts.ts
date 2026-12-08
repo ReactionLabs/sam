@@ -72,6 +72,44 @@ function rowToDraft(data: string): Draft | null {
   try { const value: unknown = JSON.parse(data); return value && typeof value === "object" ? value as Draft : null; }
   catch { return null; }
 }
+// Draft status grading (gap found 2026-12-08, hourly run
+// 12:04 EST): rowToDraft cast each stored row's JSON
+// straight to Draft, and this module carried no field
+// grade at all, so status rode the fold ungraded while
+// status IS the draft's P12 line - the module's whole
+// doctrine is that a draft is where SAM's power stops
+// (there is deliberately no send function anywhere behind
+// it; the owner copies the text out and sends it with
+// their own hand), the type is the literal "draft",
+// createDraft writes that literal, and updateDraft forces
+// it on every patch ("a draft stays a draft"). Proven
+// against the built dist on scratch beside one clean
+// control in that run's research: drafts stored with
+// status "sent", 42, "", null, true, {}, [], "Draft", or
+// " draft" all read back raw through listDrafts and
+// getDraft unnamed - a stored "sent" serves into the CLI
+// drafts views and the dashboard status payload as a
+// claim that the owner's outbound words were sent, a
+// state SAM can never produce. The legacy migration
+// imports drafts.json rows checking only a non-empty
+// string id, so a pre-grade record or a hand edit of the
+// data column reaches the fold intact. The readers
+// (listDrafts, findDraftRow - rowToDraft's only
+// consumers) now grade every returned record through
+// assertDraftStatus: status is exactly "draft", the
+// writers' only shape; anything else dies on "Draft
+// status is not a valid draft status", shape only, never
+// a value, no draft-failed ledger line of its own - the
+// grades run after the store touch closes, and the row
+// seam tags its grade error ledgered so the getDraft /
+// updateDraft failDraft wrappers rethrow it without
+// counting a store failure that never happened.
+// rowToDraft keeps its torn-JSON contract. This opens
+// the drafts registry grading series; the remaining
+// fields are later seams, one per run.
+export function assertDraftStatus(draft: Draft): void {
+  if (draft.status !== "draft") throw new Error("Draft status is not a valid draft status");
+}
 function storeExists(root: string): boolean {
   return existsSync(draftsDbFile(root)) || existsSync(draftsPath(root));
 }
@@ -194,21 +232,36 @@ export function listDrafts(root: string): Draft[] {
   if (!storeExists(root)) return [];
   let db: Database.Database;
   try { db = openDraftsStore(root); } catch (error) { failDraft(root, "read", error); }
+  const items: Draft[] = [];
   try {
     const rows = db!.prepare("SELECT data FROM drafts ORDER BY rowid").all() as Array<{ data: string }>;
-    const items: Draft[] = [];
     for (const row of rows) { const draft = rowToDraft(row.data); if (draft) items.push(draft); }
-    return items;
   } catch (error) { failDraft(root, "read", error); }
   finally { db!.close(); }
+  // The status grade (see assertDraftStatus) runs after
+  // the store touch closes, so a shape failure ledgers
+  // no draft-failed line of its own.
+  for (const draft of items) { assertDraftStatus(draft); }
+  return items;
 }
 function findDraftRow(root: string, id: string): Draft | null {
   if (!storeExists(root)) return null;
   const db = openDraftsStore(root);
+  let found: Draft | null = null;
   try {
     const row = db.prepare("SELECT data FROM drafts WHERE id = ?").get(id) as { data: string } | undefined;
-    return row ? rowToDraft(row.data) : null;
+    found = row ? rowToDraft(row.data) : null;
   } finally { db.close(); }
+  // The status grade (see assertDraftStatus) runs after
+  // the store touch closes, exactly as in listDrafts;
+  // its error is tagged ledgered so the getDraft /
+  // updateDraft failDraft wrappers rethrow it without
+  // counting a store failure that never happened.
+  if (found) {
+    try { assertDraftStatus(found); }
+    catch (error) { tagDraftLedgered(error); throw error; }
+  }
+  return found;
 }
 // The store's update door (the contacts precedent): patch one draft by
 // id through the store's own shape. The id and status are immutable - a
