@@ -197,6 +197,51 @@ export function assertDraftActor(draft: Draft): void {
 export function assertDraftTo(draft: Draft): void {
   if (typeof draft.to !== "string" || draft.to !== draft.to.trim() || draft.to.length < 1 || draft.to.length > 120) throw new Error("Draft to is not a valid draft recipient");
 }
+// Draft channel grading (gap found 2026-12-08, hourly
+// run 15:04 EST): rowToDraft cast each stored row's
+// JSON straight to Draft, so channel rode the fold
+// ungraded beside the status, actor, and to grades
+// while channel IS the draft's bucket: listDrafts
+// returns it raw into the CLI drafts views and the
+// dashboard status payload, describeDraft prints it
+// in registry refusals, and the draft scorecard
+// buckets drafts by channel (the five names in this
+// module's CHANNELS registry), so a stored misshape
+// files the draft in no bucket the scorecard, the
+// dashboard, or the owner ever reads. Proven against
+// the built dist on scratch beside one clean control
+// in that run's research: drafts stored with channel
+// "sms", "Email", "EMAIL", " email", "email ", "",
+// 42, null, true, {}, [], "e mail", or "e-mail" all
+// read back raw through listDrafts and getDraft
+// unnamed. The writers' only stored shape is
+// createDraft's normalization (the channel is
+// trimmed and lowercased, then draftShapeBlocker /
+// draftChannelBlocker refuses anything whose
+// measured value is not one of the five CHANNELS;
+// an absent channel stores the "message" default),
+// so every record the writers store carries exactly
+// one of the five names. The legacy migration
+// imports drafts.json rows checking only a non-empty
+// string id, so a pre-grade record or a hand edit of
+// the data column reaches the fold intact. The
+// readers (listDrafts, findDraftRow - rowToDraft's
+// only consumers) now grade every returned record
+// through assertDraftChannel beside assertDraftStatus,
+// assertDraftActor, and assertDraftTo, in the same
+// positions those grades occupy: anything else dies
+// on "Draft channel is not a valid draft channel",
+// shape only, never a value, no draft-failed ledger
+// line of its own - the grades run after the store
+// touch closes, and the row seam tags its grade
+// error ledgered so the getDraft / updateDraft
+// failDraft wrappers rethrow it without counting a
+// store failure that never happened. rowToDraft
+// keeps its torn-JSON contract. This is the drafts
+// registry grading series' fourth field.
+export function assertDraftChannel(draft: Draft): void {
+  if (typeof draft.channel !== "string" || !CHANNELS.includes(draft.channel)) throw new Error("Draft channel is not a valid draft channel");
+}
 function storeExists(root: string): boolean {
   return existsSync(draftsDbFile(root)) || existsSync(draftsPath(root));
 }
@@ -325,12 +370,12 @@ export function listDrafts(root: string): Draft[] {
     for (const row of rows) { const draft = rowToDraft(row.data); if (draft) items.push(draft); }
   } catch (error) { failDraft(root, "read", error); }
   finally { db!.close(); }
-  // The status, actor, and to grades (see
-  // assertDraftStatus, assertDraftActor, and
-  // assertDraftTo) run after the store touch closes,
-  // so a shape failure ledgers no draft-failed line
-  // of its own.
-  for (const draft of items) { assertDraftStatus(draft); assertDraftActor(draft); assertDraftTo(draft); }
+  // The status, actor, to, and channel grades (see
+  // assertDraftStatus, assertDraftActor,
+  // assertDraftTo, and assertDraftChannel) run after
+  // the store touch closes, so a shape failure
+  // ledgers no draft-failed line of its own.
+  for (const draft of items) { assertDraftStatus(draft); assertDraftActor(draft); assertDraftTo(draft); assertDraftChannel(draft); }
   return items;
 }
 function findDraftRow(root: string, id: string): Draft | null {
@@ -341,15 +386,15 @@ function findDraftRow(root: string, id: string): Draft | null {
     const row = db.prepare("SELECT data FROM drafts WHERE id = ?").get(id) as { data: string } | undefined;
     found = row ? rowToDraft(row.data) : null;
   } finally { db.close(); }
-  // The status, actor, and to grades (see
-  // assertDraftStatus, assertDraftActor, and
-  // assertDraftTo) run after the store touch closes,
-  // exactly as in listDrafts; their error is tagged
-  // ledgered so the getDraft / updateDraft failDraft
-  // wrappers rethrow it without counting a store
-  // failure that never happened.
+  // The status, actor, to, and channel grades (see
+  // assertDraftStatus, assertDraftActor,
+  // assertDraftTo, and assertDraftChannel) run after
+  // the store touch closes, exactly as in listDrafts;
+  // their error is tagged ledgered so the getDraft /
+  // updateDraft failDraft wrappers rethrow it without
+  // counting a store failure that never happened.
   if (found) {
-    try { assertDraftStatus(found); assertDraftActor(found); assertDraftTo(found); }
+    try { assertDraftStatus(found); assertDraftActor(found); assertDraftTo(found); assertDraftChannel(found); }
     catch (error) { tagDraftLedgered(error); throw error; }
   }
   return found;
