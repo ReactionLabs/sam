@@ -190,6 +190,56 @@ export function assertBindingProfile(binding: Binding): void {
 export function assertBindingChannelId(binding: Binding): void {
   if (typeof binding.channelId !== "string" || binding.channelId !== binding.channelId.trim() || binding.channelId.length < 1) throw Error("Binding channelId is not a valid binding channelId");
 }
+// Id shape grading (gap found 2026-12-08, hourly run
+// 09:04 EST): the third field of the bindings registry
+// grading series. rowToBinding cast each stored row's
+// JSON straight to Binding, so id rode the fold ungraded
+// beside the profile and channelId grades while id IS
+// the binding's key: findBindingRow returns it,
+// updateBinding pins it as the row's identity
+// (id: current.id) and updateBindingRow matches its
+// UPDATE by it, describeBinding and the CLI bindings
+// view print it, and bindingRemoveBlocker / findBinding
+// resolve owner removes by it. Proven against the built
+// dist on scratch beside one clean control: bindings
+// stored with id 42, "", null, true, {}, [], or
+// " spaced " all read back raw through listBindings
+// unnamed; an update by the row's real key over a stored
+// id 42 / "" / null / " spaced " returned the phantom
+// record while its UPDATE matched no row (a silent
+// no-op dressed as success), and over {} / [] the same
+// update died on raw SQLite binding errors, never a
+// named shape refusal. The writers grade the shape by
+// construction (setBinding mints the id as randomUUID(),
+// and the legacy migration imports only a row whose id
+// is a non-empty string); the readers (listBindings,
+// findBindingRow, findPairRow - rowToBinding's only
+// consumers) now grade every record they return through
+// this seam beside assertBindingProfile and
+// assertBindingChannelId, in the same positions those
+// grades occupy: a stored id that is not a string, equal
+// to its trim, of at least 1 char (the writers' shape,
+// the mini id grade's shape) dies on this named plain
+// Error (the shape only, never the value). The grade
+// runs outside listBindings' store-touch try on purpose,
+// so a shape failure ledgers no binding-failed line of
+// its own - the resolver catches it exactly like a
+// failed read, ledgers ONE binding-failed resolve line,
+// and falls back to the channel default, so the dead
+// rule is countable instead of an update silently
+// no-oping over it. Per-record isolation is impossible
+// by the fold's own logic: listBindings folds the whole
+// registry into the resolver and the status payload, so
+// a skipped record would silently drop a routing rule.
+// rowToBinding keeps its torn-JSON contract (an
+// unparseable row still reads as no binding; only a
+// parsed record is graded). setBinding and the legacy
+// migration write every id by construction, so a value
+// outside the shape exists only from a pre-grade record
+// or a hand edit of bindings.db.
+export function assertBindingId(binding: Binding): void {
+  if (typeof binding.id !== "string" || binding.id !== binding.id.trim() || binding.id.length < 1) throw Error("Binding id is not a valid binding id");
+}
 function storeExists(root: string): boolean {
   return existsSync(bindingsDbFile(root)) || existsSync(storePath(root));
 }
@@ -283,9 +333,10 @@ export function listBindings(root: string, ctx?: { channel: Channel }): Binding[
   // The profile grade runs outside the store-touch try
   // (see assertBindingProfile): a shape failure ledgers
   // no binding-failed line of its own here. The
-  // channelId grade (see assertBindingChannelId) runs in
-  // the same place, for the same reason.
-  for (const binding of items) { assertBindingProfile(binding); assertBindingChannelId(binding); }
+  // channelId and id grades (see assertBindingChannelId
+  // and assertBindingId) run in the same place, for the
+  // same reason.
+  for (const binding of items) { assertBindingProfile(binding); assertBindingChannelId(binding); assertBindingId(binding); }
   return items;
 }
 function findBindingRow(root: string, id: string): Binding | null {
@@ -296,7 +347,7 @@ function findBindingRow(root: string, id: string): Binding | null {
     const row = db.prepare("SELECT data FROM bindings WHERE id = ?").get(id) as { data: string } | undefined;
     found = row ? rowToBinding(row.data) : null;
   } finally { db.close(); }
-  if (found) { assertBindingProfile(found); assertBindingChannelId(found); }
+  if (found) { assertBindingProfile(found); assertBindingChannelId(found); assertBindingId(found); }
   return found;
 }
 function findPairRow(root: string, channelId: string, peer: string | null): Binding | null {
@@ -304,7 +355,7 @@ function findPairRow(root: string, channelId: string, peer: string | null): Bind
   const db = openBindingsStore(root);
   try {
     const rows = db.prepare("SELECT data FROM bindings ORDER BY rowid").all() as Array<{ data: string }>;
-    for (const row of rows) { const binding = rowToBinding(row.data); if (binding) { assertBindingProfile(binding); assertBindingChannelId(binding); if (binding.channelId === channelId && binding.peer === peer) return binding; } }
+    for (const row of rows) { const binding = rowToBinding(row.data); if (binding) { assertBindingProfile(binding); assertBindingChannelId(binding); assertBindingId(binding); if (binding.channelId === channelId && binding.peer === peer) return binding; } }
     return null;
   } finally { db.close(); }
 }
