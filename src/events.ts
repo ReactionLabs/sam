@@ -127,7 +127,7 @@ export function isEventLedgered(error: unknown): boolean {
     && (error as { eventLedgered?: boolean }).eventLedgered === true;
 }
 
-const EVENT_VALIDATION = [/^Invalid event name$/, /^Invalid profile$/, /^secretEnv must be/, /^Event binding already exists:/, /^Event binding limit reached$/];
+const EVENT_VALIDATION = [/^Invalid event name$/, /^Invalid profile$/, /^secretEnv must be/, /^Event binding already exists:/, /^Event binding limit reached$/, /^Event binding name is not a valid event binding name$/];
 
 function isEventValidation(error: unknown): boolean {
   return error instanceof Error && EVENT_VALIDATION.some(re => re.test(error.message));
@@ -198,9 +198,48 @@ function migrateLegacyEvents(db: Database.Database, root: string): void {
 function storeExists(root: string): boolean {
   return existsSync(eventsDbFile(root)) || existsSync(bindingPath(root)) || existsSync(seenPath(root));
 }
+// Event binding name grading (gap found 2026-12-09, hourly
+// run 09:04 EST): the opening field of the events registry
+// grading series, the row-cast census's next registry after
+// the background series closed at ten fields. rowToBinding
+// folded each stored row through legacyBinding, which checks
+// only that name, profile, and secretEnv are strings, so a
+// stored name rode the fold ungraded while name IS the
+// binding's address: eventBindings feeds the signed-webhook
+// accept door (a binding whose stored name no longer matches
+// its door silently stops matching signed events), the CLI
+// events views, and the accept / unbind registry gates.
+// Proven against the built dist on scratch beside one clean
+// binding: bindings stored with name "SAM", "Lead Arrived",
+// "", "-bad", "a b", "9bad", or a 65-char string all read
+// back raw through eventBindings unnamed, and a binding
+// stored with name 42, true, {}, [], null, or absent was
+// silently DROPPED from the read - a signed door vanishing
+// from the registry with no line anywhere. The writers
+// grade the shape by construction (bindEvent, the only
+// creation writer, refuses any name failing NAME_RE, and
+// updateEventBinding never changes the name - it is
+// immutable, the door's address); the fold now grades every
+// parsed record through this seam: a stored name that is
+// not a string matching NAME_RE dies on this named plain
+// Error (the shape only, never the value). The message
+// joins EVENT_VALIDATION, so a shape failure is not a store
+// failure and ledgers no event-failed line of its own.
+// legacyBinding keeps its forgiving contract for the
+// legacy-file migration import, its only other caller, and
+// rowToBinding keeps its torn-JSON contract (unparseable
+// or non-object payloads still read null).
+export function assertEventBindingName(binding: EventBinding): void {
+  const name = (binding as { name?: unknown }).name;
+  if (typeof name !== "string" || !NAME_RE.test(name)) throw Error("Event binding name is not a valid event binding name");
+}
 function rowToBinding(data: string): EventBinding | null {
-  try { return legacyBinding(JSON.parse(data)); }
-  catch { return null; }
+  let value: unknown;
+  try { value = JSON.parse(data); } catch { return null; }
+  if (!value || typeof value !== "object") return null;
+  const binding = value as EventBinding;
+  assertEventBindingName(binding);
+  return binding;
 }
 function readBindings(db: Database.Database): EventBinding[] {
   const rows = db.prepare("SELECT data FROM event_bindings ORDER BY rowid").all() as Array<{ data: string }>;
