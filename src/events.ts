@@ -127,7 +127,7 @@ export function isEventLedgered(error: unknown): boolean {
     && (error as { eventLedgered?: boolean }).eventLedgered === true;
 }
 
-const EVENT_VALIDATION = [/^Invalid event name$/, /^Invalid profile$/, /^secretEnv must be/, /^Event binding already exists:/, /^Event binding limit reached$/, /^Event binding name is not a valid event binding name$/];
+const EVENT_VALIDATION = [/^Invalid event name$/, /^Invalid profile$/, /^secretEnv must be/, /^Event binding already exists:/, /^Event binding limit reached$/, /^Event binding name is not a valid event binding name$/, /^Event binding profile is not a valid event binding profile$/];
 
 function isEventValidation(error: unknown): boolean {
   return error instanceof Error && EVENT_VALIDATION.some(re => re.test(error.message));
@@ -233,12 +233,45 @@ export function assertEventBindingName(binding: EventBinding): void {
   const name = (binding as { name?: unknown }).name;
   if (typeof name !== "string" || !NAME_RE.test(name)) throw Error("Event binding name is not a valid event binding name");
 }
+// Event binding profile grading (gap found 2026-12-09,
+// hourly run 10:04 EST): the events registry grading
+// series' second field, after name (09:04). rowToBinding
+// graded only the name, so a stored profile rode the fold
+// ungraded while profile IS the binding's target:
+// eventBindings feeds the signed-webhook accept door, and
+// acceptEvent wakes binding.profile (a profile that no
+// longer names a real agent wakes a phantom or nothing),
+// the CLI events views, and the accept / unbind registry
+// gates. Proven against the built dist on scratch beside
+// one clean binding: bindings stored with profile "SAM",
+// "Lead Profile", "", "-bad", "a b", "9bad", a 65-char
+// string, 42, true, {}, [], null, 123.5, or absent all
+// read back raw through eventBindings unnamed. The
+// writers grade the shape by construction (bindEvent, the
+// only creation writer, refuses any profile failing
+// NAME_RE, and updateEventBinding validates a patched
+// profile against NAME_RE the same way); the fold now
+// grades every parsed record through this seam beside the
+// name grade: a stored profile that is not a string
+// matching NAME_RE dies on this named plain Error (the
+// shape only, never the value). The message joins
+// EVENT_VALIDATION, so a shape failure is not a store
+// failure and ledgers no event-failed line of its own.
+// legacyBinding keeps its forgiving contract for the
+// legacy-file migration import, its only other caller, and
+// rowToBinding keeps its torn-JSON contract (unparseable
+// or non-object payloads still read null).
+export function assertEventBindingProfile(binding: EventBinding): void {
+  const profile = (binding as { profile?: unknown }).profile;
+  if (typeof profile !== "string" || !NAME_RE.test(profile)) throw Error("Event binding profile is not a valid event binding profile");
+}
 function rowToBinding(data: string): EventBinding | null {
   let value: unknown;
   try { value = JSON.parse(data); } catch { return null; }
   if (!value || typeof value !== "object") return null;
   const binding = value as EventBinding;
   assertEventBindingName(binding);
+  assertEventBindingProfile(binding);
   return binding;
 }
 function readBindings(db: Database.Database): EventBinding[] {
