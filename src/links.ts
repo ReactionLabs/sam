@@ -159,6 +159,70 @@ export function assertLinkName(group:LinkGroup):void{
  const name=(group as {name?:unknown}).name;
  if(typeof name!=="string"||name!==name.trim()||name.length<1||name.length>80)throw new Error("Link name is not a valid link name");
 }
+// Stored members shape grading (gap found 2026-12-09,
+// hourly run 14:04 EST): the id and name grades landed
+// at 12:04 and 13:04, but a stored members still rode
+// the fold ungraded beside them while members IS the
+// link's membership - visibleScopes filters on
+// g.members.includes(actor) to mint the shared scope on
+// every memory read, the member / talk registry gates
+// key by it, and describeLinkGroup prints its length
+// into refusals. Proven against the built dist on
+// scratch beside one clean link: groups stored with
+// members as the string "alexandra" read back raw
+// through links() unnamed AND visibleScopes("alex")
+// minted that link's scope anyway (String.includes is
+// a substring test, so a string members grants the
+// scope to any profile whose name is a substring);
+// members 42, true, {}, null, or absent read back raw
+// and then crashed visibleScopes with a raw TypeError
+// ("includes is not a function" / "Cannot read
+// properties of undefined"); members ["alex","alex"],
+// ["ALEX","sam"], [" alex","sam"], ["","sam"],
+// [42,"sam"], [null,"sam"], a 65-char member, or
+// ["al ex","sam"] all read back raw unnamed. The
+// writers grade the shape by construction - createLink,
+// the only creation writer, dedupes its input, refuses
+// fewer than two unique members, and checks every
+// member through linkProfileBlocker, so each stored
+// member is exactly a live profile name: "sam" or an
+// agent name, and createAgent binds agent names to
+// /^[a-z][a-z0-9._-]{0,63}$/ ("sam" matches it too);
+// addLinkMember validates the same way and never pushes
+// a duplicate; removeLinkMember only filters, so it can
+// legitimately shrink a stored array below two, to one
+// or even zero - the grade therefore takes any length,
+// uniqueness and the per-member profile-name shape
+// being the invariant every writer keeps. The legacy
+// migration's fixtures carry ordinary profile names
+// (["alex","blair"]) inside that shape. updateLinkGroup
+// is a permissive store patch door whose callers ride
+// findLinkRow (the name precedent). The readers (links()
+// via readLinks, and findLinkRow - rowToLink's only
+// consumers) now grade every returned record through
+// assertLinkMembers beside assertLinkId and
+// assertLinkName (an array of unique strings each
+// matching the profile-name shape passes; anything else
+// dies on "Link members is not a valid link members",
+// shape only, never a value - member lists are scoping
+// data, so no stored member ever enters an error), with
+// the grade running after both doors' store-touch try
+// closes (the id / name precedent: a shape failure is
+// not a store failure and ledgers no link-failed line
+// of its own), propagating plainly into every caller's
+// standing catch. updateLinkGroup, addLinkMember, and
+// removeLinkMember ride findLinkRow, so a write against
+// a misshapen record fails at its read instead of
+// patching blind. rowToLink keeps its torn-JSON
+// contract (an unparseable row still reads as no link;
+// only a parsed record is graded). This is the links
+// registry grading series third field, after id and
+// name.
+const LINK_MEMBER_RE=/^[a-z][a-z0-9._-]{0,63}$/;
+export function assertLinkMembers(group:LinkGroup):void{
+ const members=(group as {members?:unknown}).members;
+ if(!Array.isArray(members)||members.some(m=>typeof m!=="string"||!LINK_MEMBER_RE.test(m))||new Set(members).size!==members.length)throw new Error("Link members is not a valid link members");
+}
 function storeExists(root:string):boolean{
  return existsSync(linksDbFile(root))||existsSync(linksPath(root));
 }
@@ -297,11 +361,11 @@ function readLinks(root:string,phase:LinkPhase,actor:string):LinkGroup[]{
   for(const row of rows){const group=rowToLink(row.data);if(group)items.push(group);}
  }catch(error){ failLink(root,phase,actor,error); }
  finally{ db!.close(); }
- // The id and name grades (see assertLinkId /
- // assertLinkName) run after the store touch closes,
- // so a shape failure ledgers no link-failed line of
- // its own.
- for(const group of items){ assertLinkId(group); assertLinkName(group); }
+ // The id, name, and members grades (see
+ // assertLinkId / assertLinkName / assertLinkMembers)
+ // run after the store touch closes, so a shape
+ // failure ledgers no link-failed line of its own.
+ for(const group of items){ assertLinkId(group); assertLinkName(group); assertLinkMembers(group); }
  return items;
 }
 export function links(root:string):LinkGroup[]{
@@ -315,11 +379,11 @@ function findLinkRow(root:string,id:string):LinkGroup|null{
   const row=db.prepare("SELECT data FROM link_groups WHERE id = ?").get(id) as {data:string}|undefined;
   group=row?rowToLink(row.data):null;
  }finally{db.close();}
- // The id and name grades (see assertLinkId /
- // assertLinkName) run after the store touch closes,
- // so a shape failure ledgers no link-failed line of
- // its own.
- if(group){ assertLinkId(group); assertLinkName(group); }
+ // The id, name, and members grades (see
+ // assertLinkId / assertLinkName / assertLinkMembers)
+ // run after the store touch closes, so a shape
+ // failure ledgers no link-failed line of its own.
+ if(group){ assertLinkId(group); assertLinkName(group); assertLinkMembers(group); }
  return group;
 }
 function insertLinkRow(root:string,item:LinkGroup):void{
