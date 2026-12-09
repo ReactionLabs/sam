@@ -244,28 +244,81 @@ function rowToInstalled(data: string): InstalledSkill | null {
   try { const value: unknown = JSON.parse(data); return value && typeof value === "object" ? value as InstalledSkill : null; }
   catch { return null; }
 }
+// Stored name shape grading (gap found 2026-12-09, hourly
+// run 16:04 EST): rowToInstalled cast each stored row's
+// JSON straight to InstalledSkill with no grades at all,
+// so a stored name rode the fold ungraded while name IS
+// the install's key and identity - it is the row's
+// primary key, installedSkills feeds the dashboard status
+// and the skill curator, skillRemoveBlocker /
+// findInstalledSkill name the registry by it,
+// updateInstalledSkill patches by it, and
+// removeInstalledSkill joins it into the filesystem path
+// it recursively deletes, so a traversal name is a path,
+// not a label. Proven against the built dist on scratch
+// beside one clean install: records stored with name "",
+// " Alpha-Skill", "ALPHA-SKILL", "a b", "../escape",
+// "a/b", "-bad", "_bad", 42, null, true, {}, [], or a
+// 101-char string all read back raw through
+// installedSkills() unnamed, and a record stored with
+// name absent read back with the field silently missing.
+// The writers grade the shape by construction -
+// installSkill, the only creation writer, takes its name
+// from parseSkillMetadata, which refuses any name over
+// 100 chars or not matching /^[a-z0-9][a-z0-9_-]*$/, and
+// the legacy migration imports only a record whose name
+// is a non-empty string, keyed by that name (its fixtures
+// carry ordinary names inside that shape) - the read fold
+// is the one place it rides bare. The readers
+// (installedSkills and findInstalledRow - rowToInstalled's
+// only consumers) now grade every returned record through
+// assertInstalledSkillName (a string of length 1..100
+// matching /^[a-z0-9][a-z0-9_-]*$/ - the writers' exact
+// shape; anything else dies on "Installed skill name is
+// not a valid skill name", shape only, never a value - a
+// name can be pasted into operator surfaces, so the stored
+// value never enters an error), with the grade running
+// after both doors' store-touch try closes (the links
+// precedent: a shape failure is not a store failure and
+// ledgers no skill-installs-store-failed line of its own),
+// propagating plainly into every caller's standing catch.
+// updateInstalledSkill and removeInstalledSkill ride
+// findInstalledRow, so a write against a misshapen record
+// fails at its read instead of patching blind or deleting
+// by a misshapen path. rowToInstalled keeps its torn-JSON
+// contract (an unparseable row still reads as no install;
+// only a parsed record is graded). This opens the skill
+// installs registry grading series at its first field.
+export function assertInstalledSkillName(record: InstalledSkill): void {
+  const name = (record as { name?: unknown }).name;
+  if (typeof name !== "string" || name.length < 1 || name.length > 100 || !/^[a-z0-9][a-z0-9_-]*$/.test(name)) throw new Error("Installed skill name is not a valid skill name");
+}
 function storeExists(root: string): boolean {
   return existsSync(installsDbFile(root)) || existsSync(installsFile(root));
 }
 export function installedSkills(root: string): InstalledSkill[] {
   if (!storeExists(root)) return [];
   const db = openInstallsGuarded(root, "read");
+  const items: InstalledSkill[] = [];
   try {
     const rows = db.prepare("SELECT data FROM skill_installs ORDER BY rowid").all() as Array<{ data: string }>;
-    const items: InstalledSkill[] = [];
     for (const row of rows) { const rec = rowToInstalled(row.data); if (rec) items.push(rec); }
-    return items;
   } catch (error) { failSkillInstallsStore(root, "read", error); }
   finally { db.close(); }
+  for (const rec of items) assertInstalledSkillName(rec);
+  return items;
 }
 function findInstalledRow(root: string, name: string): InstalledSkill | null {
   if (!storeExists(root)) return null;
   const db = openInstallsGuarded(root, "read");
+  let rec: InstalledSkill | null = null;
   try {
     const row = db.prepare("SELECT data FROM skill_installs WHERE name = ?").get(name) as { data: string } | undefined;
-    return row ? rowToInstalled(row.data) : null;
+    rec = row ? rowToInstalled(row.data) : null;
   } catch (error) { failSkillInstallsStore(root, "read", error); }
   finally { db.close(); }
+  if (rec) assertInstalledSkillName(rec);
+  return rec;
 }
 function insertInstalledRow(root: string, rec: InstalledSkill): void {
   const db = openInstallsGuarded(root, "write");
