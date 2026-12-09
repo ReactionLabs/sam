@@ -118,7 +118,7 @@ export function isBackgroundStoreLedgered(error: unknown): boolean {
     && (error as { backgroundStoreLedgered?: boolean }).backgroundStoreLedgered === true;
 }
 
-const BACKGROUND_STORE_VALIDATION = [/^Invalid actor$/, /^Invalid background prompt$/, /^A chat is required$/, /^Background queue is full$/, /^Background task status is not a known background status$/, /^Background task id is not a valid background task id$/, /^Background task actor is not a valid background task actor$/, /^Background task chatId is not a valid background task chatId$/, /^Background task title is not a valid background task title$/];
+const BACKGROUND_STORE_VALIDATION = [/^Invalid actor$/, /^Invalid background prompt$/, /^A chat is required$/, /^Background queue is full$/, /^Background task status is not a known background status$/, /^Background task id is not a valid background task id$/, /^Background task actor is not a valid background task actor$/, /^Background task chatId is not a valid background task chatId$/, /^Background task title is not a valid background task title$/, /^Background task prompt is not a valid background task prompt$/];
 
 function isBackgroundStoreValidation(error: unknown): boolean {
   return error instanceof Error && BACKGROUND_STORE_VALIDATION.some(re => re.test(error.message));
@@ -376,6 +376,50 @@ function migrateLegacyBackground(db: Database.Database, root: string): void {
 // task; only a parsed record is graded). This is the
 // background registry grading series' fifth field,
 // after status, id, actor, and chatId.
+// Prompt shape grading (gap found 2026-12-09, hourly
+// run 04:04 EST): rowToTask cast each stored row's JSON
+// straight to BackgroundTask, so a stored prompt rode
+// the fold ungraded beside the status, id, actor,
+// chatId, and title grades while prompt IS the task
+// itself - the drain runs the task's turn on exactly
+// this text (runTurn(current.chatId, current.prompt)),
+// so a misshapen prompt is not metadata, it is the
+// instruction the legs execute. Proven against the
+// built dist beside one clean queued task: a task
+// stored with prompt "", "   ", " padded", "padded ",
+// 42, null, true, {}, [], a 4001-char string, or absent
+// all read back raw through listBackgroundTasks
+// unnamed - a handed-off task whose executed
+// instruction is empty, whitespace, a non-string, or
+// longer than any writer could have stored. The fold
+// now grades every parsed record through
+// assertBackgroundTaskPrompt beside the five standing
+// grades, in rowToTask itself, mirroring
+// queueBackgroundTask's writer shape EXACTLY: the
+// writer stores (input.prompt ?? "").trim() and
+// refuses an empty prompt or one over 4000 chars, so
+// a stored prompt is a string of length 1..4000 that
+// is its own trim; anything else dies on this named
+// plain Error (the shape only, never the value - the
+// prompt is the owner's words), and the grade rides
+// this store's own validation exemption
+// (BACKGROUND_STORE_VALIDATION above): a shape failure
+// is not a store failure and ledgers no
+// background-store-failed line - the error propagates
+// plainly to the caller that acts on the read.
+// updateBackgroundTask patches only records the graded
+// read loaded, and the legacy migration imports only
+// a non-empty string id. Per-record isolation is
+// impossible by the fold's own logic, for the status
+// grade's reason. rowToTask keeps its torn-JSON
+// contract (an unparseable row still reads as no
+// task; only a parsed record is graded). This is the
+// background registry grading series' sixth field,
+// after status, id, actor, chatId, and title.
+export function assertBackgroundTaskPrompt(task: BackgroundTask): void {
+  const prompt = (task as { prompt?: unknown }).prompt;
+  if (typeof prompt !== "string" || prompt.length < 1 || prompt.length > 4000 || prompt !== prompt.trim()) throw Error("Background task prompt is not a valid background task prompt");
+}
 export function assertBackgroundTaskTitle(task: BackgroundTask): void {
   const title = (task as { title?: unknown }).title;
   if (typeof title !== "string" || title.length < 1 || title.length > 120 || title !== title.trimStart() || (title.length < 120 && title !== title.trimEnd())) throw Error("Background task title is not a valid background task title");
@@ -404,6 +448,7 @@ function rowToTask(data: string): BackgroundTask | null {
   assertBackgroundTaskActor(task);
   assertBackgroundTaskChatId(task);
   assertBackgroundTaskTitle(task);
+  assertBackgroundTaskPrompt(task);
   assertBackgroundTaskStatus(task);
   return task;
 }
