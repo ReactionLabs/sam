@@ -118,7 +118,7 @@ export function isBackgroundStoreLedgered(error: unknown): boolean {
     && (error as { backgroundStoreLedgered?: boolean }).backgroundStoreLedgered === true;
 }
 
-const BACKGROUND_STORE_VALIDATION = [/^Invalid actor$/, /^Invalid background prompt$/, /^A chat is required$/, /^Background queue is full$/, /^Background task status is not a known background status$/, /^Background task id is not a valid background task id$/, /^Background task actor is not a valid background task actor$/, /^Background task chatId is not a valid background task chatId$/, /^Background task title is not a valid background task title$/, /^Background task prompt is not a valid background task prompt$/, /^Background task createdAt is not a valid timestamp$/, /^Background task startedAt is not a valid timestamp$/, /^Background task finishedAt is not a valid timestamp$/];
+const BACKGROUND_STORE_VALIDATION = [/^Invalid actor$/, /^Invalid background prompt$/, /^A chat is required$/, /^Background queue is full$/, /^Background task status is not a known background status$/, /^Background task id is not a valid background task id$/, /^Background task actor is not a valid background task actor$/, /^Background task chatId is not a valid background task chatId$/, /^Background task title is not a valid background task title$/, /^Background task prompt is not a valid background task prompt$/, /^Background task createdAt is not a valid timestamp$/, /^Background task startedAt is not a valid timestamp$/, /^Background task finishedAt is not a valid timestamp$/, /^Background task result is not a valid background task result$/];
 
 function isBackgroundStoreValidation(error: unknown): boolean {
   return error instanceof Error && BACKGROUND_STORE_VALIDATION.some(re => re.test(error.message));
@@ -530,6 +530,48 @@ function migrateLegacyBackground(db: Database.Database, root: string): void {
 // registry grading series' ninth field, after status,
 // id, actor, chatId, title, prompt, createdAt, and
 // startedAt.
+// Result shape grading (gap found 2026-12-09, hourly
+// run 08:04 EST): rowToTask cast each stored row's JSON
+// straight to BackgroundTask, so a stored result rode
+// the fold ungraded beside the status, id, actor,
+// chatId, title, prompt, createdAt, startedAt, and
+// finishedAt grades while result IS the task's outcome
+// text - the dashboard status payload and CLI background
+// views carry it, and the owner reads a done or failed
+// task by it. Proven against the built dist beside one
+// clean queued task: a task stored with result 42, a
+// 301-char string, true, {}, [], 123.5, or absent all
+// read back raw through getBackgroundTask unnamed - a
+// handed-off task carrying a phantom outcome. The fold
+// now grades every parsed record through
+// assertBackgroundTaskResult beside the nine standing
+// grades, in rowToTask itself, mirroring the writers'
+// only stored shapes: queueBackgroundTask stamps result
+// null at creation and the drain stamps a slice(0, 300)
+// (the reply on done, the failure message on failed) or
+// the fixed stale-recovery string, so a stored result is
+// null or a string of length 0..300 (an empty reply
+// slices to an empty string; no writer trims); anything
+// else dies on this named plain Error (the shape only,
+// never the value), and the grade rides this store's own
+// validation exemption (BACKGROUND_STORE_VALIDATION
+// above): a shape failure is not a store failure and
+// ledgers no background-store-failed line - the error
+// propagates plainly to the caller that acts on the
+// read. updateBackgroundTask patches only records the
+// graded read loaded, and the legacy migration imports
+// only a non-empty string id. Per-record isolation is
+// impossible by the fold's own logic, for the status
+// grade's reason. rowToTask keeps its torn-JSON contract
+// (an unparseable row still reads as no task; only a
+// parsed record is graded). This is the background
+// registry grading series' tenth and last record field,
+// after status, id, actor, chatId, title, prompt,
+// createdAt, startedAt, and finishedAt.
+export function assertBackgroundTaskResult(task: BackgroundTask): void {
+  const result = (task as { result?: unknown }).result;
+  if (result !== null && (typeof result !== "string" || result.length > 300)) throw Error("Background task result is not a valid background task result");
+}
 export function assertBackgroundTaskFinishedAt(task: BackgroundTask): void {
   const finishedAt = (task as { finishedAt?: unknown }).finishedAt;
   if (finishedAt !== null && (typeof finishedAt !== "string" || !Number.isFinite(Date.parse(finishedAt)))) throw Error("Background task finishedAt is not a valid timestamp");
@@ -578,6 +620,7 @@ function rowToTask(data: string): BackgroundTask | null {
   assertBackgroundTaskCreatedAt(task);
   assertBackgroundTaskStartedAt(task);
   assertBackgroundTaskFinishedAt(task);
+  assertBackgroundTaskResult(task);
   assertBackgroundTaskStatus(task);
   return task;
 }
