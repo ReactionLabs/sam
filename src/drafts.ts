@@ -367,6 +367,53 @@ export function assertDraftBody(draft: Draft): void {
 export function assertDraftCreatedAt(draft: Draft): void {
   if (typeof draft.createdAt !== "string" || !Number.isFinite(Date.parse(draft.createdAt))) throw new Error("Draft createdAt is not a valid timestamp");
 }
+// Draft via grading (gap found 2026-12-08, hourly
+// run 19:04 EST): rowToDraft cast each stored row's
+// JSON straight to Draft, so via rode the fold
+// ungraded beside the status, actor, to, channel,
+// subject, body, and createdAt grades while via IS
+// the draft's origin: the record of HOW the owner's
+// outbound words entered the store - typed at the
+// CLI by the owner's own hand, or executed through
+// the ONE approval gate from an approved proposal
+// (actions.ts) - and listDrafts returns it raw into
+// the CLI drafts views and the dashboard status
+// payload, so a stored misshape claims an origin
+// SAM never produced for a draft, or none at all.
+// Proven against the built dist on scratch beside
+// one clean control in this run's research: drafts
+// stored with via "dashboard", "CLI", "Proposal",
+// "", " cli", 42, null, true, {}, [], or absent all
+// read back raw through listDrafts AND getDraft
+// unnamed. The writers' only stored shapes are the
+// two literals: the CLI create door passes "cli",
+// the ONE gate's draft executor passes "proposal",
+// and createDraft defaults an absent via to "cli",
+// so every record the writers store carries exactly
+// one of the two. The legacy migration imports
+// drafts.json rows checking only a non-empty string
+// id, so a pre-grade record or a hand edit of the
+// data column reaches the fold intact. The readers
+// (listDrafts, findDraftRow - rowToDraft's only
+// consumers) now grade every returned record
+// through assertDraftVia beside assertDraftStatus,
+// assertDraftActor, assertDraftTo, assertDraftChannel,
+// assertDraftSubject, assertDraftBody, and
+// assertDraftCreatedAt, in the same positions those
+// grades occupy: anything else dies on "Draft via
+// is not a valid draft origin", shape only, never a
+// value, no draft-failed ledger line of its own -
+// the grades run after the store touch closes, and
+// the row seam tags its grade error ledgered so the
+// getDraft / updateDraft failDraft wrappers rethrow
+// it without counting a store failure that never
+// happened. rowToDraft keeps its torn-JSON
+// contract. This is the drafts registry grading
+// series' eighth field; the remaining field (id) is
+// the final seam, a later run.
+export function assertDraftVia(draft: Draft): void {
+  if (draft.via !== "cli" && draft.via !== "proposal") throw new Error("Draft via is not a valid draft origin");
+}
 function storeExists(root: string): boolean {
   return existsSync(draftsDbFile(root)) || existsSync(draftsPath(root));
 }
@@ -495,13 +542,13 @@ export function listDrafts(root: string): Draft[] {
     for (const row of rows) { const draft = rowToDraft(row.data); if (draft) items.push(draft); }
   } catch (error) { failDraft(root, "read", error); }
   finally { db!.close(); }
-  // The status, actor, to, channel, subject, body, and createdAt grades (see
+  // The status, actor, to, channel, subject, body, createdAt, and via grades (see
   // assertDraftStatus, assertDraftActor,
   // assertDraftTo, assertDraftChannel,
-  // assertDraftSubject, assertDraftBody, and assertDraftCreatedAt) run after
+  // assertDraftSubject, assertDraftBody, assertDraftCreatedAt, and assertDraftVia) run after
   // the store touch closes, so a shape failure
   // ledgers no draft-failed line of its own.
-  for (const draft of items) { assertDraftStatus(draft); assertDraftActor(draft); assertDraftTo(draft); assertDraftChannel(draft); assertDraftSubject(draft); assertDraftBody(draft); assertDraftCreatedAt(draft); }
+  for (const draft of items) { assertDraftStatus(draft); assertDraftActor(draft); assertDraftTo(draft); assertDraftChannel(draft); assertDraftSubject(draft); assertDraftBody(draft); assertDraftCreatedAt(draft); assertDraftVia(draft); }
   return items;
 }
 function findDraftRow(root: string, id: string): Draft | null {
@@ -512,16 +559,16 @@ function findDraftRow(root: string, id: string): Draft | null {
     const row = db.prepare("SELECT data FROM drafts WHERE id = ?").get(id) as { data: string } | undefined;
     found = row ? rowToDraft(row.data) : null;
   } finally { db.close(); }
-  // The status, actor, to, channel, subject, body, and createdAt grades (see
+  // The status, actor, to, channel, subject, body, createdAt, and via grades (see
   // assertDraftStatus, assertDraftActor,
   // assertDraftTo, assertDraftChannel,
-  // assertDraftSubject, assertDraftBody, and assertDraftCreatedAt) run after
+  // assertDraftSubject, assertDraftBody, assertDraftCreatedAt, and assertDraftVia) run after
   // the store touch closes, exactly as in listDrafts;
   // their error is tagged ledgered so the getDraft /
   // updateDraft failDraft wrappers rethrow it without
   // counting a store failure that never happened.
   if (found) {
-    try { assertDraftStatus(found); assertDraftActor(found); assertDraftTo(found); assertDraftChannel(found); assertDraftSubject(found); assertDraftBody(found); assertDraftCreatedAt(found); }
+    try { assertDraftStatus(found); assertDraftActor(found); assertDraftTo(found); assertDraftChannel(found); assertDraftSubject(found); assertDraftBody(found); assertDraftCreatedAt(found); assertDraftVia(found); }
     catch (error) { tagDraftLedgered(error); throw error; }
   }
   return found;
