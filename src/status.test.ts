@@ -69,7 +69,7 @@ test("status payload carries channels and installed skills for the Manage view",
     addChannel(root, "telegram", "Dip Telegram", "dip", "SAM_CHANNEL_TG_MAIN", [6300316150]);
     mkdirSync(join(root, ".sam"), { recursive: true });
     writeFileSync(join(root, ".sam", "skill-installs.json"), JSON.stringify([
-      { name: "agent-reach", source: "github", ref: "owner/repo", files: 3, installedAt: "2026-11-10T00:00:00.000Z", actor: "sam" },
+      { name: "agent-reach", source: "owner/repo", ref: "owner/repo", files: 3, installedAt: "2026-11-10T00:00:00.000Z", actor: "sam" },
     ]));
     const payload = buildStatusPayload(root);
     assert.equal(payload.channels.length, 1);
