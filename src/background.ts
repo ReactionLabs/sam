@@ -118,7 +118,7 @@ export function isBackgroundStoreLedgered(error: unknown): boolean {
     && (error as { backgroundStoreLedgered?: boolean }).backgroundStoreLedgered === true;
 }
 
-const BACKGROUND_STORE_VALIDATION = [/^Invalid actor$/, /^Invalid background prompt$/, /^A chat is required$/, /^Background queue is full$/, /^Background task status is not a known background status$/, /^Background task id is not a valid background task id$/];
+const BACKGROUND_STORE_VALIDATION = [/^Invalid actor$/, /^Invalid background prompt$/, /^A chat is required$/, /^Background queue is full$/, /^Background task status is not a known background status$/, /^Background task id is not a valid background task id$/, /^Background task actor is not a valid background task actor$/];
 
 function isBackgroundStoreValidation(error: unknown): boolean {
   return error instanceof Error && BACKGROUND_STORE_VALIDATION.some(re => re.test(error.message));
@@ -238,6 +238,56 @@ function migrateLegacyBackground(db: Database.Database, root: string): void {
 // as no task; only a parsed record is graded). This is
 // the background registry grading series' second field,
 // after status.
+// Actor shape grading (gap found 2026-12-09, hourly
+// run 00:04 EST): rowToTask cast each stored row's JSON
+// straight to BackgroundTask, so a stored actor rode
+// the fold ungraded beside the status and id grades
+// while actor IS the task's attribution -
+// queueBackgroundTask ledgers its background-queued
+// line under the actor, the drain runs the task's turn
+// under the actor's profile, and the dashboard status
+// payload and CLI background views carry it. Proven
+// against the built dist beside one clean queued task:
+// a task stored with actor "../escape", "Sam", "SAM",
+// "", "   ", " sam", "sam ", "a b", "-bad", "9bad", 42,
+// null, true, {}, [], or absent all read back raw
+// through listBackgroundTasks unnamed - a handed-off
+// task accounted to an actor no profile could ever
+// have queued, its ledger lines and its turn running
+// under a name that is not a profile name at all. The
+// fold now grades every parsed record through
+// assertBackgroundTaskActor beside the id and status
+// grades, in rowToTask itself: a string matching
+// queueBackgroundTask's own writer shape
+// (/^[a-z][a-z0-9._-]{0,63}$/ - "sam", the core actor,
+// matches it, so the writer's extra sam clause is
+// redundant beside the grade) passes - the writers'
+// only stored shape: queueBackgroundTask refuses any
+// other actor before insert, updateBackgroundTask
+// patches only records the graded read loaded, and
+// the legacy migration imports only a non-empty string
+// id; anything else dies on this named plain Error
+// (the shape only, never the value), and the grade
+// rides this store's own validation exemption
+// (BACKGROUND_STORE_VALIDATION above): a shape failure
+// is not a store failure and ledgers no
+// background-store-failed line - the error propagates
+// plainly to the caller that acts on the read. A
+// well-formed actor naming a removed profile keeps
+// its standing read: the grade is shape, not registry
+// existence (the backgroundProfileBlocker design - a
+// profile removed after a task names it leaves the
+// record with its stored actor). Per-record isolation
+// is impossible by the fold's own logic, for the
+// status grade's reason. rowToTask keeps its
+// torn-JSON contract (an unparseable row still reads
+// as no task; only a parsed record is graded). This
+// is the background registry grading series' third
+// field, after status and id.
+export function assertBackgroundTaskActor(task: BackgroundTask): void {
+  const actor = (task as { actor?: unknown }).actor;
+  if (typeof actor !== "string" || !/^[a-z][a-z0-9._-]{0,63}$/.test(actor)) throw Error("Background task actor is not a valid background task actor");
+}
 export function assertBackgroundTaskId(task: BackgroundTask): void {
   const id = (task as { id?: unknown }).id;
   if (typeof id !== "string" || id !== id.trim() || id.length < 1) throw Error("Background task id is not a valid background task id");
@@ -251,6 +301,7 @@ function rowToTask(data: string): BackgroundTask | null {
   if (!value || typeof value !== "object") return null;
   const task = value as BackgroundTask;
   assertBackgroundTaskId(task);
+  assertBackgroundTaskActor(task);
   assertBackgroundTaskStatus(task);
   return task;
 }
