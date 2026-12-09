@@ -223,6 +223,56 @@ export function assertLinkMembers(group:LinkGroup):void{
  const members=(group as {members?:unknown}).members;
  if(!Array.isArray(members)||members.some(m=>typeof m!=="string"||!LINK_MEMBER_RE.test(m))||new Set(members).size!==members.length)throw new Error("Link members is not a valid link members");
 }
+// Stored created_at shape grading (gap found 2026-12-09,
+// hourly run 15:04 EST): the id, name, and members grades
+// landed at 12:04, 13:04, and 14:04, but a stored
+// created_at still rode the fold ungraded beside them
+// while created_at IS the link's birth stamp - the CLI
+// links views carry the whole record, so the stamp is
+// served raw as the group's true creation time. Proven
+// against the built dist on scratch beside one clean
+// link: groups stored with created_at 42, "",
+// "not-a-date", null, true, {}, [], or 123.5 all read
+// back raw through links() unnamed (a stored 42 parses
+// through Date.parse to the year 2042 - the mini
+// created_at grade's coercion lesson - and every other
+// misshape parses to NaN), a group stored with
+// created_at absent read back with the field silently
+// missing, and updateLinkGroup rewrote the record with
+// the misshapen stamp preserved. The writers grade the
+// shape by construction - createLink, the only creation
+// writer, stamps new Date().toISOString(); the legacy
+// migration imports records as stored and its fixtures
+// carry ISO stamps; updateLinkGroup spreads the stored
+// record - the read fold is the one place it rides
+// bare. The readers (links() via readLinks, and
+// findLinkRow - rowToLink's only consumers) now grade
+// every returned record through assertLinkCreatedAt
+// beside assertLinkId, assertLinkName, and
+// assertLinkMembers (a string Date.parse reads to a
+// finite time passes - the mini created_at grade's
+// shape: shape plus parseability, never a value ruling,
+// so a parseable string passes even when it is not the
+// writers' ISO form; anything else dies on "Link
+// created_at is not a valid timestamp", shape only,
+// never a value - the stamp never enters an error),
+// with the grade running after both doors' store-touch
+// try closes (the id / name / members precedent: a
+// shape failure is not a store failure and ledgers no
+// link-failed line of its own), propagating plainly
+// into every caller's standing catch. updateLinkGroup,
+// addLinkMember, and removeLinkMember ride findLinkRow,
+// so a write against a misshapen record fails at its
+// read instead of preserving the misshape. rowToLink
+// keeps its torn-JSON contract (an unparseable row
+// still reads as no link; only a parsed record is
+// graded). This is the links registry grading series
+// fourth field, after id, name, and members, and closes
+// that registry's grading series.
+export function assertLinkCreatedAt(group:LinkGroup):void{
+ const createdAt=(group as {created_at?:unknown}).created_at;
+ if(typeof createdAt!=="string"||!Number.isFinite(Date.parse(createdAt)))throw new Error("Link created_at is not a valid timestamp");
+}
 function storeExists(root:string):boolean{
  return existsSync(linksDbFile(root))||existsSync(linksPath(root));
 }
@@ -361,11 +411,12 @@ function readLinks(root:string,phase:LinkPhase,actor:string):LinkGroup[]{
   for(const row of rows){const group=rowToLink(row.data);if(group)items.push(group);}
  }catch(error){ failLink(root,phase,actor,error); }
  finally{ db!.close(); }
- // The id, name, and members grades (see
- // assertLinkId / assertLinkName / assertLinkMembers)
- // run after the store touch closes, so a shape
- // failure ledgers no link-failed line of its own.
- for(const group of items){ assertLinkId(group); assertLinkName(group); assertLinkMembers(group); }
+ // The id, name, members, and created_at grades (see
+ // assertLinkId / assertLinkName / assertLinkMembers /
+ // assertLinkCreatedAt) run after the store touch
+ // closes, so a shape failure ledgers no link-failed
+ // line of its own.
+ for(const group of items){ assertLinkId(group); assertLinkName(group); assertLinkMembers(group); assertLinkCreatedAt(group); }
  return items;
 }
 export function links(root:string):LinkGroup[]{
@@ -379,11 +430,12 @@ function findLinkRow(root:string,id:string):LinkGroup|null{
   const row=db.prepare("SELECT data FROM link_groups WHERE id = ?").get(id) as {data:string}|undefined;
   group=row?rowToLink(row.data):null;
  }finally{db.close();}
- // The id, name, and members grades (see
- // assertLinkId / assertLinkName / assertLinkMembers)
- // run after the store touch closes, so a shape
- // failure ledgers no link-failed line of its own.
- if(group){ assertLinkId(group); assertLinkName(group); assertLinkMembers(group); }
+ // The id, name, members, and created_at grades (see
+ // assertLinkId / assertLinkName / assertLinkMembers /
+ // assertLinkCreatedAt) run after the store touch
+ // closes, so a shape failure ledgers no link-failed
+ // line of its own.
+ if(group){ assertLinkId(group); assertLinkName(group); assertLinkMembers(group); assertLinkCreatedAt(group); }
  return group;
 }
 function insertLinkRow(root:string,item:LinkGroup):void{
