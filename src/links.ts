@@ -71,6 +71,51 @@ function rowToLink(data:string):LinkGroup|null{
  try{const value:unknown=JSON.parse(data);return value&&typeof value==="object"?value as LinkGroup:null;}
  catch{return null;}
 }
+// Stored id shape grading (gap found 2026-12-09, hourly
+// run 12:04 EST): rowToLink cast each stored row's JSON
+// straight to LinkGroup with no grades at all, so a
+// stored id rode the fold ungraded while id IS the
+// link's scope key - visibleScopes mints the shared
+// scope "link:" + g.id on every memory read, so a
+// misshapen id mints a phantom scope no real link owns,
+// and the delete / member / talk registry gates key by
+// it. Proven against the built dist on scratch beside
+// one clean link: groups stored with id "", " link-x",
+// "link-x ", "   ", 42, true, {}, [], null, or 123.5
+// all read back raw through links() unnamed (scopes
+// "link:", "link:42", "link:[object Object]" minted),
+// and a group stored with id absent read back with the
+// field silently missing. The writers grade the shape
+// by construction - createLink, the only creation
+// writer, mints randomUUID(), and the legacy migration
+// imports only a record whose id is a non-empty string,
+// keyed by that id (its fixtures carry ids like
+// "link-1", so a UUID-only grade would refuse legitimate
+// migrated records; the grade takes the union of the
+// writers' shapes, the mini id precedent) - the read
+// fold is the one place it rides bare. The readers
+// (links() via readLinks, and findLinkRow - rowToLink's
+// only consumers) now grade every returned record
+// through assertLinkId (a non-empty string that is its
+// own trim passes; anything else dies on "Link id is
+// not a valid link id", shape only, never a value - an
+// id can be pasted into operator surfaces, so the stored
+// value never enters an error), with the grade running
+// after both doors' store-touch try closes (the mini
+// precedent: a shape failure is not a store failure and
+// ledgers no link-failed line of its own), propagating
+// plainly into every caller's standing catch.
+// updateLinkGroup, addLinkMember, and removeLinkMember
+// ride findLinkRow, so a write against a misshapen
+// record fails at its read instead of patching blind.
+// rowToLink keeps its torn-JSON contract (an
+// unparseable row still reads as no link; only a parsed
+// record is graded). This opens the links registry
+// grading series at its first field.
+export function assertLinkId(group:LinkGroup):void{
+ const id=(group as {id?:unknown}).id;
+ if(typeof id!=="string"||id!==id.trim()||id.length<1)throw new Error("Link id is not a valid link id");
+}
 function storeExists(root:string):boolean{
  return existsSync(linksDbFile(root))||existsSync(linksPath(root));
 }
@@ -203,13 +248,17 @@ function readLinks(root:string,phase:LinkPhase,actor:string):LinkGroup[]{
  if(!storeExists(root))return [];
  let db:Database.Database;
  try{ db=openLinksStore(root); }catch(error){ failLink(root,phase,actor,error); }
+ let items:LinkGroup[]=[];
  try{
   const rows=db!.prepare("SELECT data FROM link_groups ORDER BY rowid").all() as Array<{data:string}>;
-  const items:LinkGroup[]=[];
   for(const row of rows){const group=rowToLink(row.data);if(group)items.push(group);}
-  return items;
  }catch(error){ failLink(root,phase,actor,error); }
  finally{ db!.close(); }
+ // The id grade (see assertLinkId) runs after the store
+ // touch closes, so a shape failure ledgers no
+ // link-failed line of its own.
+ for(const group of items){ assertLinkId(group); }
+ return items;
 }
 export function links(root:string):LinkGroup[]{
  return readLinks(root,"read","sam");
@@ -217,10 +266,16 @@ export function links(root:string):LinkGroup[]{
 function findLinkRow(root:string,id:string):LinkGroup|null{
  if(!storeExists(root))return null;
  const db=openLinksStore(root);
+ let group:LinkGroup|null=null;
  try{
   const row=db.prepare("SELECT data FROM link_groups WHERE id = ?").get(id) as {data:string}|undefined;
-  return row?rowToLink(row.data):null;
+  group=row?rowToLink(row.data):null;
  }finally{db.close();}
+ // The id grade (see assertLinkId) runs after the store
+ // touch closes, so a shape failure ledgers no
+ // link-failed line of its own.
+ if(group){ assertLinkId(group); }
+ return group;
 }
 function insertLinkRow(root:string,item:LinkGroup):void{
  const db=openLinksStore(root);
