@@ -118,7 +118,7 @@ export function isBackgroundStoreLedgered(error: unknown): boolean {
     && (error as { backgroundStoreLedgered?: boolean }).backgroundStoreLedgered === true;
 }
 
-const BACKGROUND_STORE_VALIDATION = [/^Invalid actor$/, /^Invalid background prompt$/, /^A chat is required$/, /^Background queue is full$/, /^Background task status is not a known background status$/, /^Background task id is not a valid background task id$/, /^Background task actor is not a valid background task actor$/, /^Background task chatId is not a valid background task chatId$/];
+const BACKGROUND_STORE_VALIDATION = [/^Invalid actor$/, /^Invalid background prompt$/, /^A chat is required$/, /^Background queue is full$/, /^Background task status is not a known background status$/, /^Background task id is not a valid background task id$/, /^Background task actor is not a valid background task actor$/, /^Background task chatId is not a valid background task chatId$/, /^Background task title is not a valid background task title$/];
 
 function isBackgroundStoreValidation(error: unknown): boolean {
   return error instanceof Error && BACKGROUND_STORE_VALIDATION.some(re => re.test(error.message));
@@ -326,6 +326,60 @@ function migrateLegacyBackground(db: Database.Database, root: string): void {
 // record is graded). This is the background registry
 // grading series' fourth field, after status, id, and
 // actor.
+// Title shape grading (gap found 2026-12-09, hourly
+// run 03:04 EST): rowToTask cast each stored row's JSON
+// straight to BackgroundTask, so a stored title rode
+// the fold ungraded beside the status, id, actor, and
+// chatId grades while title IS the task's human label -
+// every background lifecycle ledger line carries it
+// (queued / started / done / failed, through the ONE
+// writers above), the history scorecard folds distinct
+// titles from those lines, the failure post in the
+// owner's chat names it, and the dashboard status
+// payload and CLI background views carry it. Proven
+// against the built dist beside one clean queued task:
+// a task stored with title "", "   ", " padded", 42,
+// null, true, {}, [], a 121-char string, or absent all
+// read back raw through listBackgroundTasks unnamed -
+// a handed-off task labeled with nothing, or with a
+// label no writer could have stored, its ledger lines
+// and its chat posts carrying the phantom label. The
+// fold now grades every parsed record through
+// assertBackgroundTaskTitle beside the id, actor,
+// chatId, and status grades, in rowToTask itself,
+// mirroring queueBackgroundTask's writer shape
+// EXACTLY: the writer stores (input.title ?? "")
+// .trim().slice(0, 120) || prompt.slice(0, 120) over a
+// trimmed non-empty prompt, so a stored title is a
+// string of length 1..120 with no leading whitespace,
+// and no trailing whitespace UNLESS its length is
+// exactly 120 - the slice can cut a trimmed source
+// mid-run of spaces, and the 03:04 research proved
+// against the built dist that the writer itself
+// stores a 120-char title ending in a space on BOTH
+// branches (explicit title and prompt fallback), so a
+// grade demanding the title be its own full trim
+// would false-fail real writer records; anything
+// outside the exact shape dies on this named plain
+// Error (the shape only, never the value), and the
+// grade rides this store's own validation exemption
+// (BACKGROUND_STORE_VALIDATION above): a shape failure
+// is not a store failure and ledgers no
+// background-store-failed line - the error propagates
+// plainly to the caller that acts on the read.
+// updateBackgroundTask patches only records the graded
+// read loaded, and the legacy migration imports only
+// a non-empty string id. Per-record isolation is
+// impossible by the fold's own logic, for the status
+// grade's reason. rowToTask keeps its torn-JSON
+// contract (an unparseable row still reads as no
+// task; only a parsed record is graded). This is the
+// background registry grading series' fifth field,
+// after status, id, actor, and chatId.
+export function assertBackgroundTaskTitle(task: BackgroundTask): void {
+  const title = (task as { title?: unknown }).title;
+  if (typeof title !== "string" || title.length < 1 || title.length > 120 || title !== title.trimStart() || (title.length < 120 && title !== title.trimEnd())) throw Error("Background task title is not a valid background task title");
+}
 export function assertBackgroundTaskChatId(task: BackgroundTask): void {
   const chatId = (task as { chatId?: unknown }).chatId;
   if (typeof chatId !== "string" || chatId.length < 1 || chatId !== chatId.trim()) throw Error("Background task chatId is not a valid background task chatId");
@@ -349,6 +403,7 @@ function rowToTask(data: string): BackgroundTask | null {
   assertBackgroundTaskId(task);
   assertBackgroundTaskActor(task);
   assertBackgroundTaskChatId(task);
+  assertBackgroundTaskTitle(task);
   assertBackgroundTaskStatus(task);
   return task;
 }
