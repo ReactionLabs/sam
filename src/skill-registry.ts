@@ -346,6 +346,68 @@ export function assertInstalledSkillSource(record: InstalledSkill): void {
   const source = (record as { source?: unknown }).source;
   if (typeof source !== "string" || !/^[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+$/.test(source)) throw new Error("Installed skill source is not a valid skill source");
 }
+// Stored ref shape grading (gap found 2026-12-09, hourly
+// run 18:04 EST): the name and source grades above left
+// ref riding the fold ungraded beside them, while ref IS
+// the install's exact re-install reference - the
+// owner/repo[@skill] string installSkill was invoked
+// with. installedSkills feeds the dashboard status and
+// the CLI skills views, and findInstalledSkill serves
+// the whole record to the remove door and the curator,
+// so a misshapen ref serves a false, unusable re-install
+// reference for a skill SAM trusts as reference, and a
+// non-string ref folds into those surfaces as "42" /
+// "[object Object]" dressed as a reference. Proven
+// against the built dist on scratch beside one clean
+// install: records stored with ref "", "acme", "acme/",
+// "/widgets", "ac.me/widgets@x", "acme/widgets@",
+// "acme/widgets@a b", "acme//widgets",
+// "acme/widgets/extra/more", " acme/widgets",
+// "acme/widgets ", "acme/widgets@@x", 42, null, true,
+// {}, [], or 123.5 all read back raw through
+// installedSkills() unnamed, and a record stored with
+// ref absent read back with the field silently missing.
+// The writers grade the shape by construction -
+// installSkill, the only creation writer, stores its ref
+// argument verbatim, and that argument reaches the
+// record only after fetchSkillCandidates runs
+// parseSkillRef over it, which binds owner / repo /
+// optional skill segments to [A-Za-z0-9_.-]+ joined by
+// exactly one slash and an optional @ or / skill
+// segment, and refuses an owner containing a dot
+// outright (GitHub names never contain a dot); the refs
+// SAM itself composes (the search installRef, source +
+// "@" + skillId) and all four live installs are the
+// unpadded exact form of that shape, and the legacy
+// migration imports records as stored keyed only by
+// name (its fixtures, "owner/repo", sit inside that
+// shape) - the read fold is the one place it rides bare.
+// The readers (installedSkills and findInstalledRow) now
+// grade every returned record through
+// assertInstalledSkillRef beside assertInstalledSkillName
+// and assertInstalledSkillSource (a string matching
+// /^[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+(?:[@/][A-Za-z0-9_.-]+)?$/
+// - exactly one slash joining a dot-free owner and a
+// repo, with an optional @ or / skill segment, the
+// writers' exact shape; anything else dies on "Installed
+// skill ref is not a valid skill ref", shape only, never
+// a value - a ref can be pasted into operator surfaces,
+// so the stored value never enters an error), with the
+// grade running after both doors' store-touch try closes
+// (the name precedent: a shape failure is not a store
+// failure and ledgers no skill-installs-store-failed
+// line of its own), propagating plainly into every
+// caller's standing catch. updateInstalledSkill and
+// removeInstalledSkill ride findInstalledRow, so a write
+// against a misshapen record fails at its read instead
+// of patching or removing by a false reference.
+// rowToInstalled keeps its torn-JSON contract. This is
+// the skill installs registry grading series' third
+// field, after name and source.
+export function assertInstalledSkillRef(record: InstalledSkill): void {
+  const ref = (record as { ref?: unknown }).ref;
+  if (typeof ref !== "string" || !/^[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+(?:[@/][A-Za-z0-9_.-]+)?$/.test(ref)) throw new Error("Installed skill ref is not a valid skill ref");
+}
 function storeExists(root: string): boolean {
   return existsSync(installsDbFile(root)) || existsSync(installsFile(root));
 }
@@ -358,7 +420,7 @@ export function installedSkills(root: string): InstalledSkill[] {
     for (const row of rows) { const rec = rowToInstalled(row.data); if (rec) items.push(rec); }
   } catch (error) { failSkillInstallsStore(root, "read", error); }
   finally { db.close(); }
-  for (const rec of items) { assertInstalledSkillName(rec); assertInstalledSkillSource(rec); }
+  for (const rec of items) { assertInstalledSkillName(rec); assertInstalledSkillSource(rec); assertInstalledSkillRef(rec); }
   return items;
 }
 function findInstalledRow(root: string, name: string): InstalledSkill | null {
@@ -370,7 +432,7 @@ function findInstalledRow(root: string, name: string): InstalledSkill | null {
     rec = row ? rowToInstalled(row.data) : null;
   } catch (error) { failSkillInstallsStore(root, "read", error); }
   finally { db.close(); }
-  if (rec) { assertInstalledSkillName(rec); assertInstalledSkillSource(rec); }
+  if (rec) { assertInstalledSkillName(rec); assertInstalledSkillSource(rec); assertInstalledSkillRef(rec); }
   return rec;
 }
 function insertInstalledRow(root: string, rec: InstalledSkill): void {
