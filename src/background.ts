@@ -118,7 +118,7 @@ export function isBackgroundStoreLedgered(error: unknown): boolean {
     && (error as { backgroundStoreLedgered?: boolean }).backgroundStoreLedgered === true;
 }
 
-const BACKGROUND_STORE_VALIDATION = [/^Invalid actor$/, /^Invalid background prompt$/, /^A chat is required$/, /^Background queue is full$/, /^Background task status is not a known background status$/];
+const BACKGROUND_STORE_VALIDATION = [/^Invalid actor$/, /^Invalid background prompt$/, /^A chat is required$/, /^Background queue is full$/, /^Background task status is not a known background status$/, /^Background task id is not a valid background task id$/];
 
 function isBackgroundStoreValidation(error: unknown): boolean {
   return error instanceof Error && BACKGROUND_STORE_VALIDATION.some(re => re.test(error.message));
@@ -199,6 +199,49 @@ function migrateLegacyBackground(db: Database.Database, root: string): void {
 // / "failed" at the transitions), so a status outside
 // the vocabulary exists only from a pre-grade record
 // or a hand edit of background.db.
+// Id shape grading (gap found 2026-12-08, hourly
+// run 23:04 EST): rowToTask cast each stored row's JSON
+// straight to BackgroundTask, so a stored id rode the
+// fold ungraded beside the status grade while id IS the
+// task key - the store primary key, the handle
+// getBackgroundTask addresses a task by, and the value
+// updateTaskRow writes against (UPDATE ... WHERE id =
+// item.id rides the DATA id, so a misshapen data id
+// claims a key that is not the key of the row that
+// holds it and its transitions silently match no row).
+// Proven against the built dist beside one clean queued
+// task: a task stored with id 42, "", "   ", " padded",
+// "padded ", null, true, {}, [], or absent all read back
+// raw through listBackgroundTasks unnamed. The fold now
+// grades every parsed record through
+// assertBackgroundTaskId beside
+// assertBackgroundTaskStatus, in rowToTask itself (the
+// position the status grade occupies in this store): a
+// string that is its own trim and at least one character
+// passes - the writers' only stored shape:
+// queueBackgroundTask stamps a randomUUID,
+// updateBackgroundTask forces the current id on every
+// patch, and the legacy migration imports only a
+// non-empty string id; anything else dies on this named
+// plain Error (the shape only, never the value), and
+// the grade rides this store's own validation exemption
+// (BACKGROUND_STORE_VALIDATION above): a shape failure
+// is not a store failure and ledgers no
+// background-store-failed line - the error propagates
+// plainly to the caller that acts on the read.
+// Per-record isolation is impossible by the fold's own
+// logic, for the status grade's reason: list folds the
+// whole queue into the status payload, the queue cap,
+// and the drain's selection, so a skipped record would
+// silently drop a task from all three. rowToTask keeps
+// its torn-JSON contract (an unparseable row still reads
+// as no task; only a parsed record is graded). This is
+// the background registry grading series' second field,
+// after status.
+export function assertBackgroundTaskId(task: BackgroundTask): void {
+  const id = (task as { id?: unknown }).id;
+  if (typeof id !== "string" || id !== id.trim() || id.length < 1) throw Error("Background task id is not a valid background task id");
+}
 export function assertBackgroundTaskStatus(task: BackgroundTask): void {
   if (task.status !== "queued" && task.status !== "running" && task.status !== "done" && task.status !== "failed") throw Error("Background task status is not a known background status");
 }
@@ -207,6 +250,7 @@ function rowToTask(data: string): BackgroundTask | null {
   try { value = JSON.parse(data); } catch { return null; }
   if (!value || typeof value !== "object") return null;
   const task = value as BackgroundTask;
+  assertBackgroundTaskId(task);
   assertBackgroundTaskStatus(task);
   return task;
 }
