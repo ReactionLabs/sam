@@ -116,6 +116,49 @@ export function assertLinkId(group:LinkGroup):void{
  const id=(group as {id?:unknown}).id;
  if(typeof id!=="string"||id!==id.trim()||id.length<1)throw new Error("Link id is not a valid link id");
 }
+// Stored name shape grading (gap found 2026-12-09,
+// hourly run 13:04 EST): the id grade above landed at
+// 12:04, but a stored name still rode the fold ungraded
+// beside it while name IS the link's human label -
+// describeLinkGroup prints it into every registry
+// refusal on this store (the delete / member / talk
+// gates), the CLI links views carry it, and the spawn
+// path's link note quotes it. Proven against the built
+// dist on scratch beside one clean link: groups stored
+// with name "", " alex + blair", "alex + blair ",
+// "   ", an 81-char string, 42, true, {}, [], null, or
+// 123.5 all read back raw through links() unnamed, and
+// a group stored with name absent read back with the
+// field silently missing. The writers grade the shape
+// by construction - createLink, the only creation
+// writer, refuses a name whose trim is empty or whose
+// raw length exceeds 80 and stores name.trim(), and
+// the legacy migration's fixtures carry ordinary
+// trimmed labels inside that shape - the read fold is
+// the one place it rides bare. The readers (links()
+// via readLinks, and findLinkRow - rowToLink's only
+// consumers) now grade every returned record through
+// assertLinkName beside assertLinkId (a string that is
+// its own trim with length 1..80 passes; anything else
+// dies on "Link name is not a valid link name", shape
+// only, never a value - a name is a human label pasted
+// into operator surfaces, so the stored value never
+// enters an error), with the grade running after both
+// doors' store-touch try closes (the id precedent: a
+// shape failure is not a store failure and ledgers no
+// link-failed line of its own), propagating plainly
+// into every caller's standing catch. updateLinkGroup,
+// addLinkMember, and removeLinkMember ride findLinkRow,
+// so a write against a misshapen record fails at its
+// read instead of patching blind. rowToLink keeps its
+// torn-JSON contract (an unparseable row still reads
+// as no link; only a parsed record is graded). This is
+// the links registry grading series second field,
+// after id.
+export function assertLinkName(group:LinkGroup):void{
+ const name=(group as {name?:unknown}).name;
+ if(typeof name!=="string"||name!==name.trim()||name.length<1||name.length>80)throw new Error("Link name is not a valid link name");
+}
 function storeExists(root:string):boolean{
  return existsSync(linksDbFile(root))||existsSync(linksPath(root));
 }
@@ -254,10 +297,11 @@ function readLinks(root:string,phase:LinkPhase,actor:string):LinkGroup[]{
   for(const row of rows){const group=rowToLink(row.data);if(group)items.push(group);}
  }catch(error){ failLink(root,phase,actor,error); }
  finally{ db!.close(); }
- // The id grade (see assertLinkId) runs after the store
- // touch closes, so a shape failure ledgers no
- // link-failed line of its own.
- for(const group of items){ assertLinkId(group); }
+ // The id and name grades (see assertLinkId /
+ // assertLinkName) run after the store touch closes,
+ // so a shape failure ledgers no link-failed line of
+ // its own.
+ for(const group of items){ assertLinkId(group); assertLinkName(group); }
  return items;
 }
 export function links(root:string):LinkGroup[]{
@@ -271,10 +315,11 @@ function findLinkRow(root:string,id:string):LinkGroup|null{
   const row=db.prepare("SELECT data FROM link_groups WHERE id = ?").get(id) as {data:string}|undefined;
   group=row?rowToLink(row.data):null;
  }finally{db.close();}
- // The id grade (see assertLinkId) runs after the store
- // touch closes, so a shape failure ledgers no
- // link-failed line of its own.
- if(group){ assertLinkId(group); }
+ // The id and name grades (see assertLinkId /
+ // assertLinkName) run after the store touch closes,
+ // so a shape failure ledgers no link-failed line of
+ // its own.
+ if(group){ assertLinkId(group); assertLinkName(group); }
  return group;
 }
 function insertLinkRow(root:string,item:LinkGroup):void{
