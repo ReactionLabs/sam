@@ -381,6 +381,47 @@ export function assertChannelName(channel: Channel): void {
     throw new Error("Channel name is not a valid channel name");
   }
 }
+// Id shape grading (gap found 2026-12-08, hourly run
+// 21:04 EST): the sixth field of the channels registry
+// grading series. rowToChannel cast each stored row's
+// JSON straight to Channel, so id rode the fold ungraded
+// beside the profile, enabled, owners, tokenEnv, and
+// name grades while id IS the channel's key: the store's
+// primary key, the handle getChannel, updateChannel,
+// setChannelOwners, and removeChannel address a channel
+// by, the handle pairing, bindings validation, and
+// heartbeat delivery resolve through, and the value the
+// status payload and CLI views print as the channel's
+// identity, so a stored record whose data id is
+// misshapen claims a key that is not the key of the row
+// that holds it, or no key at all. Proven against the
+// built dist on scratch beside one clean control:
+// channels stored with id 42, "", "   ", " padded",
+// "padded ", null, true, {}, [], or absent all read back
+// raw through channels() AND getChannel unnamed. The
+// writers' only stored shape is a real key: addChannel
+// stamps a randomUUID, updateChannel forces the current
+// id on every patch, and the legacy migration imports
+// channels.json rows checking only a non-empty string
+// id, so every record the writers store carries a
+// string that is its own trim and at least one
+// character, the same shape this codebase's other id
+// grades measure (bindings, minis, drafts). The readers
+// (readChannels and getChannel - rowToChannel's only
+// consumers) now grade every returned record through
+// assertChannelId beside the five standing grades, in
+// the same positions those grades occupy (anything else
+// dies on "Channel id is not a valid channel id", shape
+// only, never a value, no channel-failed ledger line of
+// its own - the grades run after the store touch
+// closes). rowToChannel keeps its torn-JSON contract.
+// The channel kind stays permissive by its own recorded
+// design (channelKindBlocker) and is not graded here.
+export function assertChannelId(channel: Channel): void {
+  if (typeof channel.id !== "string" || channel.id !== channel.id.trim() || channel.id.length < 1) {
+    throw new Error("Channel id is not a valid channel id");
+  }
+}
 function storeExists(root: string): boolean {
   return existsSync(channelsDbFile(root)) || existsSync(channelsFile(root));
 }
@@ -554,7 +595,7 @@ function readChannels(root: string, phase: ChannelPhase, gradeName = true): Chan
   // assertChannelTokenEnv), and the name grade (see
   // assertChannelName) run in the same place, for the
   // same reason.
-  for (const channel of items) { assertChannelProfile(channel); assertChannelEnabled(channel); assertChannelOwners(channel); assertChannelTokenEnv(channel); if (gradeName) assertChannelName(channel); }
+  for (const channel of items) { assertChannelProfile(channel); assertChannelEnabled(channel); assertChannelOwners(channel); assertChannelTokenEnv(channel); if (gradeName) assertChannelName(channel); assertChannelId(channel); }
   return items;
 }
 
@@ -579,7 +620,7 @@ export function getChannel(root: string, id: string): Channel | null {
   // token env grade (see assertChannelTokenEnv), and
   // the name grade (see assertChannelName) run in the
   // same place, for the same reason.
-  if (found) { assertChannelProfile(found); assertChannelEnabled(found); assertChannelOwners(found); assertChannelTokenEnv(found); assertChannelName(found); }
+  if (found) { assertChannelProfile(found); assertChannelEnabled(found); assertChannelOwners(found); assertChannelTokenEnv(found); assertChannelName(found); assertChannelId(found); }
   return found;
 }
 function insertChannelRow(root: string, item: Channel): void {
