@@ -178,7 +178,7 @@ function isLedgered(error: unknown): boolean {
     && (error as { artifactLedgered?: boolean }).artifactLedgered === true;
 }
 
-const ARTIFACT_STORE_VALIDATION = [/^Artifact id is not a valid artifact id$/, /^Artifact profile is not a valid artifact profile$/, /^Artifact title is not a valid artifact title$/, /^Artifact version is not a valid artifact version$/, /^Artifact createdAt is not a valid timestamp$/, /^Artifact updatedAt is not a valid timestamp$/];
+const ARTIFACT_STORE_VALIDATION = [/^Artifact id is not a valid artifact id$/, /^Artifact profile is not a valid artifact profile$/, /^Artifact title is not a valid artifact title$/, /^Artifact version is not a valid artifact version$/, /^Artifact createdAt is not a valid timestamp$/, /^Artifact updatedAt is not a valid timestamp$/, /^Artifact content is not valid artifact content$/];
 
 function isArtifactValidation(error: unknown): boolean {
   return error instanceof Error && ARTIFACT_STORE_VALIDATION.some(re => re.test(error.message));
@@ -668,6 +668,48 @@ export function assertArtifactUpdatedAt(artifact: Pick<Artifact, "updatedAt">): 
   if (typeof updatedAt !== "string" || !Number.isFinite(Date.parse(updatedAt))) throw new Error("Artifact updatedAt is not a valid timestamp");
 }
 
+// Content shape grading (gap found 2026-12-10, hourly
+// run 10:04 EST): rowToArtifact cast the stored
+// version-row content straight to string, so content
+// rode the fold ungraded while content IS the artifact
+// itself - the reading shell renders it, the content
+// path serves it raw, listArtifacts' summaries and
+// listArtifactVersions' rows carry its byte count, and
+// updateArtifact's prior read serves the record whose
+// content it is about to supersede. Proven against the
+// built dist beside one clean record: version rows
+// stored with content "", " ", or a 1,000,001-byte
+// string all read back raw through getArtifact() and
+// getArtifactVersion() unnamed, listArtifactVersions()
+// served byte counts derived from the poisoned
+// content, and updateArtifact against the
+// empty-content record succeeded. The readers now
+// grade every content through assertArtifactContent:
+// rowToArtifact (listArtifacts, getArtifact, and
+// updateArtifact's prior read), getArtifactVersion's
+// own fold (whose content is its version row's), and
+// listArtifactVersions' row fold (whose contentBytes
+// is derived from its row's content). A stored content
+// that is not a string, non-empty after trim, at most
+// ARTIFACT_CONTENT_MAX_BYTES bytes dies on this named
+// plain Error (the shape only, never the stored
+// content itself - content is the owner's deliverable
+// and never enters an error from this grade), and the
+// grade rides this store's validation exemption
+// (ARTIFACT_STORE_VALIDATION above): a shape failure
+// is not a store failure and ledgers no
+// artifact-failed line. createArtifact and
+// updateArtifact, the only writers, both pass content
+// through validateContent, so the writers' only
+// stored shape is the non-empty, in-cap string; the
+// grade mirrors validateContent exactly. The stored
+// kind stays permissive by its recorded design and is
+// not graded in this series.
+export function assertArtifactContent(artifact: Pick<Artifact, "content">): void {
+  const content = (artifact as { content?: unknown }).content;
+  if (typeof content !== "string" || !content.trim() || artifactContentBytes(content) > ARTIFACT_CONTENT_MAX_BYTES) throw new Error("Artifact content is not valid artifact content");
+}
+
 function rowToArtifact(row: ArtifactRow): Artifact {
   const artifact: Artifact = {
     id: row.id,
@@ -686,6 +728,7 @@ function rowToArtifact(row: ArtifactRow): Artifact {
   assertArtifactVersion(artifact);
   assertArtifactCreatedAt(artifact);
   assertArtifactUpdatedAt(artifact);
+  assertArtifactContent(artifact);
   return artifact;
 }
 
@@ -1225,6 +1268,7 @@ export function getArtifactVersion(root: string, id: string, version: number, pr
     assertArtifactVersion({ version: head.current_version });
     assertArtifactCreatedAt(artifact);
     assertArtifactUpdatedAt(artifact);
+    assertArtifactContent(artifact);
     return artifact;
   } catch (error) {
     failArtifact(root, profile ?? "sam", "read", error);
@@ -1247,6 +1291,7 @@ export function listArtifactVersions(root: string, id: string, profile?: string)
       assertArtifactTitle({ title: r.title });
       assertArtifactVersion({ version: r.version });
       assertArtifactCreatedAt({ createdAt: r.created_at });
+      assertArtifactContent({ content: r.content });
       return {
         version: r.version, title: r.title, createdAt: r.created_at,
         createdBy: parseProvenance(r.created_by_json, head.profile),
