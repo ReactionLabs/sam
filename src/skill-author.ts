@@ -317,6 +317,57 @@ export function assertAuthoredSkillName(rec: AuthoredSkill): void {
 export function assertAuthoredSkillSource(rec: AuthoredSkill): void {
   if (rec.source !== "sam-authored") throw new Error("Authored skill source is not a valid skill source");
 }
+// Actor shape grading (gap found 2026-12-10, hourly run
+// 00:04 EST): the skill authors registry grading series'
+// third field. rowToAuthored graded only the stored name
+// and source, so actor rode the fold ungraded while actor
+// IS the authored record's attribution: who authored the
+// skill (the acting profile whose proposal the ONE gate
+// approved, or the operator). authoredSkills serves the
+// whole record to the dashboard status payload and the
+// CLI skills authored view, and findAuthoredRow serves
+// the record to updateAuthoredSkill and
+// writeAuthoredSkill's prior lookup (a patch spreads the
+// prior record, actor included, into the next version).
+// Proven against the built dist on scratch beside one
+// clean record: records stored with actor "", "Dip",
+// "DIP", " sam", "sam ", "a b", "-bad", "9bad",
+// "../escape", "a/b", "_bad", a 65-char string, 42, null,
+// true, {}, [], or 123.5 all read back raw through
+// authoredSkills() unnamed, and a record stored with
+// actor absent read back with the field silently
+// missing. The writers grade the shape by construction
+// (writeAuthoredSkill, the only creation writer, stores
+// opts.actor verbatim, and its only callers grade that
+// shape: the ONE gate path in actions.ts applyDecision
+// passes the proposal's actor, which proposeAction
+// validated against /^[a-z][a-z0-9._-]{0,63}$/ -
+// proposeAuthoredSkill validates the same pattern - and
+// the CLI author door passes the literal "operator"; its
+// patch path spreads the prior record and overwrites
+// actor with that same graded opts.actor; the legacy
+// migration imports a record as stored keyed only by a
+// non-empty string name; updateAuthoredSkill spreads the
+// stored record with no caller patching actor); the
+// readers (authoredSkills and findAuthoredRow -
+// rowToAuthored's only consumers) now grade every
+// returned record through this seam beside
+// assertAuthoredSkillName and assertAuthoredSkillSource:
+// a stored actor that is not a string matching
+// /^[a-z][a-z0-9._-]{0,63}$/ (the writers' exact shape)
+// dies on this named plain Error (the shape only, never
+// the value), with the grade running after both doors'
+// store-touch try closes so a shape failure ledgers no
+// skill-authors-store-failed line of its own. The grade
+// is shape only, never a registry-existence ruling: a
+// well-formed actor naming a since-removed profile still
+// reads back exactly (the installed-actor precedent).
+// rowToAuthored keeps its torn-JSON contract (an
+// unparseable row still reads as no record; only a parsed
+// record is graded).
+export function assertAuthoredSkillActor(rec: AuthoredSkill): void {
+  if (typeof rec.actor !== "string" || !/^[a-z][a-z0-9._-]{0,63}$/.test(rec.actor)) throw new Error("Authored skill actor is not a valid actor");
+}
 function authorsStoreExists(root: string): boolean {
   return existsSync(authorsDbFile(root)) || existsSync(authorsFile(root));
 }
@@ -329,7 +380,7 @@ export function authoredSkills(root: string): AuthoredSkill[] {
     for (const row of rows) { const rec = rowToAuthored(row.data); if (rec) items.push(rec); }
   } catch (error) { failSkillAuthorsStore(root, "read", error); }
   finally { db.close(); }
-  for (const rec of items) { assertAuthoredSkillName(rec); assertAuthoredSkillSource(rec); }
+  for (const rec of items) { assertAuthoredSkillName(rec); assertAuthoredSkillSource(rec); assertAuthoredSkillActor(rec); }
   return items;
 }
 function findAuthoredRow(root: string, name: string): AuthoredSkill | null {
@@ -341,7 +392,7 @@ function findAuthoredRow(root: string, name: string): AuthoredSkill | null {
     rec = row ? rowToAuthored(row.data) : null;
   } catch (error) { failSkillAuthorsStore(root, "read", error); }
   finally { db.close(); }
-  if (rec) { assertAuthoredSkillName(rec); assertAuthoredSkillSource(rec); }
+  if (rec) { assertAuthoredSkillName(rec); assertAuthoredSkillSource(rec); assertAuthoredSkillActor(rec); }
   return rec;
 }
 function upsertAuthoredRow(root: string, rec: AuthoredSkill): void {
