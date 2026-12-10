@@ -178,7 +178,7 @@ function isLedgered(error: unknown): boolean {
     && (error as { artifactLedgered?: boolean }).artifactLedgered === true;
 }
 
-const ARTIFACT_STORE_VALIDATION = [/^Artifact id is not a valid artifact id$/, /^Artifact profile is not a valid artifact profile$/];
+const ARTIFACT_STORE_VALIDATION = [/^Artifact id is not a valid artifact id$/, /^Artifact profile is not a valid artifact profile$/, /^Artifact title is not a valid artifact title$/];
 
 function isArtifactValidation(error: unknown): boolean {
   return error instanceof Error && ARTIFACT_STORE_VALIDATION.some(re => re.test(error.message));
@@ -484,6 +484,48 @@ export function assertArtifactProfile(artifact: Pick<Artifact, "profile">): void
   if (typeof profile !== "string" || (profile !== "sam" && !ARTIFACT_PROFILE_PATTERN.test(profile))) throw new Error("Artifact profile is not a valid artifact profile");
 }
 
+// Title shape grading (gap found 2026-12-10, hourly
+// run 06:04 EST): rowToArtifact cast each stored row's
+// title straight to string, so a stored title rode the
+// fold ungraded while title IS the artifact's name -
+// the reading shell's header and page title render it,
+// the dashboard library lists by it, the created /
+// updated ledger summaries quote it, and updateArtifact
+// carries the stored head title forward into the next
+// version when no new title is given. Proven against
+// the built dist beside one clean record: records
+// stored with head title "", " ", " padded", "padded ",
+// or a 161-character title all read back raw through
+// listArtifacts() and getArtifact() unnamed, and
+// updateArtifact against the empty-title record
+// succeeded and carried the poisoned "" into version 2;
+// separately, version rows stored with title "", " ",
+// " padded", or 161 characters read back raw through
+// getArtifactVersion() and listArtifactVersions() while
+// the head read stayed clean. The readers now grade
+// every title through assertArtifactTitle: rowToArtifact
+// (listArtifacts, getArtifact, and updateArtifact's
+// prior read), getArtifactVersion's own fold (whose
+// title is the version row's), and listArtifactVersions'
+// row fold. A stored title that is not a string that is
+// its own trim with length 1 to ARTIFACT_TITLE_MAX_CHARS
+// dies on this named plain Error (the shape only, never
+// the value - a title is owner content and never enters
+// an error), and the grade rides this store's validation
+// exemption (ARTIFACT_STORE_VALIDATION above): a shape
+// failure is not a store failure and ledgers no
+// artifact-failed line. createArtifact and
+// updateArtifact, the only writers, pass every title -
+// head and version row alike - through validateTitle,
+// so the writers' only stored shape is the trimmed
+// 1-to-160 title; the grade mirrors validateTitle
+// exactly. The stored kind stays permissive by its
+// recorded design and is not graded in this series.
+export function assertArtifactTitle(artifact: Pick<Artifact, "title">): void {
+  const title = (artifact as { title?: unknown }).title;
+  if (typeof title !== "string" || title !== title.trim() || title.length < 1 || title.length > ARTIFACT_TITLE_MAX_CHARS) throw new Error("Artifact title is not a valid artifact title");
+}
+
 function rowToArtifact(row: ArtifactRow): Artifact {
   const artifact: Artifact = {
     id: row.id,
@@ -498,6 +540,7 @@ function rowToArtifact(row: ArtifactRow): Artifact {
   };
   assertArtifactId(artifact);
   assertArtifactProfile(artifact);
+  assertArtifactTitle(artifact);
   return artifact;
 }
 
@@ -1032,6 +1075,7 @@ export function getArtifactVersion(root: string, id: string, version: number, pr
     };
     assertArtifactId(artifact);
     assertArtifactProfile(artifact);
+    assertArtifactTitle(artifact);
     return artifact;
   } catch (error) {
     failArtifact(root, profile ?? "sam", "read", error);
@@ -1050,11 +1094,14 @@ export function listArtifactVersions(root: string, id: string, profile?: string)
     if (profile !== undefined && head.profile !== profile) return [];
     assertArtifactProfile({ profile: head.profile });
     const rows = db.prepare("SELECT version, title, content, created_at, created_by_json FROM artifact_versions WHERE artifact_id = ? ORDER BY version").all(id) as Array<{ version: number; title: string; content: string; created_at: string; created_by_json: string }>;
-    return rows.map(r => ({
-      version: r.version, title: r.title, createdAt: r.created_at,
-      createdBy: parseProvenance(r.created_by_json, head.profile),
-      contentBytes: artifactContentBytes(r.content),
-    }));
+    return rows.map(r => {
+      assertArtifactTitle({ title: r.title });
+      return {
+        version: r.version, title: r.title, createdAt: r.created_at,
+        createdBy: parseProvenance(r.created_by_json, head.profile),
+        contentBytes: artifactContentBytes(r.content),
+      };
+    });
   } catch (error) {
     failArtifact(root, profile ?? "sam", "read", error);
   } finally { db?.close(); }
