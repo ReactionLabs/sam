@@ -188,9 +188,55 @@ export function assertActionStatus(proposal: ActionProposal): void {
 export function assertActionId(proposal: Pick<ActionProposal, "id">): void {
   if (typeof proposal.id !== "string" || proposal.id.length === 0 || proposal.id.trim() !== proposal.id) throw Error("Action id is not a valid action id");
 }
+// Actor shape grading (gap found 2026-12-10, hourly
+// run 13:04 EST): rowToProposal passed each stored
+// row's actor straight through, so a stored actor
+// rode the fold ungraded while actor IS the
+// proposal's attribution - the proposal ledger line
+// carries it, execution runs under it (the memory
+// scope is "profile:" + actor; drafts, authored
+// skills, links, and delegations are all stamped
+// with it), the corrected re-proposal path
+// re-proposes under it, and applyDecision's decider
+// falls back to it. Proven against the built dist
+// beside one clean proposal: proposals stored with
+// actor "", " ", "SAM", "Sam", "1abc", "-abc",
+// "a b", " padded", "padded ", or a 65-character
+// name all read back raw through listActions
+// unnamed. The fold now grades every row through
+// assertActionActor: a stored actor that is not a
+// string matching /^[a-z][a-z0-9._-]{0,63}$/
+// (proposeAction, the only creation writer, refuses
+// any actor outside that pattern - "sam", the core
+// actor, matches it too; updateAction writes only a
+// folded proposal's actor; the legacy migration
+// coerces with String(a.actor ?? ""), which is how
+// a pre-grade record can hold an empty actor; the
+// artifacts / drafts / background / links profile
+// precedent) dies on this named plain Error (the
+// shape only, never the value - a proposal's actor
+// never enters an error), and the grade rides this
+// store's own validation exemption
+// (ACTION_STORE_VALIDATION below): a shape failure
+// is not a store failure and ledgers no
+// action-store-failed line. The grade is shape
+// only, never registry membership: proposeAction
+// itself is permissive by design about which
+// profiles exist (the registry gate is
+// actionProfileBlocker's, at the generic propose
+// door), so a well-shaped unregistered actor still
+// reads back exactly. Per-record isolation is
+// impossible by the fold's own logic, exactly as
+// the status and id grades above record. This is
+// the actions registry grading series' third
+// field, after status and id.
+export function assertActionActor(proposal: Pick<ActionProposal, "actor">): void {
+  if (typeof proposal.actor !== "string" || !/^[a-z][a-z0-9._-]{0,63}$/.test(proposal.actor)) throw Error("Action actor is not a valid action actor");
+}
 function rowToProposal(row: ActionRow): ActionProposal {
   const proposal: ActionProposal = { id: row.id, actor: row.actor, kind: row.kind as ActionKind, title: row.title, detail: row.detail, status: row.status as ActionStatus, createdAt: row.created_at, decidedAt: row.decided_at ?? null, result: row.result ?? null, chatId: row.chat_id ?? null, supersedes: row.supersedes ?? null, risk: (row.risk ?? null) as ProposalRisk | null, decidedBy: row.decided_by ?? null };
   assertActionId(proposal);
+  assertActionActor(proposal);
   assertActionStatus(proposal);
   return proposal;
 }
@@ -294,7 +340,7 @@ export function isActionStoreLedgered(error: unknown): boolean {
     && (error as { actionStoreLedgered?: boolean }).actionStoreLedgered === true;
 }
 
-const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/];
+const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/];
 
 function isActionStoreValidation(error: unknown): boolean {
   return error instanceof Error && ACTION_STORE_VALIDATION.some(re => re.test(error.message));
