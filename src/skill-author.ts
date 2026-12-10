@@ -278,6 +278,45 @@ function rowToAuthored(data: string): AuthoredSkill | null {
 export function assertAuthoredSkillName(rec: AuthoredSkill): void {
   if (typeof rec.name !== "string" || !SKILL_NAME_RE.test(rec.name)) throw new Error("Authored skill name is not a valid skill name");
 }
+// Source shape grading (gap found 2026-12-09, hourly run
+// 23:04 EST): the skill authors registry grading series'
+// second field. rowToAuthored graded only the stored
+// name, so source rode the fold ungraded while source IS
+// the authored record's provenance claim: the
+// AuthoredSkill type declares it the literal
+// "sam-authored", and authoredSkills serves the whole
+// record to the dashboard status payload and the CLI
+// skills authored view - the registry exists precisely
+// to prove SAM authored the skill. Proven against the
+// built dist on scratch beside one clean record: records
+// stored with source "", "github", "sam authored",
+// "SAM-AUTHORED", " sam-authored", "sam-authored ",
+// "registry", 42, null, true, {}, [], or 123.5 all read
+// back raw through authoredSkills() unnamed, and a
+// record stored with source absent read back with the
+// field silently missing. The writers store the shape
+// by construction (writeAuthoredSkill, the only creation
+// writer, stores the literal source: "sam-authored";
+// its patch path spreads the prior record so the source
+// is preserved; the legacy migration imports a record as
+// stored keyed only by a non-empty string name;
+// updateAuthoredSkill spreads the stored record with no
+// caller patching source, and the type pins the
+// literal); the readers (authoredSkills and
+// findAuthoredRow - rowToAuthored's only consumers) now
+// grade every returned record through this seam beside
+// assertAuthoredSkillName: a stored source that is not
+// exactly the string "sam-authored" (the writers' only
+// shape) dies on this named plain Error (the shape only,
+// never the value), with the grade running after both
+// doors' store-touch try closes so a shape failure
+// ledgers no skill-authors-store-failed line of its
+// own. rowToAuthored keeps its torn-JSON contract (an
+// unparseable row still reads as no record; only a
+// parsed record is graded).
+export function assertAuthoredSkillSource(rec: AuthoredSkill): void {
+  if (rec.source !== "sam-authored") throw new Error("Authored skill source is not a valid skill source");
+}
 function authorsStoreExists(root: string): boolean {
   return existsSync(authorsDbFile(root)) || existsSync(authorsFile(root));
 }
@@ -290,7 +329,7 @@ export function authoredSkills(root: string): AuthoredSkill[] {
     for (const row of rows) { const rec = rowToAuthored(row.data); if (rec) items.push(rec); }
   } catch (error) { failSkillAuthorsStore(root, "read", error); }
   finally { db.close(); }
-  for (const rec of items) { assertAuthoredSkillName(rec); }
+  for (const rec of items) { assertAuthoredSkillName(rec); assertAuthoredSkillSource(rec); }
   return items;
 }
 function findAuthoredRow(root: string, name: string): AuthoredSkill | null {
@@ -302,7 +341,7 @@ function findAuthoredRow(root: string, name: string): AuthoredSkill | null {
     rec = row ? rowToAuthored(row.data) : null;
   } catch (error) { failSkillAuthorsStore(root, "read", error); }
   finally { db.close(); }
-  if (rec) { assertAuthoredSkillName(rec); }
+  if (rec) { assertAuthoredSkillName(rec); assertAuthoredSkillSource(rec); }
   return rec;
 }
 function upsertAuthoredRow(root: string, rec: AuthoredSkill): void {
