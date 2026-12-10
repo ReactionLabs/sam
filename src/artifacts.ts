@@ -178,7 +178,7 @@ function isLedgered(error: unknown): boolean {
     && (error as { artifactLedgered?: boolean }).artifactLedgered === true;
 }
 
-const ARTIFACT_STORE_VALIDATION = [/^Artifact id is not a valid artifact id$/, /^Artifact profile is not a valid artifact profile$/, /^Artifact title is not a valid artifact title$/];
+const ARTIFACT_STORE_VALIDATION = [/^Artifact id is not a valid artifact id$/, /^Artifact profile is not a valid artifact profile$/, /^Artifact title is not a valid artifact title$/, /^Artifact version is not a valid artifact version$/];
 
 function isArtifactValidation(error: unknown): boolean {
   return error instanceof Error && ARTIFACT_STORE_VALIDATION.some(re => re.test(error.message));
@@ -526,6 +526,51 @@ export function assertArtifactTitle(artifact: Pick<Artifact, "title">): void {
   if (typeof title !== "string" || title !== title.trim() || title.length < 1 || title.length > ARTIFACT_TITLE_MAX_CHARS) throw new Error("Artifact title is not a valid artifact title");
 }
 
+// Version shape grading (gap found 2026-12-10, hourly
+// run 07:04 EST): rowToArtifact cast each stored row's
+// current_version straight to number, so a stored
+// version rode the fold ungraded while version IS the
+// artifact's revision counter - the reading shell and
+// the dashboard name it, the registry gates describe
+// artifacts by it, updateArtifact computes the next
+// version as the stored version + 1, and the lifecycle
+// ledger summaries stamp it. Proven against the built
+// dist beside one clean record: records stored with
+// head current_version and their version row both
+// re-keyed to 0, -1, 1.5, "x", or 1e20 (the hand-edit
+// shape - the current-version JOIN matches only when
+// both copies move together) all read back raw through
+// listArtifacts() and getArtifact() unnamed; version
+// rows re-keyed alone to 0, -2, 2.5, or "x" read back
+// raw through listArtifactVersions(); updateArtifact
+// against the version-0 record succeeded and bumped it
+// to 1; and getArtifactVersion returned version 1
+// cleanly for a record whose head current_version was
+// 0. The readers now grade every version through
+// assertArtifactVersion: rowToArtifact (listArtifacts,
+// getArtifact, and updateArtifact's prior read),
+// getArtifactVersion's own fold (the returned version
+// and the head's current_version beside its id and
+// profile), and listArtifactVersions' row fold. A
+// stored version that is not a safe integer >= 1 dies
+// on this named plain Error (the shape only, never the
+// value), and the grade rides this store's validation
+// exemption (ARTIFACT_STORE_VALIDATION above): a shape
+// failure is not a store failure and ledgers no
+// artifact-failed line. createArtifact and
+// updateArtifact, the only writers, stamp version 1 and
+// current.version + 1 to both stored copies (the head's
+// current_version and the version row's version), so
+// the writers' only stored shape is a safe integer
+// >= 1; the grade mirrors the writers exactly (the
+// authored-skill version precedent). The stored kind
+// stays permissive by its recorded design and is not
+// graded in this series.
+export function assertArtifactVersion(artifact: Pick<Artifact, "version">): void {
+  const version = (artifact as { version?: unknown }).version;
+  if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1) throw new Error("Artifact version is not a valid artifact version");
+}
+
 function rowToArtifact(row: ArtifactRow): Artifact {
   const artifact: Artifact = {
     id: row.id,
@@ -541,6 +586,7 @@ function rowToArtifact(row: ArtifactRow): Artifact {
   assertArtifactId(artifact);
   assertArtifactProfile(artifact);
   assertArtifactTitle(artifact);
+  assertArtifactVersion(artifact);
   return artifact;
 }
 
@@ -1076,6 +1122,8 @@ export function getArtifactVersion(root: string, id: string, version: number, pr
     assertArtifactId(artifact);
     assertArtifactProfile(artifact);
     assertArtifactTitle(artifact);
+    assertArtifactVersion(artifact);
+    assertArtifactVersion({ version: head.current_version });
     return artifact;
   } catch (error) {
     failArtifact(root, profile ?? "sam", "read", error);
@@ -1096,6 +1144,7 @@ export function listArtifactVersions(root: string, id: string, profile?: string)
     const rows = db.prepare("SELECT version, title, content, created_at, created_by_json FROM artifact_versions WHERE artifact_id = ? ORDER BY version").all(id) as Array<{ version: number; title: string; content: string; created_at: string; created_by_json: string }>;
     return rows.map(r => {
       assertArtifactTitle({ title: r.title });
+      assertArtifactVersion({ version: r.version });
       return {
         version: r.version, title: r.title, createdAt: r.created_at,
         createdBy: parseProvenance(r.created_by_json, head.profile),
