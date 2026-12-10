@@ -1,4 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import { timingSafeEqual } from "node:crypto";
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
@@ -341,6 +343,29 @@ export class TelegramApi {
   const result=await this.call("sendMessage",{chat_id:chatId,text});
   if(!result||typeof result!=="object"||Array.isArray(result))throw Error("Telegram returned an invalid response");
  }
+ // Webhook registration (2026-12-10, selfwork-6801702d): the
+ // push delivery shape. setWebhook makes Telegram POST each
+ // update to the bridge's own HTTPS endpoint and disables
+ // getUpdates polling for the bot while it is set - the two
+ // shapes are mutually exclusive at Telegram, so a bridge in
+ // webhook mode must never poll (a getUpdates call against a
+ // webhook-configured bot fails with HTTP 409). Telegram
+ // answers a plain boolean true; anything else is the standing
+ // invalid-response error, never a registered webhook read
+ // off a misshapen payload.
+ async setWebhook(url:string,secretToken:string):Promise<void>{
+  const result=await this.call("setWebhook",{url,secret_token:secretToken,allowed_updates:["message"]});
+  if(result!==true)throw Error("Telegram returned an invalid response");
+ }
+ async deleteWebhook():Promise<void>{
+  const result=await this.call("deleteWebhook",{});
+  if(result!==true)throw Error("Telegram returned an invalid response");
+ }
+ async getWebhookInfo():Promise<{url?:unknown;pending_update_count?:unknown}>{
+  const result=await this.call("getWebhookInfo",{});
+  if(!result||typeof result!=="object"||Array.isArray(result))throw Error("Telegram returned an invalid response");
+  return result as {url?:unknown;pending_update_count?:unknown};
+ }
 }
 // SAM dashboard client for the bridge. The dashboard token rotates on every
 // dashboard restart, so the bridge discovers it through a provider: an explicit
@@ -664,5 +689,125 @@ export async function runTelegramBridge(opts:{root:string;channel:Channel;sam:Sa
    }
    saveBridgeState(opts.root,state);
   }
+ }
+}
+// The webhook delivery shape (2026-12-10, selfwork-6801702d,
+// Dip's push-on-change doctrine applied to this bridge): the
+// long poll above is the ledger's largest failure class (428
+// coalesced bridge-poll-failed bursts: ECONNRESET, EPIPE,
+// connect timeouts, DNS failures, HTTP 502s - the box's
+// outbound path to Telegram resets the poll's long-lived
+// fetch often enough that bursts kept accruing for a month,
+// and each burst is a window where the owner's messages wait
+// unseen). A webhook removes the poll entirely: Telegram
+// initiates a short HTTPS POST per update to an endpoint the
+// bridge itself serves on loopback, published through the
+// box's existing public HTTPS door (Tailscale Funnel). There
+// is no long-lived outbound fetch left to reset, so the class
+// has no seam to recur on; the poll code and its ledger stay
+// exactly as they are for the rollback shape, and the win is
+// countable the same way - zero NEW bridge-poll-failed lines
+// once this shape is live.
+//
+// Door discipline, the same as every other SAM door: the
+// endpoint is an inbound surface and fails closed. Telegram
+// sends the secret token chosen at setWebhook time in the
+// X-Telegram-Bot-Api-Secret-Token header of every genuine
+// delivery; the intake grades that header against the bridge's
+// own secret (timing-safe compare) BEFORE the body is parsed
+// or any state moves, and a missing, wrong, or multi-valued
+// header is a 401 with nothing accepted, nothing processed,
+// nothing ledgered into the chat path. The secret lives only
+// in the box env (SAM_TELEGRAM_WEBHOOK_SECRET), never in the
+// repo, never in a log line. A correctly headed body must
+// still grade as exactly one valid update under the same
+// validTelegramUpdate the poll door grades with, else 400.
+// Accepted updates answer 200 immediately and process in
+// arrival order through one chain, so a long SAM turn never
+// holds Telegram's delivery open (a held-open delivery is
+// what Telegram retries, and a retry would double the turn);
+// processing keeps the poll loop's exact discipline - one bad
+// update ledgers a bridge-failed line and never kills the
+// bridge, and the state saves after each update.
+export type WebhookIntake =
+ | { accepted:true; update:TelegramUpdate }
+ | { accepted:false; status:401|400 };
+export function webhookSecretAccepted(secretToken:string,secretHeader:string|string[]|undefined):boolean{
+ if(typeof secretHeader!=="string"||!secretHeader)return false;
+ const given=Buffer.from(secretHeader);const expected=Buffer.from(secretToken);
+ return given.length===expected.length&&timingSafeEqual(given,expected);
+}
+export function webhookIntake(secretToken:string,secretHeader:string|string[]|undefined,bodyText:string):WebhookIntake{
+ if(!webhookSecretAccepted(secretToken,secretHeader))return {accepted:false,status:401};
+ let parsed:unknown;
+ try{parsed=JSON.parse(bodyText);}catch{return {accepted:false,status:400};}
+ if(!parsed||typeof parsed!=="object"||Array.isArray(parsed))return {accepted:false,status:400};
+ if(!validTelegramUpdate(parsed as Record<string,unknown>))return {accepted:false,status:400};
+ return {accepted:true,update:parsed as TelegramUpdate};
+}
+export interface TelegramWebhookServer { port:number; close:()=>Promise<void>; }
+export function startTelegramWebhookServer(opts:{root:string;channel:Channel;sam:SamClient;send:(chatId:number,text:string)=>Promise<void>;secretToken:string;port?:number;host?:string}):Promise<TelegramWebhookServer>{
+ const state=loadBridgeState(opts.root);
+ let chain:Promise<void>=Promise.resolve();
+ const processUpdate=(update:TelegramUpdate):Promise<void>=>{
+  chain=chain.then(async()=>{
+   try{await handleTelegramUpdate({channel:opts.channel,sam:opts.sam,send:opts.send,state,root:opts.root},update);}catch(error){/* one bad update never kills the bridge - and it is ledgered, never silent */
+    try{recordBridgeFailure(opts.root,opts.channel,update.update_id,error);}catch{/* the ledger never breaks the bridge */}
+   }
+   saveBridgeState(opts.root,state);
+  });
+  return chain;
+ };
+ const server:Server=createServer((req,res)=>{
+  // The secret header grades before anything else, on every
+  // hit of any method: an unauthenticated probe learns only
+  // that the door is shut (401), never a method or shape hint.
+  if(!webhookSecretAccepted(opts.secretToken,req.headers["x-telegram-bot-api-secret-token"])){res.writeHead(401);res.end();req.resume();return;}
+  const chunks:Buffer[]=[];let size=0;let refused=false;
+  req.on("data",(chunk:Buffer)=>{
+   if(refused)return;
+   size+=chunk.length;
+   if(size>1024*1024){refused=true;res.writeHead(413);res.end();req.destroy();return;}
+   chunks.push(chunk);
+  });
+  req.on("end",()=>{
+   if(refused)return;
+   if(req.method!=="POST"){res.writeHead(405);res.end();return;}
+   const verdict=webhookIntake(opts.secretToken,req.headers["x-telegram-bot-api-secret-token"],Buffer.concat(chunks).toString("utf8"));
+   if(!verdict.accepted){res.writeHead(verdict.status);res.end();return;}
+   res.writeHead(200);res.end();
+   void processUpdate(verdict.update);
+  });
+  req.on("error",()=>{/* a dead sender never breaks the bridge */});
+ });
+ const host=opts.host??"127.0.0.1";
+ const port=opts.port??4322;
+ return new Promise((resolveServer,reject)=>{
+  server.once("error",reject);
+  server.listen(port,host,()=>{
+   const address=server.address();
+   const boundPort=address&&typeof address==="object"?address.port:port;
+   resolveServer({port:boundPort,close:()=>new Promise<void>((done)=>{server.close(()=>done());})});
+  });
+ });
+}
+// Webhook bridge runner: register the webhook with Telegram
+// FIRST (a failed registration starts no listener, so the box
+// never serves a door Telegram cannot use), then serve until
+// stopped. Stopping the bridge does NOT delete the webhook:
+// the delivery shape is a deliberate operator setting, and
+// rollback to polling is one deliberate act - deleteWebhook
+// plus removing the webhook env - never a side effect of a
+// restart, so a crash-restart cycle can never strand the bot
+// with a webhook pointing at a polling bridge (the 409 shape)
+// or silently flip delivery shapes.
+export async function runTelegramWebhookBridge(opts:{root:string;channel:Channel;sam:SamClient;api:TelegramApi;secretToken:string;webhookUrl:string;port?:number;sleep?:(ms:number)=>Promise<void>;stop?:()=>boolean}):Promise<void>{
+ await opts.api.setWebhook(opts.webhookUrl,opts.secretToken);
+ const server=await startTelegramWebhookServer({root:opts.root,channel:opts.channel,sam:opts.sam,send:(id,text)=>opts.api.sendMessage(id,text),secretToken:opts.secretToken,port:opts.port});
+ const sleep=opts.sleep??((ms:number)=>new Promise<void>(r=>setTimeout(r,ms)));
+ try{
+  while(!opts.stop?.())await sleep(250);
+ }finally{
+  await server.close();
  }
 }
