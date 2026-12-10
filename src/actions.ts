@@ -398,6 +398,46 @@ export function assertActionDetail(proposal: Pick<ActionProposal, "detail">): vo
 export function assertActionCreatedAt(proposal: Pick<ActionProposal, "createdAt">): void {
   if (typeof proposal.createdAt !== "string" || !Number.isFinite(Date.parse(proposal.createdAt))) throw Error("Action createdAt is not a valid timestamp");
 }
+// DecidedAt shape grading (gap found 2026-12-10, hourly
+// run 18:04 EST): rowToProposal passed each stored
+// row's decided_at straight through (?? null only), so
+// a stored decidedAt rode the fold ungraded while
+// decidedAt IS the proposal's decision stamp - null
+// while a card is pending, stamped at decision, and
+// every consumer that Date.parses it downstream
+// inherits whatever string the store holds. Proven
+// against the built dist beside one clean proposal:
+// proposals stored with decided_at "", "not-a-date",
+// "2026-13-45T99:99:99Z", "yesterday", or 42 (SQLite
+// TEXT affinity stores "42.0") all read back raw
+// through listActions unnamed; the column is nullable,
+// so a null is legitimate shape here, unlike
+// createdAt. The fold now grades every row through
+// assertActionDecidedAt: a stored decidedAt that is
+// neither null nor a string Date.parse reads to a
+// finite number (proposeAction stamps decidedAt null;
+// applyDecision, the ONE decision seam, stamps new
+// Date().toISOString() and reverts to null only on
+// the skill-scan hold; updateAction writes only a
+// folded proposal's decidedAt; the legacy migration
+// passes a.decidedAt ?? null through uncoerced, which
+// is exactly how a pre-grade record can hold a
+// non-string or misshapen stamp) dies on this named
+// plain Error (the shape only, never the value - a
+// proposal's stamp never enters an error), and the
+// grade rides this store's own validation exemption
+// (ACTION_STORE_VALIDATION below): a shape failure is
+// not a store failure and ledgers no
+// action-store-failed line. Per-record isolation is
+// impossible by the fold's own logic, exactly as the
+// status, id, actor, kind, title, detail, and
+// createdAt grades above record. This is the actions
+// registry grading series' eighth field, after
+// status, id, actor, kind, title, detail, and
+// createdAt.
+export function assertActionDecidedAt(proposal: Pick<ActionProposal, "decidedAt">): void {
+  if (proposal.decidedAt !== null && (typeof proposal.decidedAt !== "string" || !Number.isFinite(Date.parse(proposal.decidedAt)))) throw Error("Action decidedAt is not a valid timestamp");
+}
 function rowToProposal(row: ActionRow): ActionProposal {
   const proposal: ActionProposal = { id: row.id, actor: row.actor, kind: row.kind as ActionKind, title: row.title, detail: row.detail, status: row.status as ActionStatus, createdAt: row.created_at, decidedAt: row.decided_at ?? null, result: row.result ?? null, chatId: row.chat_id ?? null, supersedes: row.supersedes ?? null, risk: (row.risk ?? null) as ProposalRisk | null, decidedBy: row.decided_by ?? null };
   assertActionId(proposal);
@@ -406,6 +446,7 @@ function rowToProposal(row: ActionRow): ActionProposal {
   assertActionTitle(proposal);
   assertActionDetail(proposal);
   assertActionCreatedAt(proposal);
+  assertActionDecidedAt(proposal);
   assertActionStatus(proposal);
   return proposal;
 }
@@ -509,7 +550,7 @@ export function isActionStoreLedgered(error: unknown): boolean {
     && (error as { actionStoreLedgered?: boolean }).actionStoreLedgered === true;
 }
 
-const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/, /^Action title is not a valid action title$/, /^Action detail is not a valid action detail$/, /^Action createdAt is not a valid timestamp$/];
+const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/, /^Action title is not a valid action title$/, /^Action detail is not a valid action detail$/, /^Action createdAt is not a valid timestamp$/, /^Action decidedAt is not a valid timestamp$/];
 
 function isActionStoreValidation(error: unknown): boolean {
   return error instanceof Error && ACTION_STORE_VALIDATION.some(re => re.test(error.message));
