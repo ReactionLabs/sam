@@ -233,10 +233,59 @@ export function assertActionId(proposal: Pick<ActionProposal, "id">): void {
 export function assertActionActor(proposal: Pick<ActionProposal, "actor">): void {
   if (typeof proposal.actor !== "string" || !/^[a-z][a-z0-9._-]{0,63}$/.test(proposal.actor)) throw Error("Action actor is not a valid action actor");
 }
+// Kind shape grading (gap found 2026-12-10, hourly
+// run 14:04 EST): rowToProposal cast each stored
+// row's kind straight to ActionKind, so a stored
+// kind rode the fold ungraded while kind IS the
+// proposal's executor routing - execute() dispatches
+// on it through its if-chain, and a kind matching no
+// branch falls through to the registry skill install
+// at the bottom, so an unknown stored kind would be
+// executed AS a skill install; the gate scorecard's
+// "Pending by kind" fold prints the stored kind as
+// free text beside its own claim that kinds are a
+// fixed in-code enum, and settleAutoApprovals asks
+// the approval policy about the stored kind. Proven
+// against the built dist beside one clean proposal:
+// proposals stored with kind "", "NOTE", "Note",
+// " note", "note ", "bogus", "git_push",
+// "skill author", or 42 (SQLite TEXT affinity stores
+// "42.0") all read back raw through listActions
+// unnamed. The fold now grades every row through
+// assertActionKind: a stored kind that is not
+// exactly one of the twelve KINDS (proposeAction,
+// the only creation writer, throws actionKindBlocker
+// for any kind outside that exact vocabulary;
+// updateAction writes only a folded proposal's kind;
+// the legacy migration defaults a MISSING kind to
+// "note" but passes a present one through raw, which
+// is exactly how a pre-grade record can hold an
+// unknown kind) dies on this named plain Error (the
+// shape only, never the value - a proposal's kind
+// never enters an error), and the grade rides this
+// store's own validation exemption
+// (ACTION_STORE_VALIDATION below): a shape failure
+// is not a store failure and ledgers no
+// action-store-failed line. The permissive note in
+// actionKindBlocker's doc covers the scorecard
+// bucket parsers and classifyProposal (ledger-text
+// folds that fold an unknown kind to "other" or
+// classify it consequential and never refuse a
+// person); it does not cover this registry fold,
+// which no writer can legitimately fill with an
+// off-vocabulary value. Per-record isolation is
+// impossible by the fold's own logic, exactly as
+// the status, id, and actor grades above record.
+// This is the actions registry grading series'
+// fourth field, after status, id, and actor.
+export function assertActionKind(proposal: Pick<ActionProposal, "kind">): void {
+  if (typeof proposal.kind !== "string" || !(KINDS as string[]).includes(proposal.kind)) throw Error("Action kind is not a valid action kind");
+}
 function rowToProposal(row: ActionRow): ActionProposal {
   const proposal: ActionProposal = { id: row.id, actor: row.actor, kind: row.kind as ActionKind, title: row.title, detail: row.detail, status: row.status as ActionStatus, createdAt: row.created_at, decidedAt: row.decided_at ?? null, result: row.result ?? null, chatId: row.chat_id ?? null, supersedes: row.supersedes ?? null, risk: (row.risk ?? null) as ProposalRisk | null, decidedBy: row.decided_by ?? null };
   assertActionId(proposal);
   assertActionActor(proposal);
+  assertActionKind(proposal);
   assertActionStatus(proposal);
   return proposal;
 }
@@ -340,7 +389,7 @@ export function isActionStoreLedgered(error: unknown): boolean {
     && (error as { actionStoreLedgered?: boolean }).actionStoreLedgered === true;
 }
 
-const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/];
+const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/];
 
 function isActionStoreValidation(error: unknown): boolean {
   return error instanceof Error && ACTION_STORE_VALIDATION.some(re => re.test(error.message));
