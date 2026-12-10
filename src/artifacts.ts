@@ -178,7 +178,7 @@ function isLedgered(error: unknown): boolean {
     && (error as { artifactLedgered?: boolean }).artifactLedgered === true;
 }
 
-const ARTIFACT_STORE_VALIDATION = [/^Artifact id is not a valid artifact id$/];
+const ARTIFACT_STORE_VALIDATION = [/^Artifact id is not a valid artifact id$/, /^Artifact profile is not a valid artifact profile$/];
 
 function isArtifactValidation(error: unknown): boolean {
   return error instanceof Error && ARTIFACT_STORE_VALIDATION.some(re => re.test(error.message));
@@ -441,6 +441,49 @@ export function assertArtifactId(artifact: Artifact): void {
   if (typeof id !== "string" || id !== id.trim() || id.length < 1) throw new Error("Artifact id is not a valid artifact id");
 }
 
+// Profile shape grading (gap found 2026-12-10, hourly
+// run 05:04 EST): rowToArtifact cast each stored row's
+// profile straight to string, so a stored profile rode
+// the fold ungraded while profile IS the artifact's
+// owner - listArtifacts filters and groups by it,
+// getArtifact and the versions doors scope by it,
+// updateArtifact's ownership check compares against it,
+// the dashboard status counts and the reading shell name
+// it, and parseProvenance falls back to it for a torn
+// provenance. Proven against the built dist beside one
+// clean record: records stored with profile "", " ",
+// "SAM", "Sam", "1abc", "-abc", "a b", " padded",
+// "padded ", or a 65-character name all read back raw
+// through listArtifacts() (unfiltered), getArtifact(),
+// and getArtifactVersion() unnamed. The readers now
+// grade every head record through assertArtifactProfile:
+// rowToArtifact (listArtifacts, getArtifact, and
+// updateArtifact's prior read), getArtifactVersion's own
+// head fold, and listArtifactVersions' head read (whose
+// provenance fallback rides the head profile). A stored
+// profile that is not a string equal to "sam" or
+// matching ARTIFACT_PROFILE_PATTERN dies on this named
+// plain Error (the shape only, never the value - an
+// artifact's profile never enters an error from this
+// grade), and the grade rides this store's validation
+// exemption (ARTIFACT_STORE_VALIDATION above): a shape
+// failure is not a store failure and ledgers no
+// artifact-failed line. createArtifact and
+// updateArtifact, the only writers, both pass the
+// profile through validateProfile, so the writers' only
+// stored shape is "sam" or the pattern; the grade
+// mirrors validateProfile exactly. The grade is SHAPE
+// only, never registry membership: the recorded
+// permissive design stands, so a profile removed after
+// an artifact names it leaves the record readable under
+// its stored, well-shaped profile. The stored kind stays
+// permissive by its recorded design and is not graded
+// in this series.
+export function assertArtifactProfile(artifact: Pick<Artifact, "profile">): void {
+  const profile = (artifact as { profile?: unknown }).profile;
+  if (typeof profile !== "string" || (profile !== "sam" && !ARTIFACT_PROFILE_PATTERN.test(profile))) throw new Error("Artifact profile is not a valid artifact profile");
+}
+
 function rowToArtifact(row: ArtifactRow): Artifact {
   const artifact: Artifact = {
     id: row.id,
@@ -454,6 +497,7 @@ function rowToArtifact(row: ArtifactRow): Artifact {
     content: row.content,
   };
   assertArtifactId(artifact);
+  assertArtifactProfile(artifact);
   return artifact;
 }
 
@@ -987,6 +1031,7 @@ export function getArtifactVersion(root: string, id: string, version: number, pr
       createdBy: parseProvenance(v.created_by_json, head.profile), content: v.content,
     };
     assertArtifactId(artifact);
+    assertArtifactProfile(artifact);
     return artifact;
   } catch (error) {
     failArtifact(root, profile ?? "sam", "read", error);
@@ -1003,6 +1048,7 @@ export function listArtifactVersions(root: string, id: string, profile?: string)
     const head = db.prepare("SELECT profile FROM artifacts WHERE id = ?").get(id) as { profile: string } | undefined;
     if (!head) return [];
     if (profile !== undefined && head.profile !== profile) return [];
+    assertArtifactProfile({ profile: head.profile });
     const rows = db.prepare("SELECT version, title, content, created_at, created_by_json FROM artifact_versions WHERE artifact_id = ? ORDER BY version").all(id) as Array<{ version: number; title: string; content: string; created_at: string; created_by_json: string }>;
     return rows.map(r => ({
       version: r.version, title: r.title, createdAt: r.created_at,
