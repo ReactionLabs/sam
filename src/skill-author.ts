@@ -411,6 +411,52 @@ export function assertAuthoredSkillActor(rec: AuthoredSkill): void {
 export function assertAuthoredSkillVersion(rec: AuthoredSkill): void {
   if (typeof rec.version !== "number" || !Number.isSafeInteger(rec.version) || rec.version < 1) throw new Error("Authored skill version is not a valid version");
 }
+// CreatedAt shape grading (gap found 2026-12-10, hourly
+// run 02:04 EST): the skill authors registry grading
+// series' fifth field. rowToAuthored graded the stored
+// name, source, actor, and version, so createdAt rode
+// the fold ungraded while createdAt IS the authored
+// record's creation stamp: authoredSkills serves the
+// whole record to the dashboard status payload and the
+// CLI skills authored view, and findAuthoredRow serves
+// the record to updateAuthoredSkill and
+// writeAuthoredSkill's prior lookup, whose patch path
+// spreads the prior record, createdAt included, into the
+// next version, so a misshapen stamp serves as a false
+// creation time for a skill SAM trusts as its own work
+// and is carried forward by every patch. Proven against
+// the built dist on scratch beside one clean record:
+// records stored with createdAt 42, "", "not-a-date",
+// null, true, {}, [], 123.5, or "2026-13-45T99:99:99Z"
+// all read back raw through authoredSkills() unnamed, a
+// record stored with createdAt absent read back with
+// the field silently missing, and updateAuthoredSkill
+// against the absent-stamp record succeeded with no
+// grade. The writers store the shape by construction
+// (writeAuthoredSkill, the only creation writer, stores
+// createdAt: now where now is new Date().toISOString();
+// its patch path spreads the prior record so the stamp
+// is preserved verbatim; the legacy migration imports a
+// record as stored keyed only by a non-empty string
+// name; updateAuthoredSkill spreads the stored record
+// and no caller patches createdAt); the readers
+// (authoredSkills and findAuthoredRow - rowToAuthored's
+// only consumers) now grade every returned record
+// through this seam beside assertAuthoredSkillName,
+// assertAuthoredSkillSource, assertAuthoredSkillActor,
+// and assertAuthoredSkillVersion: a stored createdAt
+// that is not a string Date.parse accepts (the writers'
+// only shape; the drafts / bindings / background
+// createdAt precedent) dies on this named plain Error
+// (the shape only, never the value), with the grade
+// running after both doors' store-touch try closes so a
+// shape failure ledgers no skill-authors-store-failed
+// line of its own. rowToAuthored keeps its torn-JSON
+// contract (an unparseable row still reads as no
+// record; only a parsed record is graded).
+export function assertAuthoredSkillCreatedAt(rec: AuthoredSkill): void {
+  if (typeof rec.createdAt !== "string" || !Number.isFinite(Date.parse(rec.createdAt))) throw new Error("Authored skill createdAt is not a valid timestamp");
+}
 function authorsStoreExists(root: string): boolean {
   return existsSync(authorsDbFile(root)) || existsSync(authorsFile(root));
 }
@@ -423,7 +469,7 @@ export function authoredSkills(root: string): AuthoredSkill[] {
     for (const row of rows) { const rec = rowToAuthored(row.data); if (rec) items.push(rec); }
   } catch (error) { failSkillAuthorsStore(root, "read", error); }
   finally { db.close(); }
-  for (const rec of items) { assertAuthoredSkillName(rec); assertAuthoredSkillSource(rec); assertAuthoredSkillActor(rec); assertAuthoredSkillVersion(rec); }
+  for (const rec of items) { assertAuthoredSkillName(rec); assertAuthoredSkillSource(rec); assertAuthoredSkillActor(rec); assertAuthoredSkillVersion(rec); assertAuthoredSkillCreatedAt(rec); }
   return items;
 }
 function findAuthoredRow(root: string, name: string): AuthoredSkill | null {
@@ -435,7 +481,7 @@ function findAuthoredRow(root: string, name: string): AuthoredSkill | null {
     rec = row ? rowToAuthored(row.data) : null;
   } catch (error) { failSkillAuthorsStore(root, "read", error); }
   finally { db.close(); }
-  if (rec) { assertAuthoredSkillName(rec); assertAuthoredSkillSource(rec); assertAuthoredSkillActor(rec); assertAuthoredSkillVersion(rec); }
+  if (rec) { assertAuthoredSkillName(rec); assertAuthoredSkillSource(rec); assertAuthoredSkillActor(rec); assertAuthoredSkillVersion(rec); assertAuthoredSkillCreatedAt(rec); }
   return rec;
 }
 function upsertAuthoredRow(root: string, rec: AuthoredSkill): void {
