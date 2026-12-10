@@ -318,12 +318,55 @@ export function assertActionKind(proposal: Pick<ActionProposal, "kind">): void {
 export function assertActionTitle(proposal: Pick<ActionProposal, "title">): void {
   if (typeof proposal.title !== "string" || proposal.title.length === 0 || proposal.title.length > 200 || proposal.title.trim() !== proposal.title) throw Error("Action title is not a valid action title");
 }
+// Detail shape grading (gap found 2026-12-10, hourly
+// run 16:04 EST): rowToProposal passed each stored
+// row's detail straight through, so a stored detail
+// rode the fold ungraded while detail IS the
+// proposal's substance - the executors dispatch on
+// it (heartbeat / law / say / draft / skill details
+// are parsed and acted on at execution time), the
+// never-list scans title + detail at decision time,
+// and the gate surfaces print it as the card's body.
+// Proven against the built dist beside one clean
+// proposal: proposals stored with detail "", " ",
+// " padded", "padded ", or a 4,001-character detail
+// all read back raw through listActions unnamed. The
+// fold now grades every row through
+// assertActionDetail: a stored detail that is not a
+// string that is its own trim and 1 to 4,000
+// characters (proposeAction, the only creation
+// writer, trims the detail and refuses an empty
+// detail or one over 4,000 chars; updateAction
+// writes only a folded proposal's detail; the legacy
+// migration coerces with String(a.detail ?? ""),
+// which is exactly how a pre-grade record can hold
+// an empty, untrimmed, or over-long detail) dies on
+// this named plain Error (the shape only, never the
+// value - a proposal's detail is the owner's gated
+// words and never enters an error), and the grade
+// rides this store's own validation exemption
+// (ACTION_STORE_VALIDATION below): a shape failure
+// is not a store failure and ledgers no
+// action-store-failed line. The per-kind detail
+// validators (validateHeartbeatDetail and kin) run
+// at proposal and execution time on details that
+// already carry this base shape; they are a second,
+// kind-specific seam and do not cover the fold.
+// Per-record isolation is impossible by the fold's
+// own logic, exactly as the status, id, actor, kind,
+// and title grades above record. This is the actions
+// registry grading series' sixth field, after status,
+// id, actor, kind, and title.
+export function assertActionDetail(proposal: Pick<ActionProposal, "detail">): void {
+  if (typeof proposal.detail !== "string" || proposal.detail.length === 0 || proposal.detail.length > 4000 || proposal.detail.trim() !== proposal.detail) throw Error("Action detail is not a valid action detail");
+}
 function rowToProposal(row: ActionRow): ActionProposal {
   const proposal: ActionProposal = { id: row.id, actor: row.actor, kind: row.kind as ActionKind, title: row.title, detail: row.detail, status: row.status as ActionStatus, createdAt: row.created_at, decidedAt: row.decided_at ?? null, result: row.result ?? null, chatId: row.chat_id ?? null, supersedes: row.supersedes ?? null, risk: (row.risk ?? null) as ProposalRisk | null, decidedBy: row.decided_by ?? null };
   assertActionId(proposal);
   assertActionActor(proposal);
   assertActionKind(proposal);
   assertActionTitle(proposal);
+  assertActionDetail(proposal);
   assertActionStatus(proposal);
   return proposal;
 }
@@ -427,7 +470,7 @@ export function isActionStoreLedgered(error: unknown): boolean {
     && (error as { actionStoreLedgered?: boolean }).actionStoreLedgered === true;
 }
 
-const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/, /^Action title is not a valid action title$/];
+const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/, /^Action title is not a valid action title$/, /^Action detail is not a valid action detail$/];
 
 function isActionStoreValidation(error: unknown): boolean {
   return error instanceof Error && ACTION_STORE_VALIDATION.some(re => re.test(error.message));
