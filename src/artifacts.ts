@@ -178,7 +178,7 @@ function isLedgered(error: unknown): boolean {
     && (error as { artifactLedgered?: boolean }).artifactLedgered === true;
 }
 
-const ARTIFACT_STORE_VALIDATION = [/^Artifact id is not a valid artifact id$/, /^Artifact profile is not a valid artifact profile$/, /^Artifact title is not a valid artifact title$/, /^Artifact version is not a valid artifact version$/];
+const ARTIFACT_STORE_VALIDATION = [/^Artifact id is not a valid artifact id$/, /^Artifact profile is not a valid artifact profile$/, /^Artifact title is not a valid artifact title$/, /^Artifact version is not a valid artifact version$/, /^Artifact createdAt is not a valid timestamp$/];
 
 function isArtifactValidation(error: unknown): boolean {
   return error instanceof Error && ARTIFACT_STORE_VALIDATION.some(re => re.test(error.message));
@@ -571,6 +571,52 @@ export function assertArtifactVersion(artifact: Pick<Artifact, "version">): void
   if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1) throw new Error("Artifact version is not a valid artifact version");
 }
 
+// CreatedAt shape grading (gap found 2026-12-10, hourly
+// run 08:04 EST): rowToArtifact cast each stored row's
+// created_at straight to string, so a stored createdAt
+// rode the fold ungraded while createdAt IS the
+// artifact's creation stamp - the dashboard library and
+// the registry gates order and describe artifacts by
+// it, the reading shell names when a deliverable was
+// made, updateArtifact carries the stored head
+// createdAt forward unchanged into every later
+// version's record, and listArtifactVersions stamps
+// each version's own creation from its row's
+// created_at. Proven against the built dist beside one
+// clean record: records stored with head created_at "",
+// " ", "not-a-date", or "2026-13-40T99:99:99.999Z" all
+// read back raw through listArtifacts() and
+// getArtifact() unnamed; updateArtifact against the
+// empty-createdAt record succeeded and carried the
+// poisoned "" forward; separately, version rows stored
+// with created_at "not-a-date" read back raw through
+// listArtifactVersions() while the head read stayed
+// clean. The readers now grade every createdAt through
+// assertArtifactCreatedAt: rowToArtifact (listArtifacts,
+// getArtifact, and updateArtifact's prior read),
+// getArtifactVersion's own fold (whose createdAt is
+// the head's), and listArtifactVersions' row fold
+// (whose createdAt is the version row's). A stored
+// createdAt that is not a string with a finite
+// Date.parse dies on this named plain Error (the shape
+// only, never the value), and the grade rides this
+// store's validation exemption (ARTIFACT_STORE_VALIDATION
+// above): a shape failure is not a store failure and
+// ledgers no artifact-failed line. createArtifact, the
+// creation writer, stamps the head's and the version
+// row's created_at from one new Date().toISOString(),
+// and updateArtifact stamps only the new version row's
+// created_at and never rewrites the head's, so the
+// writers' only stored shape is a parseable timestamp
+// string; the grade mirrors the writers exactly (the
+// bindings / drafts / background createdAt precedent).
+// The stored kind stays permissive by its recorded
+// design and is not graded in this series.
+export function assertArtifactCreatedAt(artifact: Pick<Artifact, "createdAt">): void {
+  const createdAt = (artifact as { createdAt?: unknown }).createdAt;
+  if (typeof createdAt !== "string" || !Number.isFinite(Date.parse(createdAt))) throw new Error("Artifact createdAt is not a valid timestamp");
+}
+
 function rowToArtifact(row: ArtifactRow): Artifact {
   const artifact: Artifact = {
     id: row.id,
@@ -587,6 +633,7 @@ function rowToArtifact(row: ArtifactRow): Artifact {
   assertArtifactProfile(artifact);
   assertArtifactTitle(artifact);
   assertArtifactVersion(artifact);
+  assertArtifactCreatedAt(artifact);
   return artifact;
 }
 
@@ -1124,6 +1171,7 @@ export function getArtifactVersion(root: string, id: string, version: number, pr
     assertArtifactTitle(artifact);
     assertArtifactVersion(artifact);
     assertArtifactVersion({ version: head.current_version });
+    assertArtifactCreatedAt(artifact);
     return artifact;
   } catch (error) {
     failArtifact(root, profile ?? "sam", "read", error);
@@ -1145,6 +1193,7 @@ export function listArtifactVersions(root: string, id: string, profile?: string)
     return rows.map(r => {
       assertArtifactTitle({ title: r.title });
       assertArtifactVersion({ version: r.version });
+      assertArtifactCreatedAt({ createdAt: r.created_at });
       return {
         version: r.version, title: r.title, createdAt: r.created_at,
         createdBy: parseProvenance(r.created_by_json, head.profile),
