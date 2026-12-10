@@ -281,11 +281,49 @@ export function assertActionActor(proposal: Pick<ActionProposal, "actor">): void
 export function assertActionKind(proposal: Pick<ActionProposal, "kind">): void {
   if (typeof proposal.kind !== "string" || !(KINDS as string[]).includes(proposal.kind)) throw Error("Action kind is not a valid action kind");
 }
+// Title shape grading (gap found 2026-12-10, hourly
+// run 15:04 EST): rowToProposal passed each stored
+// row's title straight through, so a stored title
+// rode the fold ungraded while title IS the
+// proposal's face - the owner decides a card by it,
+// the proposal / approved / rejected / failed ledger
+// lines carry it ("<kind>: <title>"), the never-list
+// scans title + detail at decision time, and the
+// corrected re-proposal re-proposes under it. Proven
+// against the built dist beside one clean proposal:
+// proposals stored with title "", " ", " padded",
+// "padded ", a 201-character title, or 42 (SQLite
+// TEXT affinity stores "42.0") all read back raw
+// through listActions unnamed. The fold now grades
+// every row through assertActionTitle: a stored
+// title that is not a string that is its own trim
+// and 1 to 200 characters (proposeAction, the only
+// creation writer, trims the title and refuses an
+// empty title or one over 200 chars; updateAction
+// writes only a folded proposal's title; the legacy
+// migration coerces with String(a.title ?? ""), which
+// is exactly how a pre-grade record can hold an
+// empty, untrimmed, or over-long title) dies on this
+// named plain Error (the shape only, never the value
+// - a proposal's title is the owner's gated words
+// and never enters an error), and the grade rides
+// this store's own validation exemption
+// (ACTION_STORE_VALIDATION below): a shape failure
+// is not a store failure and ledgers no
+// action-store-failed line. Per-record isolation is
+// impossible by the fold's own logic, exactly as the
+// status, id, actor, and kind grades above record.
+// This is the actions registry grading series'
+// fifth field, after status, id, actor, and kind.
+export function assertActionTitle(proposal: Pick<ActionProposal, "title">): void {
+  if (typeof proposal.title !== "string" || proposal.title.length === 0 || proposal.title.length > 200 || proposal.title.trim() !== proposal.title) throw Error("Action title is not a valid action title");
+}
 function rowToProposal(row: ActionRow): ActionProposal {
   const proposal: ActionProposal = { id: row.id, actor: row.actor, kind: row.kind as ActionKind, title: row.title, detail: row.detail, status: row.status as ActionStatus, createdAt: row.created_at, decidedAt: row.decided_at ?? null, result: row.result ?? null, chatId: row.chat_id ?? null, supersedes: row.supersedes ?? null, risk: (row.risk ?? null) as ProposalRisk | null, decidedBy: row.decided_by ?? null };
   assertActionId(proposal);
   assertActionActor(proposal);
   assertActionKind(proposal);
+  assertActionTitle(proposal);
   assertActionStatus(proposal);
   return proposal;
 }
@@ -389,7 +427,7 @@ export function isActionStoreLedgered(error: unknown): boolean {
     && (error as { actionStoreLedgered?: boolean }).actionStoreLedgered === true;
 }
 
-const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/];
+const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/, /^Action title is not a valid action title$/];
 
 function isActionStoreValidation(error: unknown): boolean {
   return error instanceof Error && ACTION_STORE_VALIDATION.some(re => re.test(error.message));
