@@ -178,9 +178,17 @@ function isLedgered(error: unknown): boolean {
     && (error as { artifactLedgered?: boolean }).artifactLedgered === true;
 }
 
+const ARTIFACT_STORE_VALIDATION = [/^Artifact id is not a valid artifact id$/];
+
+function isArtifactValidation(error: unknown): boolean {
+  return error instanceof Error && ARTIFACT_STORE_VALIDATION.some(re => re.test(error.message));
+}
+
 function failArtifact(root: string, actor: string, phase: string, error: unknown): never {
-  if (!isLedgered(error)) recordArtifactFailure(root, actor, phase, error);
-  tagLedgered(error);
+  if (!isArtifactValidation(error)) {
+    if (!isLedgered(error)) recordArtifactFailure(root, actor, phase, error);
+    tagLedgered(error);
+  }
   throw error;
 }
 
@@ -394,8 +402,47 @@ interface ArtifactRow {
   content: string; version_created_at: string; version_created_by_json: string;
 }
 
+// Id shape grading (gap found 2026-12-10, hourly run
+// 04:04 EST): rowToArtifact cast each stored row's id
+// straight to string, so a stored id rode the fold
+// ungraded while id IS the artifact's key - artifactPath
+// builds the owner's stable dashboard path from it,
+// getArtifact and the versions doors address by it,
+// updateArtifact versions the record it names, and the
+// registry gates fold ids for their corrections. Proven
+// against the built dist beside one clean record: records
+// stored with id "", " ", " padded", or "padded " (the
+// versions row re-keyed with the head, the hand-edit
+// shape) all read back raw through listArtifacts() and
+// getArtifact() unnamed, and updateArtifact against the
+// poisoned id succeeded and bumped its version. The
+// readers now grade every head record through
+// assertArtifactId: rowToArtifact (listArtifacts,
+// getArtifact, and updateArtifact's prior read) and
+// getArtifactVersion's own head fold. A stored id that
+// is not a string that is its own trim and at least one
+// character dies on this named plain Error (the shape
+// only, never the value - an artifact's id never enters
+// an error), and the grade rides this store's validation
+// exemption (ARTIFACT_STORE_VALIDATION above): a shape
+// failure is not a store failure and ledgers no
+// artifact-failed line. createArtifact, the only
+// creation writer, stamps a randomUUID and
+// updateArtifact never changes an id, so the writers'
+// only stored shape is a usable key; the grade follows
+// the drafts / background / channels UUID-id precedent
+// (the key's usable shape, not a strict UUID ruling, so
+// a well-formed non-UUID key from a pre-grade record
+// still reads back exactly). The stored kind stays
+// permissive by its recorded design and is not graded
+// in this series.
+export function assertArtifactId(artifact: Artifact): void {
+  const id = (artifact as { id?: unknown }).id;
+  if (typeof id !== "string" || id !== id.trim() || id.length < 1) throw new Error("Artifact id is not a valid artifact id");
+}
+
 function rowToArtifact(row: ArtifactRow): Artifact {
-  return {
+  const artifact: Artifact = {
     id: row.id,
     title: row.title,
     kind: row.kind as ArtifactKind,
@@ -406,6 +453,8 @@ function rowToArtifact(row: ArtifactRow): Artifact {
     createdBy: parseProvenance(row.version_created_by_json, row.profile),
     content: row.content,
   };
+  assertArtifactId(artifact);
+  return artifact;
 }
 
 function summaryOf(artifact: Artifact): ArtifactSummary {
@@ -932,11 +981,13 @@ export function getArtifactVersion(root: string, id: string, version: number, pr
     if (profile !== undefined && head.profile !== profile) return null;
     const v = db.prepare("SELECT title, content, created_at, created_by_json FROM artifact_versions WHERE artifact_id = ? AND version = ?").get(id, version) as { title: string; content: string; created_at: string; created_by_json: string } | undefined;
     if (!v) return null;
-    return {
+    const artifact: Artifact = {
       id: head.id, title: v.title, kind: head.kind as ArtifactKind, profile: head.profile,
       version, createdAt: head.created_at, updatedAt: v.created_at,
       createdBy: parseProvenance(v.created_by_json, head.profile), content: v.content,
     };
+    assertArtifactId(artifact);
+    return artifact;
   } catch (error) {
     failArtifact(root, profile ?? "sam", "read", error);
   } finally { db?.close(); }
