@@ -154,8 +154,43 @@ interface ActionRow { id: string; actor: string; kind: string; title: string; de
 export function assertActionStatus(proposal: ActionProposal): void {
   if (proposal.status !== "pending" && proposal.status !== "done" && proposal.status !== "rejected" && proposal.status !== "failed") throw Error("Action status is not a known action status");
 }
+// Id shape grading (gap found 2026-12-10, hourly run
+// 12:04 EST): rowToProposal passed each stored row's id
+// straight through, so a stored id rode the fold
+// ungraded while id IS the proposal's key - decideAction
+// and findActionToDecide address a card by it, the
+// decision claims table keys on it, updateAction writes
+// the row it names, and the re-proposal dedup and
+// settleAutoApprovals find cards by it. Proven against
+// the built dist beside one clean proposal: proposals
+// stored with id "", " ", " padded", or "padded " all
+// read back raw through listActions unnamed. The fold
+// now grades every row through assertActionId: a stored
+// id that is not a string that is its own trim and at
+// least one character (proposeAction, the only creation
+// writer, stamps a randomUUID, and the legacy migration
+// requires a non-empty string id; the artifacts / drafts
+// / background / channels UUID-id precedent - the grade
+// is the key's usable shape, not a strict UUID ruling,
+// so a well-formed non-UUID key from a pre-grade record
+// still reads back) dies on this named plain Error (the
+// shape only, never the value - a proposal's id never
+// enters an error), and the grade rides this store's own
+// validation exemption (ACTION_STORE_VALIDATION below):
+// a shape failure is not a store failure and ledgers no
+// action-store-failed line. Per-record isolation is
+// impossible by the fold's own logic, exactly as the
+// status grade above records. This opens the actions
+// registry grading series at its first field, after the
+// census that found no zero-assert true registry
+// remaining and named actions, status-only until now,
+// the next series.
+export function assertActionId(proposal: Pick<ActionProposal, "id">): void {
+  if (typeof proposal.id !== "string" || proposal.id.length === 0 || proposal.id.trim() !== proposal.id) throw Error("Action id is not a valid action id");
+}
 function rowToProposal(row: ActionRow): ActionProposal {
   const proposal: ActionProposal = { id: row.id, actor: row.actor, kind: row.kind as ActionKind, title: row.title, detail: row.detail, status: row.status as ActionStatus, createdAt: row.created_at, decidedAt: row.decided_at ?? null, result: row.result ?? null, chatId: row.chat_id ?? null, supersedes: row.supersedes ?? null, risk: (row.risk ?? null) as ProposalRisk | null, decidedBy: row.decided_by ?? null };
+  assertActionId(proposal);
   assertActionStatus(proposal);
   return proposal;
 }
@@ -259,7 +294,7 @@ export function isActionStoreLedgered(error: unknown): boolean {
     && (error as { actionStoreLedgered?: boolean }).actionStoreLedgered === true;
 }
 
-const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/];
+const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/];
 
 function isActionStoreValidation(error: unknown): boolean {
   return error instanceof Error && ACTION_STORE_VALIDATION.some(re => re.test(error.message));
