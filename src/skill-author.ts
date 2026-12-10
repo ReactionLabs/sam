@@ -238,28 +238,72 @@ function rowToAuthored(data: string): AuthoredSkill | null {
   try { const value: unknown = JSON.parse(data); return value && typeof value === "object" ? value as AuthoredSkill : null; }
   catch { return null; }
 }
+// Name shape grading (gap found 2026-12-09, hourly run
+// 22:04 EST): the skill authors registry grading series'
+// first field. rowToAuthored cast each stored row's JSON
+// straight to AuthoredSkill, so name rode the fold
+// ungraded while name IS the authored record's key and
+// identity: authoredSkills serves the whole record to the
+// dashboard status payload and the CLI skills authored
+// view, skillDraftIsPatch decides SAM's patch ownership
+// by it, the curator's orphan check keys on it, and
+// findAuthoredRow serves the record to
+// updateAuthoredSkill and writeAuthoredSkill's prior
+// lookup. Proven against the built dist on scratch beside
+// one clean record: records stored with name "", "Alpha",
+// " alpha", "alpha ", "a b", "-bad", "_bad", "../escape",
+// "a/b", a 101-char string, 42, null, true, {}, [], or
+// 123.5 all read back raw through authoredSkills()
+// unnamed, and a record stored with name absent read back
+// with the field silently missing. The writers grade the
+// shape by construction (writeAuthoredSkill, the only
+// creation writer, stores draft.name verbatim and
+// validateSkillDraft grades it trimmed against
+// SKILL_NAME_RE; its patch path spreads the prior record
+// so the name is preserved; the legacy migration imports
+// a record as stored keyed only by a non-empty string
+// name; updateAuthoredSkill spreads the stored record
+// with the name forced immutable); the readers
+// (authoredSkills and findAuthoredRow - rowToAuthored's
+// only consumers) now grade every returned record through
+// this seam: a stored name that is not a string matching
+// SKILL_NAME_RE (the writers' exact shape) dies on this
+// named plain Error (the shape only, never the value),
+// with the grade running after both doors' store-touch
+// try closes so a shape failure ledgers no
+// skill-authors-store-failed line of its own.
+// rowToAuthored keeps its torn-JSON contract (an
+// unparseable row still reads as no record; only a parsed
+// record is graded).
+export function assertAuthoredSkillName(rec: AuthoredSkill): void {
+  if (typeof rec.name !== "string" || !SKILL_NAME_RE.test(rec.name)) throw new Error("Authored skill name is not a valid skill name");
+}
 function authorsStoreExists(root: string): boolean {
   return existsSync(authorsDbFile(root)) || existsSync(authorsFile(root));
 }
 export function authoredSkills(root: string): AuthoredSkill[] {
   if (!authorsStoreExists(root)) return [];
   const db = openAuthorsGuarded(root, "read");
+  const items: AuthoredSkill[] = [];
   try {
     const rows = db.prepare("SELECT data FROM skill_authors ORDER BY rowid").all() as Array<{ data: string }>;
-    const items: AuthoredSkill[] = [];
     for (const row of rows) { const rec = rowToAuthored(row.data); if (rec) items.push(rec); }
-    return items;
   } catch (error) { failSkillAuthorsStore(root, "read", error); }
   finally { db.close(); }
+  for (const rec of items) { assertAuthoredSkillName(rec); }
+  return items;
 }
 function findAuthoredRow(root: string, name: string): AuthoredSkill | null {
   if (!authorsStoreExists(root)) return null;
   const db = openAuthorsGuarded(root, "read");
+  let rec: AuthoredSkill | null = null;
   try {
     const row = db.prepare("SELECT data FROM skill_authors WHERE name = ?").get(name) as { data: string } | undefined;
-    return row ? rowToAuthored(row.data) : null;
+    rec = row ? rowToAuthored(row.data) : null;
   } catch (error) { failSkillAuthorsStore(root, "read", error); }
   finally { db.close(); }
+  if (rec) { assertAuthoredSkillName(rec); }
+  return rec;
 }
 function upsertAuthoredRow(root: string, rec: AuthoredSkill): void {
   const db = openAuthorsGuarded(root, "write");
