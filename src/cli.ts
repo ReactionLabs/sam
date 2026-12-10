@@ -52,7 +52,7 @@ import { renderImageFile } from "./term-image.js";
 import { listReachChannels, reachDoctor, reachScorecardText, runReach } from "./reach.js";
 import { channels, addChannel, removeChannel, setChannelOwners, channelFailedHistoryScorecardText, channelProfileBlocker, runnerChannel } from "./channels.js";
 import { findChannel, issuePairingCode, pairingFailedHistoryScorecardText, pairingHistoryScorecardText, pairingStatus, redeemPairingCode } from "./pairing.js";
-import { TelegramApi, DashboardSamClient, runTelegramBridge, dashboardTokenFromLog, bridgePollScorecardText, bridgeFailedHistoryScorecardText } from "./telegram.js";
+import { TelegramApi, DashboardSamClient, runTelegramBridge, runTelegramWebhookBridge, dashboardTokenFromLog, bridgePollScorecardText, bridgeFailedHistoryScorecardText } from "./telegram.js";
 import { serveWebhookChannel } from "./webhook.js";
 import { acceptEvent, bindEvent, eventBindingBlocker, eventBindings, eventBindLedgerSummary, eventHistoryScorecardText, eventProfileBlocker, findEventBinding, serveEvents, signEvent, unbindEvent } from "./events.js";
 import { postDiscord } from "./discord.js";
@@ -328,7 +328,7 @@ channelCmd.command("binding-history").description("Binding history as plain text
 channelCmd.command("bindings").description("All deterministic bindings, with the channel each belongs to").action(()=>{const root=program.opts().workspace as string;const byId=new Map(channels(root).map(c=>[c.id,c.name]));output(listBindings(root).map(b=>({...b,channel:byId.get(b.channelId)??b.channelId})));});
 channelCmd.command("unbind").argument("<id>").description("Remove one binding by its id (channels bindings lists them); the id must be a registered binding (an unknown or folded id - upper-case or without its hyphens - refuses before anything is removed, naming the registry with a fold correction when exactly one matches)").action((id:string)=>{const root=program.opts().workspace as string;output({removed:removeBinding(root,findBinding(root,id).id)});});
 channelCmd.command("resolve").argument("<idOrName>").option("--peer <id>","Sender id to resolve for").description("Show which profile a message on this channel would land on, and which rule decided it; the channel must be a registered channel (an unknown name or id refuses, naming the registry with a fold correction when exactly one matches)").action((idOrName:string,o:{peer?:string})=>{const root=program.opts().workspace as string;const channel=findChannel(root,idOrName);output({channel:channel.name,...resolveBindingProfile(root,channel,o.peer??null)});});
-program.command("telegram-bridge").description("Run the Telegram channel bridge (long-polling, owner allowlisted; an unknown, disabled, or folded channel name refuses, naming the telegram channels with a fold correction when exactly one matches)")
+program.command("telegram-bridge").description("Run the Telegram channel bridge (owner allowlisted; webhook delivery when SAM_TELEGRAM_WEBHOOK_SECRET and SAM_TELEGRAM_WEBHOOK_URL are set in the environment, long-polling otherwise; an unknown, disabled, or folded channel name refuses, naming the telegram channels with a fold correction when exactly one matches)")
  .option("--channel <name>","Channel name (default: first enabled telegram channel; an unknown, disabled, or folded name refuses, naming the telegram channels with a fold correction when exactly one matches)")
  .option("--dashboard-url <url>","SAM dashboard base URL",process.env.SAM_DASHBOARD_URL??"http://127.0.0.1:4317")
  .option("--dashboard-log <path>","Dashboard log file to discover the current dashboard token from",process.env.SAM_DASHBOARD_LOG??"")
@@ -343,7 +343,26 @@ program.command("telegram-bridge").description("Run the Telegram channel bridge 
   const sam=new DashboardSamClient(o.dashboardUrl.replace(/\/$/,""),token,fetch,"telegram");
   let stopping=false;process.once("SIGINT",()=>{stopping=true;});process.once("SIGTERM",()=>{stopping=true;});
   console.log(theme.ok("SAM telegram bridge: channel "+channel.name+" -> profile "+channel.profile+", owners "+(channel.ownerIds.length?channel.ownerIds.join(","):"(none yet, pairing mode)")));
-  await runTelegramBridge({root,channel,sam,api:new TelegramApi(botToken),stop:()=>stopping});
+  // Delivery shape (2026-12-10, selfwork-6801702d): the
+  // webhook env pair is the operator's deliberate switch.
+  // Both halves must be present - a secret with no URL or a
+  // URL with no secret is a misconfiguration that refuses at
+  // the door, never a silent fall back to polling against a
+  // bot Telegram may already have webhook-registered (the
+  // 409 shape). Neither half present is the standing poll
+  // shape, kept whole as the rollback.
+  const webhookSecret=process.env.SAM_TELEGRAM_WEBHOOK_SECRET??"";
+  const webhookUrl=process.env.SAM_TELEGRAM_WEBHOOK_URL??"";
+  if(!!webhookSecret!==!!webhookUrl)throw new Error("Telegram webhook configuration incomplete: SAM_TELEGRAM_WEBHOOK_SECRET and SAM_TELEGRAM_WEBHOOK_URL must be set together or not at all");
+  const api=new TelegramApi(botToken);
+  if(webhookSecret&&webhookUrl){
+   const webhookPort=Number(process.env.SAM_TELEGRAM_WEBHOOK_PORT??"4322");
+   if(!Number.isSafeInteger(webhookPort)||webhookPort<1||webhookPort>65535)throw new Error("SAM_TELEGRAM_WEBHOOK_PORT is not a valid port");
+   console.log(theme.ok("SAM telegram bridge: webhook delivery at "+webhookUrl+" (loopback port "+webhookPort+")"));
+   await runTelegramWebhookBridge({root,channel,sam,api,secretToken:webhookSecret,webhookUrl,port:webhookPort,stop:()=>stopping});
+   return;
+  }
+  await runTelegramBridge({root,channel,sam,api,stop:()=>stopping});
  });
 program.command("discord-post").description("Post a message to a Discord channel via its webhook (channel kind: discord; an unknown, disabled, or folded channel name refuses, naming the discord channels with a fold correction when exactly one matches)")
  .requiredOption("--channel <name>","Discord channel name")
