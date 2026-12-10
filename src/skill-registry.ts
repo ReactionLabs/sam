@@ -508,6 +508,65 @@ export function assertInstalledSkillInstalledAt(record: InstalledSkill): void {
   const installedAt = (record as { installedAt?: unknown }).installedAt;
   if (typeof installedAt !== "string" || !Number.isFinite(Date.parse(installedAt))) throw new Error("Installed skill installedAt is not a valid timestamp");
 }
+// Stored actor shape grading (gap found 2026-12-09, hourly
+// run 21:04 EST): the name, source, ref, files, and
+// installedAt grades above left actor riding the fold
+// ungraded beside them, while actor IS the install's
+// attribution - who installed the skill (the profile whose
+// gate approval executed it, or the operator at the CLI).
+// installedSkills feeds the dashboard status and the CLI
+// skills views, and findInstalledSkill serves the whole
+// record to the remove door and the curator, so a
+// misshapen actor serves false attribution for a skill
+// SAM trusts as reference, and a non-string actor folds
+// into those surfaces as "42" / "[object Object]" dressed
+// as an installer. Proven against the built dist on
+// scratch beside one clean install: records stored with
+// actor "", "Dip", "DIP", " sam", "sam ", "a b", "-bad",
+// "9bad", "../escape", "a/b", "_bad", a 65-char string,
+// 42, null, true, {}, [], or 123.5 all read back raw
+// through installedSkills() unnamed, and a record stored
+// with actor absent read back with the field silently
+// missing. The writers grade the shape by construction -
+// installSkill, the only creation writer, stores its
+// opts.actor verbatim, and its only callers grade that
+// shape: the ONE gate path (applyDecision) passes the
+// proposal's actor, which proposeAction validated against
+// /^[a-z][a-z0-9._-]{0,63}$/ (the sam core name rides the
+// same pattern), the CLI install door passes the literal
+// "operator", and the legacy migration imports records as
+// stored keyed only by name (its fixtures, "dip" /
+// "operator" / "sam", and all four live installs, actor
+// "dip", sit inside that shape) - the read fold is the
+// one place it rides bare. The readers (installedSkills
+// and findInstalledRow) now grade every returned record
+// through assertInstalledSkillActor beside
+// assertInstalledSkillName, assertInstalledSkillSource,
+// assertInstalledSkillRef, assertInstalledSkillFiles, and
+// assertInstalledSkillInstalledAt (a string matching
+// /^[a-z][a-z0-9._-]{0,63}$/ - the writers' exact shape,
+// shape only, never a registry-existence ruling: a
+// well-formed actor naming a since-removed profile still
+// reads back exactly, the background-actor precedent;
+// anything else dies on "Installed skill actor is not a
+// valid actor", shape only, never a value - an actor can
+// be pasted into operator surfaces, so the stored value
+// never enters an error), with the grade running after
+// both doors' store-touch try closes (the name precedent:
+// a shape failure is not a store failure and ledgers no
+// skill-installs-store-failed line of its own),
+// propagating plainly into every caller's standing catch.
+// updateInstalledSkill and removeInstalledSkill ride
+// findInstalledRow, so a write against a misshapen record
+// fails at its read instead of patching or removing by a
+// false attribution. rowToInstalled keeps its torn-JSON
+// contract. This is the skill installs registry grading
+// series' sixth and final field, after name, source, ref,
+// files, and installedAt; grading it closes the series.
+export function assertInstalledSkillActor(record: InstalledSkill): void {
+  const actor = (record as { actor?: unknown }).actor;
+  if (typeof actor !== "string" || !/^[a-z][a-z0-9._-]{0,63}$/.test(actor)) throw new Error("Installed skill actor is not a valid actor");
+}
 function storeExists(root: string): boolean {
   return existsSync(installsDbFile(root)) || existsSync(installsFile(root));
 }
@@ -520,7 +579,7 @@ export function installedSkills(root: string): InstalledSkill[] {
     for (const row of rows) { const rec = rowToInstalled(row.data); if (rec) items.push(rec); }
   } catch (error) { failSkillInstallsStore(root, "read", error); }
   finally { db.close(); }
-  for (const rec of items) { assertInstalledSkillName(rec); assertInstalledSkillSource(rec); assertInstalledSkillRef(rec); assertInstalledSkillFiles(rec); assertInstalledSkillInstalledAt(rec); }
+  for (const rec of items) { assertInstalledSkillName(rec); assertInstalledSkillSource(rec); assertInstalledSkillRef(rec); assertInstalledSkillFiles(rec); assertInstalledSkillInstalledAt(rec); assertInstalledSkillActor(rec); }
   return items;
 }
 function findInstalledRow(root: string, name: string): InstalledSkill | null {
@@ -532,7 +591,7 @@ function findInstalledRow(root: string, name: string): InstalledSkill | null {
     rec = row ? rowToInstalled(row.data) : null;
   } catch (error) { failSkillInstallsStore(root, "read", error); }
   finally { db.close(); }
-  if (rec) { assertInstalledSkillName(rec); assertInstalledSkillSource(rec); assertInstalledSkillRef(rec); assertInstalledSkillFiles(rec); assertInstalledSkillInstalledAt(rec); }
+  if (rec) { assertInstalledSkillName(rec); assertInstalledSkillSource(rec); assertInstalledSkillRef(rec); assertInstalledSkillFiles(rec); assertInstalledSkillInstalledAt(rec); assertInstalledSkillActor(rec); }
   return rec;
 }
 function insertInstalledRow(root: string, rec: InstalledSkill): void {
