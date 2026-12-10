@@ -360,6 +360,44 @@ export function assertActionTitle(proposal: Pick<ActionProposal, "title">): void
 export function assertActionDetail(proposal: Pick<ActionProposal, "detail">): void {
   if (typeof proposal.detail !== "string" || proposal.detail.length === 0 || proposal.detail.length > 4000 || proposal.detail.trim() !== proposal.detail) throw Error("Action detail is not a valid action detail");
 }
+// CreatedAt shape grading (gap found 2026-12-10, hourly
+// run 17:04 EST): rowToProposal passed each stored
+// row's created_at straight through, so a stored
+// createdAt rode the fold ungraded while createdAt IS
+// the proposal's birth stamp - the gate surfaces order
+// and age cards by it, the brief's needs-you fold reads
+// it, and every consumer that Date.parses it downstream
+// inherits whatever string the store holds. Proven
+// against the built dist beside one clean proposal:
+// proposals stored with created_at "", "not-a-date",
+// "2026-13-45T99:99:99Z", "yesterday", or 42 (SQLite
+// TEXT affinity stores "42.0") all read back raw
+// through listActions unnamed; a null is stopped only
+// by the column's NOT NULL constraint, not by any
+// grade. The fold now grades every row through
+// assertActionCreatedAt: a stored createdAt that is
+// not a string Date.parse reads to a finite number
+// (proposeAction, the only creation writer, stamps
+// new Date().toISOString(); updateAction writes only
+// a folded proposal's createdAt; the legacy migration
+// coerces with String(a.createdAt ?? ""), which is
+// exactly how a pre-grade record can hold an empty
+// stamp; the artifacts / drafts / bindings /
+// background / authored-skills createdAt precedent)
+// dies on this named plain Error (the shape only,
+// never the value - a proposal's stamp never enters
+// an error), and the grade rides this store's own
+// validation exemption (ACTION_STORE_VALIDATION
+// below): a shape failure is not a store failure and
+// ledgers no action-store-failed line. Per-record
+// isolation is impossible by the fold's own logic,
+// exactly as the status, id, actor, kind, title, and
+// detail grades above record. This is the actions
+// registry grading series' seventh field, after
+// status, id, actor, kind, title, and detail.
+export function assertActionCreatedAt(proposal: Pick<ActionProposal, "createdAt">): void {
+  if (typeof proposal.createdAt !== "string" || !Number.isFinite(Date.parse(proposal.createdAt))) throw Error("Action createdAt is not a valid timestamp");
+}
 function rowToProposal(row: ActionRow): ActionProposal {
   const proposal: ActionProposal = { id: row.id, actor: row.actor, kind: row.kind as ActionKind, title: row.title, detail: row.detail, status: row.status as ActionStatus, createdAt: row.created_at, decidedAt: row.decided_at ?? null, result: row.result ?? null, chatId: row.chat_id ?? null, supersedes: row.supersedes ?? null, risk: (row.risk ?? null) as ProposalRisk | null, decidedBy: row.decided_by ?? null };
   assertActionId(proposal);
@@ -367,6 +405,7 @@ function rowToProposal(row: ActionRow): ActionProposal {
   assertActionKind(proposal);
   assertActionTitle(proposal);
   assertActionDetail(proposal);
+  assertActionCreatedAt(proposal);
   assertActionStatus(proposal);
   return proposal;
 }
@@ -470,7 +509,7 @@ export function isActionStoreLedgered(error: unknown): boolean {
     && (error as { actionStoreLedgered?: boolean }).actionStoreLedgered === true;
 }
 
-const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/, /^Action title is not a valid action title$/, /^Action detail is not a valid action detail$/];
+const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/, /^Action title is not a valid action title$/, /^Action detail is not a valid action detail$/, /^Action createdAt is not a valid timestamp$/];
 
 function isActionStoreValidation(error: unknown): boolean {
   return error instanceof Error && ACTION_STORE_VALIDATION.some(re => re.test(error.message));
