@@ -178,7 +178,7 @@ function isLedgered(error: unknown): boolean {
     && (error as { artifactLedgered?: boolean }).artifactLedgered === true;
 }
 
-const ARTIFACT_STORE_VALIDATION = [/^Artifact id is not a valid artifact id$/, /^Artifact profile is not a valid artifact profile$/, /^Artifact title is not a valid artifact title$/, /^Artifact version is not a valid artifact version$/, /^Artifact createdAt is not a valid timestamp$/, /^Artifact updatedAt is not a valid timestamp$/, /^Artifact content is not valid artifact content$/];
+const ARTIFACT_STORE_VALIDATION = [/^Artifact id is not a valid artifact id$/, /^Artifact profile is not a valid artifact profile$/, /^Artifact title is not a valid artifact title$/, /^Artifact version is not a valid artifact version$/, /^Artifact createdAt is not a valid timestamp$/, /^Artifact updatedAt is not a valid timestamp$/, /^Artifact content is not valid artifact content$/, /^Artifact provenance is not valid artifact provenance$/];
 
 function isArtifactValidation(error: unknown): boolean {
   return error instanceof Error && ARTIFACT_STORE_VALIDATION.some(re => re.test(error.message));
@@ -710,6 +710,84 @@ export function assertArtifactContent(artifact: Pick<Artifact, "content">): void
   if (typeof content !== "string" || !content.trim() || artifactContentBytes(content) > ARTIFACT_CONTENT_MAX_BYTES) throw new Error("Artifact content is not valid artifact content");
 }
 
+// Provenance shape grading (gap found 2026-12-10,
+// hourly run 11:04 EST): parseProvenance served the
+// stored version-row created_by_json's profile
+// unchecked when it was a string, so provenance rode
+// the fold ungraded while provenance IS the artifact's
+// attribution - the reading shell names the creating
+// profile, chat, and job from it, artifactsForChat
+// matches turns to deliverables by its chatId, and the
+// dashboard library groups work by the profile it
+// claims. Census of the seams: createArtifact and
+// updateArtifact both store
+// JSON.stringify(provenance(...)) - the validated
+// profile, chatId / jobId normalized to a non-empty
+// string or null, sources through cleanSources - into
+// the head row and the version row alike, but only the
+// VERSION row's copy is ever served (rowToArtifact,
+// getArtifactVersion, and listArtifactVersions all read
+// the version row; the head's created_by_json is stored
+// and no seam serves it). parseProvenance re-normalizes
+// chatId, jobId, and sources through provenance() /
+// cleanSources on every serve, and a torn JSON or a
+// non-string profile falls back to the row's own
+// profile (graded since 05:04) - so the stored profile
+// string was the ONE component that rode unchecked.
+// Proven against the built dist beside one clean
+// record: version rows stored with provenance profile
+// "", "SAM", " padded", or a 65-character name all read
+// back raw through listArtifacts(), getArtifact(),
+// getArtifactVersion(), and listArtifactVersions()
+// unnamed, and updateArtifact against the "SAM" record
+// succeeded; torn JSON and a numeric profile read back
+// as the row's own profile, the recorded fallback
+// behaving as designed. The readers now grade every
+// served createdBy through assertArtifactProvenance:
+// rowToArtifact (listArtifacts, getArtifact, and
+// updateArtifact's prior read), getArtifactVersion's
+// own fold, and listArtifactVersions' row fold. A
+// served provenance that is not the writers' only shape
+// (profile "sam" or matching ARTIFACT_PROFILE_PATTERN,
+// chatId / jobId null or a non-empty string, sources an
+// array of at most 20 entries each with an integer
+// n >= 1, a known kind, and a descriptor of 1 to 180
+// characters) dies on this named plain Error (the shape
+// only, never the stored provenance itself - provenance
+// names the owner's chats, jobs, and sources and never
+// enters an error from this grade), and the grade rides
+// this store's validation exemption
+// (ARTIFACT_STORE_VALIDATION above): a shape failure is
+// not a store failure and ledgers no artifact-failed
+// line. The torn-JSON fallback stays exactly as
+// designed: it serves the row's own graded profile,
+// never a stored string, so it passes this grade by
+// construction. The grade is SHAPE only, never registry
+// membership: a well-shaped unregistered profile in a
+// provenance still reads back exactly, per the store's
+// recorded permissive design. This is the artifacts
+// registry grading series' eighth and last field, after
+// id, profile, title, version, createdAt, updatedAt, and
+// content; the stored kind stays permissive by its
+// recorded design and is not graded in this series, so
+// the series closes here.
+export function assertArtifactProvenance(artifact: Pick<Artifact, "createdBy">): void {
+  const by = (artifact as { createdBy?: unknown }).createdBy;
+  if (!by || typeof by !== "object") throw new Error("Artifact provenance is not valid artifact provenance");
+  const p = by as { profile?: unknown; chatId?: unknown; jobId?: unknown; sources?: unknown };
+  if (typeof p.profile !== "string" || (p.profile !== "sam" && !ARTIFACT_PROFILE_PATTERN.test(p.profile))) throw new Error("Artifact provenance is not valid artifact provenance");
+  if (p.chatId !== null && (typeof p.chatId !== "string" || !p.chatId)) throw new Error("Artifact provenance is not valid artifact provenance");
+  if (p.jobId !== null && (typeof p.jobId !== "string" || !p.jobId)) throw new Error("Artifact provenance is not valid artifact provenance");
+  if (!Array.isArray(p.sources) || p.sources.length > 20) throw new Error("Artifact provenance is not valid artifact provenance");
+  for (const s of p.sources) {
+    if (!s || typeof s !== "object") throw new Error("Artifact provenance is not valid artifact provenance");
+    const src = s as { n?: unknown; kind?: unknown; descriptor?: unknown };
+    if (typeof src.n !== "number" || !Number.isInteger(src.n) || src.n < 1) throw new Error("Artifact provenance is not valid artifact provenance");
+    if (!SOURCE_KINDS.includes(src.kind as SourceKind)) throw new Error("Artifact provenance is not valid artifact provenance");
+    if (typeof src.descriptor !== "string" || !src.descriptor || src.descriptor.length > 180) throw new Error("Artifact provenance is not valid artifact provenance");
+  }
+}
+
 function rowToArtifact(row: ArtifactRow): Artifact {
   const artifact: Artifact = {
     id: row.id,
@@ -729,6 +807,7 @@ function rowToArtifact(row: ArtifactRow): Artifact {
   assertArtifactCreatedAt(artifact);
   assertArtifactUpdatedAt(artifact);
   assertArtifactContent(artifact);
+  assertArtifactProvenance(artifact);
   return artifact;
 }
 
@@ -1269,6 +1348,7 @@ export function getArtifactVersion(root: string, id: string, version: number, pr
     assertArtifactCreatedAt(artifact);
     assertArtifactUpdatedAt(artifact);
     assertArtifactContent(artifact);
+    assertArtifactProvenance(artifact);
     return artifact;
   } catch (error) {
     failArtifact(root, profile ?? "sam", "read", error);
@@ -1292,9 +1372,11 @@ export function listArtifactVersions(root: string, id: string, profile?: string)
       assertArtifactVersion({ version: r.version });
       assertArtifactCreatedAt({ createdAt: r.created_at });
       assertArtifactContent({ content: r.content });
+      const createdBy = parseProvenance(r.created_by_json, head.profile);
+      assertArtifactProvenance({ createdBy });
       return {
         version: r.version, title: r.title, createdAt: r.created_at,
-        createdBy: parseProvenance(r.created_by_json, head.profile),
+        createdBy,
         contentBytes: artifactContentBytes(r.content),
       };
     });
