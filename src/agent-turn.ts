@@ -391,7 +391,7 @@ export function recordTurnFailure(root:string,chatId:string,route:TurnRoute,erro
   let actor="sam";
   try{
     const look=new ChatStore(root);
-    try{actor=look.list().find(c=>c.id===chatId)?.agent_name??readDashboardConfig(root).defaultAgent??"sam";}finally{look.close();}
+    try{actor=look.get(chatId)?.agent_name??readDashboardConfig(root).defaultAgent??"sam";}finally{look.close();}
   }catch{/* best effort: the line lands under the core actor */}
   recordActivity(root,actor,"turn-failed",turnFailureSummary(chatId,route,error));
 }
@@ -412,7 +412,16 @@ async function runChatTurnInner(root:string,chatId:string,content:string,opts?:{
   const route=opts?.route??"chat";
   const source=opts?.source;
   const look=new ChatStore(root);let chatAgent:string|null=null;let profiles;let visitor=false;
-  try{const found=look.list().find(c=>c.id===chatId);chatAgent=found?.agent_name??null;visitor=found?.visitor===1;profiles=look.agents();}finally{look.close();}
+  // Resolve the chat by id, never through the display list: list()
+  // hides archived chats and caps at 200, so a turn addressed to an
+  // archived chat resolved as no chat at all and silently rerouted
+  // to the default profile (2026-12-10: Dip's archived Telegram chat
+  // ran as "sam", its own profile's connector pins never loaded, and
+  // every turn refused on connector ambiguity while the failure note
+  // claimed a generic problem). Archive is an organization state,
+  // not a routing state: a chat's own agent binding and visitor flag
+  // govern its turns however the chat is filed.
+  try{const found=look.get(chatId);chatAgent=found?.agent_name??null;visitor=found?.visitor===1;profiles=look.agents();}finally{look.close();}
   // Turn control (turn-control.ts): interactive owner chat turns
   // carry the deadline and the reset invalidation checks; machine
   // routes and visitor turns carry invalidation only. A caller
