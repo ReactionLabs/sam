@@ -21,7 +21,7 @@ export interface SamClient {
  ensureChat(title:string,profile:string):Promise<string>;
  postMessage(chatId:string,content:string):Promise<string>;
 }
-export interface TelegramUpdate { update_id:number; message?:{ chat:{id:number}; from?:{id:number; username?:string; first_name?:string}; text?:string } }
+export interface TelegramUpdate { update_id:number; message?:{ message_id?:number; chat:{id:number}; from?:{id:number; username?:string; first_name?:string}; text?:string } }
 export interface BridgeState { offset:number; chats:Record<string,string>; pairingCandidate?:{id:number; username?:string; first_name?:string; at:string} }
 function statePath(root:string){return join(resolve(root),".sam","telegram-state.json");}
 function stateDbFile(root:string){return join(resolve(root),".sam","telegram-state.db");}
@@ -206,7 +206,7 @@ export function chunkText(text:string,limit=4000):string[]{
  if(rest)out.push(rest);
  return out.length?out:[""];
 }
-export async function handleTelegramUpdate(deps:{channel:Channel;sam:SamClient;send:(chatId:number,text:string)=>Promise<void>;state:BridgeState;root?:string},update:TelegramUpdate):Promise<void>{
+export async function handleTelegramUpdate(deps:{channel:Channel;sam:SamClient;send:(chatId:number,text:string)=>Promise<void>;state:BridgeState;root?:string;presence?:TelegramPresence},update:TelegramUpdate):Promise<void>{
  const msg=update.message;
  deps.state.offset=Math.max(deps.state.offset,update.update_id+1);
  if(!msg||typeof msg.text!=="string"||!msg.text.trim())return;
@@ -232,6 +232,26 @@ export async function handleTelegramUpdate(deps:{channel:Channel;sam:SamClient;s
   }
   return;
  }
+ // Presence (2026-12-10, Dip's request): on the owner's own
+ // 1:1 line, the message is acknowledged the moment it is
+ // accepted - a reaction on the message itself ("got it"),
+ // then the typing indicator for as long as the turn runs,
+ // cleared the moment the reply has gone out (or the turn
+ // ends any other way). The scope is structural, not a list:
+ // presence fires only where the chat IS the sender (a
+ // private chat's id is the person's own id), so group
+ // contexts never get it and a stranger never reaches this
+ // line at all. Presence is cosmetic and fail-soft by
+ // construction (createTelegramPresence never throws): a
+ // dead reaction or typing call ledgers its own line and
+ // the turn proceeds exactly as before.
+ const presence=deps.presence;
+ const privateChat=msg.chat.id===fromId;
+ if(presence&&privateChat&&Number.isSafeInteger(msg.message_id)){
+  await presence.react(msg.chat.id,msg.message_id as number);
+ }
+ const stopTyping=presence&&privateChat?presence.startTyping(msg.chat.id):undefined;
+ try{
  // Deterministic bindings (Phase C item 3): the sender's id is the peer;
  // a peer binding beats a channel-wide binding beats the channel's own
  // profile. No root (older test harnesses) means the channel profile,
@@ -250,6 +270,9 @@ export async function handleTelegramUpdate(deps:{channel:Channel;sam:SamClient;s
  // nothing at all - never an empty Telegram message.
  if(!reply.trim())return;
  for(const part of chunkText(reply))await deps.send(msg.chat.id,part);
+ }finally{
+  stopTyping?.();
+ }
 }
 /** One getUpdates entry graded on the fields the bridge keys
  *  on (see getUpdates): a plain object whose update_id is a
@@ -257,9 +280,11 @@ export async function handleTelegramUpdate(deps:{channel:Channel;sam:SamClient;s
  *  and non-null, is a plain object with a plain-object chat
  *  carrying a safe-integer id, a plain-object from (when
  *  present and non-null) whose id / username / first_name are
- *  graded when present and non-null, and a string text when
- *  present and non-null. Fields the bridge never keys on are
- *  ungraded by design. */
+ *  graded when present and non-null, a safe-integer
+ *  message_id when present and non-null (the presence
+ *  reaction keys on it), and a string text when present and
+ *  non-null. Fields the bridge never keys on are ungraded by
+ *  design. */
 function validTelegramUpdate(u:Record<string,unknown>):boolean{
  const plain=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==="object"&&!Array.isArray(v);
  if(!Number.isSafeInteger(u.update_id)||(u.update_id as number)<0)return false;
@@ -267,6 +292,7 @@ function validTelegramUpdate(u:Record<string,unknown>):boolean{
  if(msg===undefined||msg===null)return true;
  if(!plain(msg))return false;
  if(!plain(msg.chat)||!Number.isSafeInteger(msg.chat.id))return false;
+ if(msg.message_id!==undefined&&msg.message_id!==null&&!Number.isSafeInteger(msg.message_id))return false;
  const from=msg.from;
  if(from!==undefined&&from!==null){
   if(!plain(from))return false;
@@ -329,7 +355,9 @@ export class TelegramApi {
   // id (negative allowed - group chats); a present from a
   // plain object whose id, when present, is a safe integer
   // and whose username / first_name, when present, are
-  // strings; a present text a string. Absent message / from
+  // strings; a present message_id a safe integer (the
+  // presence reaction keys on it, 2026-12-10); a present
+  // text a string. Absent message / from
   // / from.id / text keep their standing reads (a
   // message-less update only advances the offset; an absent
   // sender is the standing stranger / pairing shape). A
@@ -342,6 +370,26 @@ export class TelegramApi {
  async sendMessage(chatId:number,text:string):Promise<void>{
   const result=await this.call("sendMessage",{chat_id:chatId,text});
   if(!result||typeof result!=="object"||Array.isArray(result))throw Error("Telegram returned an invalid response");
+ }
+ // Presence calls (2026-12-10, Dip's request): the reaction
+ // that acknowledges a message on receipt and the typing
+ // action shown while a turn runs. Both are cosmetic
+ // outbound calls on the same bot token; Telegram answers a
+ // plain boolean true to each, graded exactly like the
+ // webhook registration above - anything else is the
+ // standing invalid-response error. Telegram accepts a
+ // reaction only from its fixed emoji set (the ack the
+ // bridge sends, TELEGRAM_ACK_REACTION, is in it) and only
+ // where the bot may react; a refusal here (an old message,
+ // a chat the bot cannot react in) is a presence failure,
+ // ledgered by the presence seam and never a turn failure.
+ async setMessageReaction(chatId:number,messageId:number,emoji:string):Promise<void>{
+  const result=await this.call("setMessageReaction",{chat_id:chatId,message_id:messageId,reaction:[{type:"emoji",emoji}]});
+  if(result!==true)throw Error("Telegram returned an invalid response");
+ }
+ async sendChatAction(chatId:number,action:string):Promise<void>{
+  const result=await this.call("sendChatAction",{chat_id:chatId,action});
+  if(result!==true)throw Error("Telegram returned an invalid response");
  }
  // Webhook registration (2026-12-10, selfwork-6801702d): the
  // push delivery shape. setWebhook makes Telegram POST each
@@ -566,6 +614,72 @@ export function recordBridgeFailure(root:string,channel:Channel,updateId:number,
 export function recordBridgePollFailure(root:string,channel:Channel,error:unknown):void{
  recordActivity(root,channel.profile,"bridge-poll-failed",bridgePollFailureSummary(channel.name,error));
 }
+// Telegram presence (2026-12-10, Dip's request: "like you
+// do for me" - Mita reacts to his messages in the Muse app,
+// so a message to Sam should visibly land the same way). Two
+// signals on the owner's 1:1 line, both carried by
+// handleTelegramUpdate so the poll and webhook shapes share
+// them: a reaction on the message the moment it is accepted
+// (TELEGRAM_ACK_REACTION, a plain thumbs-up from Telegram's
+// fixed reaction set - the "got it" mark), and the typing
+// indicator for the length of the turn, refreshed on an
+// interval safely under Telegram's ~5 second expiry and
+// stopped the moment the turn ends, so it can never stick
+// after the reply. Presence is fail-soft by contract: this
+// factory's methods never throw. A failed reaction ledgers
+// ONE telegram-reaction-failed line; a failed typing call
+// ledgers ONE telegram-typing-failed line per turn (the
+// refresh loop may beat against a dead path for a whole
+// turn - the burst coalesces to the first failure, the
+// bridge-poll discipline), and either way the turn's own
+// outcome is untouched. The lines carry the channel and the
+// error's reason - never a message text, never a token.
+export const TELEGRAM_ACK_REACTION="👍";
+export const TELEGRAM_TYPING_REFRESH_MS=4000;
+export interface TelegramPresence {
+ react(chatId:number,messageId:number):Promise<void>;
+ startTyping(chatId:number):()=>void;
+}
+export function telegramReactionFailureSummary(channelName:string,error:unknown):string{
+ return ("Telegram reaction failed for channel "+channelName+": "+errorReason(error)).slice(0,200);
+}
+export function telegramTypingFailureSummary(channelName:string,error:unknown):string{
+ return ("Telegram typing indicator failed for channel "+channelName+": "+errorReason(error)).slice(0,200);
+}
+export function recordTelegramReactionFailure(root:string,channel:Channel,error:unknown):void{
+ recordActivity(root,channel.profile,"telegram-reaction-failed",telegramReactionFailureSummary(channel.name,error));
+}
+export function recordTelegramTypingFailure(root:string,channel:Channel,error:unknown):void{
+ recordActivity(root,channel.profile,"telegram-typing-failed",telegramTypingFailureSummary(channel.name,error));
+}
+export function createTelegramPresence(api:TelegramApi,opts:{root:string;channel:Channel;refreshMs?:number}):TelegramPresence{
+ const refreshMs=opts.refreshMs??TELEGRAM_TYPING_REFRESH_MS;
+ return {
+  async react(chatId:number,messageId:number):Promise<void>{
+   try{await api.setMessageReaction(chatId,messageId,TELEGRAM_ACK_REACTION);}catch(error){
+    try{recordTelegramReactionFailure(opts.root,opts.channel,error);}catch{/* the ledger never breaks the bridge */}
+   }
+  },
+  startTyping(chatId:number):()=>void{
+   let stopped=false;
+   let ledgered=false;
+   const beat=()=>{
+    if(stopped)return;
+    let attempt:Promise<void>;
+    try{attempt=api.sendChatAction(chatId,"typing");}catch(error){attempt=Promise.reject(error);}
+    attempt.catch(error=>{
+     if(ledgered)return;
+     ledgered=true;
+     try{recordTelegramTypingFailure(opts.root,opts.channel,error);}catch{/* the ledger never breaks the bridge */}
+    });
+   };
+   beat();
+   const timer=setInterval(beat,refreshMs);
+   if(typeof timer.unref==="function")timer.unref();
+   return ()=>{stopped=true;clearInterval(timer);};
+  },
+ };
+}
 // The bridge-poll scorecard (2026-11-18, the measured-proof
 // series): the bridge ledgers every poll failure burst as a
 // "bridge-poll-failed" line - coalesced, one line per burst,
@@ -674,6 +788,7 @@ export async function runTelegramBridge(opts:{root:string;channel:Channel;sam:Sa
  const retryDelayMs=opts.pollRetryDelayMs??3000;
  const retryMaxDelayMs=opts.pollRetryMaxDelayMs??BRIDGE_POLL_MAX_RETRY_DELAY_MS;
  const sleep=opts.sleep??((ms:number)=>new Promise<void>(r=>setTimeout(r,ms)));
+ const presence=createTelegramPresence(opts.api,{root:opts.root,channel:opts.channel});
  let pollFailureOpen=false;
  let consecutivePollFailures=0;
  while(!opts.stop?.()){
@@ -684,7 +799,7 @@ export async function runTelegramBridge(opts:{root:string;channel:Channel;sam:Sa
    await sleep(bridgePollBackoffMs(consecutivePollFailures,retryDelayMs,retryMaxDelayMs));continue;
   }
   for(const update of updates){
-   try{await handleTelegramUpdate({channel:opts.channel,sam:opts.sam,send:(id,text)=>opts.api.sendMessage(id,text),state,root:opts.root},update);}catch(error){/* one bad update never kills the bridge - and it is ledgered, never silent */
+   try{await handleTelegramUpdate({channel:opts.channel,sam:opts.sam,send:(id,text)=>opts.api.sendMessage(id,text),state,root:opts.root,presence},update);}catch(error){/* one bad update never kills the bridge - and it is ledgered, never silent */
     try{recordBridgeFailure(opts.root,opts.channel,update.update_id,error);}catch{/* the ledger never breaks the bridge */}
    }
    saveBridgeState(opts.root,state);
@@ -746,12 +861,12 @@ export function webhookIntake(secretToken:string,secretHeader:string|string[]|un
  return {accepted:true,update:parsed as TelegramUpdate};
 }
 export interface TelegramWebhookServer { port:number; close:()=>Promise<void>; }
-export function startTelegramWebhookServer(opts:{root:string;channel:Channel;sam:SamClient;send:(chatId:number,text:string)=>Promise<void>;secretToken:string;port?:number;host?:string}):Promise<TelegramWebhookServer>{
+export function startTelegramWebhookServer(opts:{root:string;channel:Channel;sam:SamClient;send:(chatId:number,text:string)=>Promise<void>;secretToken:string;port?:number;host?:string;presence?:TelegramPresence}):Promise<TelegramWebhookServer>{
  const state=loadBridgeState(opts.root);
  let chain:Promise<void>=Promise.resolve();
  const processUpdate=(update:TelegramUpdate):Promise<void>=>{
   chain=chain.then(async()=>{
-   try{await handleTelegramUpdate({channel:opts.channel,sam:opts.sam,send:opts.send,state,root:opts.root},update);}catch(error){/* one bad update never kills the bridge - and it is ledgered, never silent */
+   try{await handleTelegramUpdate({channel:opts.channel,sam:opts.sam,send:opts.send,state,root:opts.root,presence:opts.presence},update);}catch(error){/* one bad update never kills the bridge - and it is ledgered, never silent */
     try{recordBridgeFailure(opts.root,opts.channel,update.update_id,error);}catch{/* the ledger never breaks the bridge */}
    }
    saveBridgeState(opts.root,state);
@@ -803,7 +918,8 @@ export function startTelegramWebhookServer(opts:{root:string;channel:Channel;sam
 // or silently flip delivery shapes.
 export async function runTelegramWebhookBridge(opts:{root:string;channel:Channel;sam:SamClient;api:TelegramApi;secretToken:string;webhookUrl:string;port?:number;sleep?:(ms:number)=>Promise<void>;stop?:()=>boolean}):Promise<void>{
  await opts.api.setWebhook(opts.webhookUrl,opts.secretToken);
- const server=await startTelegramWebhookServer({root:opts.root,channel:opts.channel,sam:opts.sam,send:(id,text)=>opts.api.sendMessage(id,text),secretToken:opts.secretToken,port:opts.port});
+ const presence=createTelegramPresence(opts.api,{root:opts.root,channel:opts.channel});
+ const server=await startTelegramWebhookServer({root:opts.root,channel:opts.channel,sam:opts.sam,send:(id,text)=>opts.api.sendMessage(id,text),secretToken:opts.secretToken,port:opts.port,presence});
  const sleep=opts.sleep??((ms:number)=>new Promise<void>(r=>setTimeout(r,ms)));
  try{
   while(!opts.stop?.())await sleep(250);
