@@ -458,6 +458,56 @@ export function assertInstalledSkillFiles(record: InstalledSkill): void {
   const files = (record as { files?: unknown }).files;
   if (typeof files !== "number" || !Number.isInteger(files) || files < 1 || files > 41) throw new Error("Installed skill files is not a valid file count");
 }
+// Stored installedAt shape grading (gap found 2026-12-09, hourly
+// run 20:04 EST): the name, source, ref, and files grades above
+// left installedAt riding the fold ungraded beside them, while
+// installedAt IS the install's birth stamp. installedSkills
+// feeds the dashboard status and the CLI skills views, the
+// dashboard renders it as the install date
+// (new Date(s.installedAt).toLocaleDateString()), and
+// findInstalledSkill serves the whole record to the remove door
+// and the curator, so a misshapen installedAt serves a false
+// install date for a skill SAM trusts as reference, and a
+// non-string installedAt folds into those surfaces as "42" /
+// "[object Object]" dressed as a stamp (a numeric 42 even
+// renders as a 1970 date). Proven against the built dist on
+// scratch beside one clean install: records stored with
+// installedAt 42, "", "not-a-date", null, true, {}, [], 123.5,
+// or "2026-13-45T99:99:99.999Z" all read back raw through
+// installedSkills() unnamed, and a record stored with
+// installedAt absent read back with the field silently missing.
+// The writers grade the shape by construction - installSkill,
+// the only creation writer, stamps installedAt with
+// new Date().toISOString() at the moment it inserts the
+// record, and the legacy migration imports records as stored
+// keyed only by name (its fixtures, "2026-11-10T13:13:29.115Z"
+// and "2026-11-01T00:00:00Z", and all four live installs sit
+// inside that shape) - the read fold is the one place it rides
+// bare. The readers (installedSkills and findInstalledRow) now
+// grade every returned record through
+// assertInstalledSkillInstalledAt beside
+// assertInstalledSkillName, assertInstalledSkillSource,
+// assertInstalledSkillRef, and assertInstalledSkillFiles (a
+// string Date.parse reads to a finite time - the writers'
+// exact shape, the links created_at precedent: shape plus
+// parseability, never a value ruling; anything else dies on
+// "Installed skill installedAt is not a valid timestamp",
+// shape only, never a value - a stamp can be pasted into
+// operator surfaces, so the stored value never enters an
+// error), with the grade running after both doors' store-touch
+// try closes (the name precedent: a shape failure is not a
+// store failure and ledgers no skill-installs-store-failed
+// line of its own), propagating plainly into every caller's
+// standing catch. updateInstalledSkill and removeInstalledSkill
+// ride findInstalledRow, so a write against a misshapen record
+// fails at its read instead of patching or removing by a false
+// stamp. rowToInstalled keeps its torn-JSON contract. This is
+// the skill installs registry grading series' fifth field,
+// after name, source, ref, and files.
+export function assertInstalledSkillInstalledAt(record: InstalledSkill): void {
+  const installedAt = (record as { installedAt?: unknown }).installedAt;
+  if (typeof installedAt !== "string" || !Number.isFinite(Date.parse(installedAt))) throw new Error("Installed skill installedAt is not a valid timestamp");
+}
 function storeExists(root: string): boolean {
   return existsSync(installsDbFile(root)) || existsSync(installsFile(root));
 }
@@ -470,7 +520,7 @@ export function installedSkills(root: string): InstalledSkill[] {
     for (const row of rows) { const rec = rowToInstalled(row.data); if (rec) items.push(rec); }
   } catch (error) { failSkillInstallsStore(root, "read", error); }
   finally { db.close(); }
-  for (const rec of items) { assertInstalledSkillName(rec); assertInstalledSkillSource(rec); assertInstalledSkillRef(rec); assertInstalledSkillFiles(rec); }
+  for (const rec of items) { assertInstalledSkillName(rec); assertInstalledSkillSource(rec); assertInstalledSkillRef(rec); assertInstalledSkillFiles(rec); assertInstalledSkillInstalledAt(rec); }
   return items;
 }
 function findInstalledRow(root: string, name: string): InstalledSkill | null {
@@ -482,7 +532,7 @@ function findInstalledRow(root: string, name: string): InstalledSkill | null {
     rec = row ? rowToInstalled(row.data) : null;
   } catch (error) { failSkillInstallsStore(root, "read", error); }
   finally { db.close(); }
-  if (rec) { assertInstalledSkillName(rec); assertInstalledSkillSource(rec); assertInstalledSkillRef(rec); assertInstalledSkillFiles(rec); }
+  if (rec) { assertInstalledSkillName(rec); assertInstalledSkillSource(rec); assertInstalledSkillRef(rec); assertInstalledSkillFiles(rec); assertInstalledSkillInstalledAt(rec); }
   return rec;
 }
 function insertInstalledRow(root: string, rec: InstalledSkill): void {
