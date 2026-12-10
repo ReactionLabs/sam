@@ -368,6 +368,49 @@ export function assertAuthoredSkillSource(rec: AuthoredSkill): void {
 export function assertAuthoredSkillActor(rec: AuthoredSkill): void {
   if (typeof rec.actor !== "string" || !/^[a-z][a-z0-9._-]{0,63}$/.test(rec.actor)) throw new Error("Authored skill actor is not a valid actor");
 }
+// Version shape grading (gap found 2026-12-10, hourly
+// run 01:04 EST): the skill authors registry grading
+// series' fourth field. rowToAuthored graded the stored
+// name, source, and actor, so version rode the fold
+// ungraded while version IS the authored record's
+// revision counter: authoredSkills serves it to the
+// dashboard status payload and the CLI skills authored
+// view, the curator's orphan check prints it ("(v" +
+// version + ")"), skillWrittenLedgerSummary stamps it
+// into the skill-authored / skill-patched ledger lines,
+// and findAuthoredRow serves the record to
+// writeAuthoredSkill's prior lookup, whose patch path
+// computes prior.version + 1 (a stored "2" would
+// concatenate to "21"; a stored 1.5 would bump to 2.5).
+// Proven against the built dist on scratch beside one
+// clean record: records stored with version 0, -1, 1.5,
+// "2", "v2", null, true, {}, [], or 2^53 all read back
+// raw through authoredSkills() unnamed (NaN and
+// Infinity reach the store as null through JSON), and a
+// record stored with version absent read back with the
+// field silently missing. The writers store the shape
+// by construction (writeAuthoredSkill, the only
+// creation writer, stores the literal version 1; its
+// patch path stores prior.version + 1; the legacy
+// migration imports a record as stored keyed only by a
+// non-empty string name; updateAuthoredSkill spreads
+// the stored record and its only patch callers pass
+// positive integers); the readers (authoredSkills and
+// findAuthoredRow - rowToAuthored's only consumers) now
+// grade every returned record through this seam beside
+// assertAuthoredSkillName, assertAuthoredSkillSource,
+// and assertAuthoredSkillActor: a stored version that
+// is not a safe integer >= 1 (the writers' only shape)
+// dies on this named plain Error (the shape only, never
+// the value), with the grade running after both doors'
+// store-touch try closes so a shape failure ledgers no
+// skill-authors-store-failed line of its own.
+// rowToAuthored keeps its torn-JSON contract (an
+// unparseable row still reads as no record; only a
+// parsed record is graded).
+export function assertAuthoredSkillVersion(rec: AuthoredSkill): void {
+  if (typeof rec.version !== "number" || !Number.isSafeInteger(rec.version) || rec.version < 1) throw new Error("Authored skill version is not a valid version");
+}
 function authorsStoreExists(root: string): boolean {
   return existsSync(authorsDbFile(root)) || existsSync(authorsFile(root));
 }
@@ -380,7 +423,7 @@ export function authoredSkills(root: string): AuthoredSkill[] {
     for (const row of rows) { const rec = rowToAuthored(row.data); if (rec) items.push(rec); }
   } catch (error) { failSkillAuthorsStore(root, "read", error); }
   finally { db.close(); }
-  for (const rec of items) { assertAuthoredSkillName(rec); assertAuthoredSkillSource(rec); assertAuthoredSkillActor(rec); }
+  for (const rec of items) { assertAuthoredSkillName(rec); assertAuthoredSkillSource(rec); assertAuthoredSkillActor(rec); assertAuthoredSkillVersion(rec); }
   return items;
 }
 function findAuthoredRow(root: string, name: string): AuthoredSkill | null {
@@ -392,7 +435,7 @@ function findAuthoredRow(root: string, name: string): AuthoredSkill | null {
     rec = row ? rowToAuthored(row.data) : null;
   } catch (error) { failSkillAuthorsStore(root, "read", error); }
   finally { db.close(); }
-  if (rec) { assertAuthoredSkillName(rec); assertAuthoredSkillSource(rec); assertAuthoredSkillActor(rec); }
+  if (rec) { assertAuthoredSkillName(rec); assertAuthoredSkillSource(rec); assertAuthoredSkillActor(rec); assertAuthoredSkillVersion(rec); }
   return rec;
 }
 function upsertAuthoredRow(root: string, rec: AuthoredSkill): void {
