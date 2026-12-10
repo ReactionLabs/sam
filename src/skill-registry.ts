@@ -244,28 +244,355 @@ function rowToInstalled(data: string): InstalledSkill | null {
   try { const value: unknown = JSON.parse(data); return value && typeof value === "object" ? value as InstalledSkill : null; }
   catch { return null; }
 }
+// Stored name shape grading (gap found 2026-12-09, hourly
+// run 16:04 EST): rowToInstalled cast each stored row's
+// JSON straight to InstalledSkill with no grades at all,
+// so a stored name rode the fold ungraded while name IS
+// the install's key and identity - it is the row's
+// primary key, installedSkills feeds the dashboard status
+// and the skill curator, skillRemoveBlocker /
+// findInstalledSkill name the registry by it,
+// updateInstalledSkill patches by it, and
+// removeInstalledSkill joins it into the filesystem path
+// it recursively deletes, so a traversal name is a path,
+// not a label. Proven against the built dist on scratch
+// beside one clean install: records stored with name "",
+// " Alpha-Skill", "ALPHA-SKILL", "a b", "../escape",
+// "a/b", "-bad", "_bad", 42, null, true, {}, [], or a
+// 101-char string all read back raw through
+// installedSkills() unnamed, and a record stored with
+// name absent read back with the field silently missing.
+// The writers grade the shape by construction -
+// installSkill, the only creation writer, takes its name
+// from parseSkillMetadata, which refuses any name over
+// 100 chars or not matching /^[a-z0-9][a-z0-9_-]*$/, and
+// the legacy migration imports only a record whose name
+// is a non-empty string, keyed by that name (its fixtures
+// carry ordinary names inside that shape) - the read fold
+// is the one place it rides bare. The readers
+// (installedSkills and findInstalledRow - rowToInstalled's
+// only consumers) now grade every returned record through
+// assertInstalledSkillName (a string of length 1..100
+// matching /^[a-z0-9][a-z0-9_-]*$/ - the writers' exact
+// shape; anything else dies on "Installed skill name is
+// not a valid skill name", shape only, never a value - a
+// name can be pasted into operator surfaces, so the stored
+// value never enters an error), with the grade running
+// after both doors' store-touch try closes (the links
+// precedent: a shape failure is not a store failure and
+// ledgers no skill-installs-store-failed line of its own),
+// propagating plainly into every caller's standing catch.
+// updateInstalledSkill and removeInstalledSkill ride
+// findInstalledRow, so a write against a misshapen record
+// fails at its read instead of patching blind or deleting
+// by a misshapen path. rowToInstalled keeps its torn-JSON
+// contract (an unparseable row still reads as no install;
+// only a parsed record is graded). This opens the skill
+// installs registry grading series at its first field.
+export function assertInstalledSkillName(record: InstalledSkill): void {
+  const name = (record as { name?: unknown }).name;
+  if (typeof name !== "string" || name.length < 1 || name.length > 100 || !/^[a-z0-9][a-z0-9_-]*$/.test(name)) throw new Error("Installed skill name is not a valid skill name");
+}
+// Stored source shape grading (gap found 2026-12-09, hourly
+// run 17:04 EST): the name grade above left source riding
+// the fold ungraded beside it, while source IS the
+// install's provenance - the GitHub owner/repo the skill
+// was fetched from. installedSkills feeds the dashboard
+// status and the CLI skills views, the install / remove
+// ledger summaries print the source as the install's
+// origin, and findInstalledSkill serves the whole record
+// to the remove door and the curator, so a misshapen
+// source serves a false origin for a skill SAM trusts as
+// reference, and a non-string source folds into those
+// summaries as "42" / "[object Object]" dressed as
+// provenance. Proven against the built dist on scratch
+// beside one clean install: records stored with source
+// "", "acme", "acme/", "/widgets", "acme/widgets/extra",
+// "ac.me/widgets", "a b/widgets", "acme/wid gets",
+// "acme/widgets ", " acme/widgets", "acme//widgets", 42,
+// null, true, {}, [], or 123.5 all read back raw through
+// installedSkills() unnamed, and a record stored with
+// source absent read back with the field silently
+// missing. The writers grade the shape by construction -
+// installSkill, the only creation writer, sets source to
+// owner + "/" + repo from fetchSkillCandidates, where
+// parseSkillRef binds both segments to [A-Za-z0-9_.-]+
+// and then refuses an owner containing a dot outright
+// (GitHub names never contain a dot), and the legacy
+// migration imports records as stored keyed only by name
+// (its fixtures, "owner/repo", and the live installs sit
+// inside that shape) - the read fold is the one place it
+// rides bare. The readers (installedSkills and
+// findInstalledRow) now grade every returned record
+// through assertInstalledSkillSource beside
+// assertInstalledSkillName (a string matching
+// /^[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+$/ - exactly one slash
+// joining a dot-free owner and a repo, the writers' exact
+// shape; anything else dies on "Installed skill source is
+// not a valid skill source", shape only, never a value -
+// a source can be pasted into operator surfaces, so the
+// stored value never enters an error), with the grade
+// running after both doors' store-touch try closes (the
+// name precedent: a shape failure is not a store failure
+// and ledgers no skill-installs-store-failed line of its
+// own), propagating plainly into every caller's standing
+// catch. updateInstalledSkill and removeInstalledSkill
+// ride findInstalledRow, so a write against a misshapen
+// record fails at its read instead of summarizing or
+// removing by a false origin. rowToInstalled keeps its
+// torn-JSON contract. This is the skill installs registry
+// grading series' second field, after name.
+export function assertInstalledSkillSource(record: InstalledSkill): void {
+  const source = (record as { source?: unknown }).source;
+  if (typeof source !== "string" || !/^[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+$/.test(source)) throw new Error("Installed skill source is not a valid skill source");
+}
+// Stored ref shape grading (gap found 2026-12-09, hourly
+// run 18:04 EST): the name and source grades above left
+// ref riding the fold ungraded beside them, while ref IS
+// the install's exact re-install reference - the
+// owner/repo[@skill] string installSkill was invoked
+// with. installedSkills feeds the dashboard status and
+// the CLI skills views, and findInstalledSkill serves
+// the whole record to the remove door and the curator,
+// so a misshapen ref serves a false, unusable re-install
+// reference for a skill SAM trusts as reference, and a
+// non-string ref folds into those surfaces as "42" /
+// "[object Object]" dressed as a reference. Proven
+// against the built dist on scratch beside one clean
+// install: records stored with ref "", "acme", "acme/",
+// "/widgets", "ac.me/widgets@x", "acme/widgets@",
+// "acme/widgets@a b", "acme//widgets",
+// "acme/widgets/extra/more", " acme/widgets",
+// "acme/widgets ", "acme/widgets@@x", 42, null, true,
+// {}, [], or 123.5 all read back raw through
+// installedSkills() unnamed, and a record stored with
+// ref absent read back with the field silently missing.
+// The writers grade the shape by construction -
+// installSkill, the only creation writer, stores its ref
+// argument verbatim, and that argument reaches the
+// record only after fetchSkillCandidates runs
+// parseSkillRef over it, which binds owner / repo /
+// optional skill segments to [A-Za-z0-9_.-]+ joined by
+// exactly one slash and an optional @ or / skill
+// segment, and refuses an owner containing a dot
+// outright (GitHub names never contain a dot); the refs
+// SAM itself composes (the search installRef, source +
+// "@" + skillId) and all four live installs are the
+// unpadded exact form of that shape, and the legacy
+// migration imports records as stored keyed only by
+// name (its fixtures, "owner/repo", sit inside that
+// shape) - the read fold is the one place it rides bare.
+// The readers (installedSkills and findInstalledRow) now
+// grade every returned record through
+// assertInstalledSkillRef beside assertInstalledSkillName
+// and assertInstalledSkillSource (a string matching
+// /^[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+(?:[@/][A-Za-z0-9_.-]+)?$/
+// - exactly one slash joining a dot-free owner and a
+// repo, with an optional @ or / skill segment, the
+// writers' exact shape; anything else dies on "Installed
+// skill ref is not a valid skill ref", shape only, never
+// a value - a ref can be pasted into operator surfaces,
+// so the stored value never enters an error), with the
+// grade running after both doors' store-touch try closes
+// (the name precedent: a shape failure is not a store
+// failure and ledgers no skill-installs-store-failed
+// line of its own), propagating plainly into every
+// caller's standing catch. updateInstalledSkill and
+// removeInstalledSkill ride findInstalledRow, so a write
+// against a misshapen record fails at its read instead
+// of patching or removing by a false reference.
+// rowToInstalled keeps its torn-JSON contract. This is
+// the skill installs registry grading series' third
+// field, after name and source.
+export function assertInstalledSkillRef(record: InstalledSkill): void {
+  const ref = (record as { ref?: unknown }).ref;
+  if (typeof ref !== "string" || !/^[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+(?:[@/][A-Za-z0-9_.-]+)?$/.test(ref)) throw new Error("Installed skill ref is not a valid skill ref");
+}
+// Stored files shape grading (gap found 2026-12-09, hourly
+// run 19:04 EST): the name, source, and ref grades above
+// left files riding the fold ungraded beside them, while
+// files IS the install's written-file count - the size
+// fact of the install. installedSkills feeds the dashboard
+// status and the CLI skills views, and findInstalledSkill
+// serves the whole record to the remove door and the
+// curator, so a misshapen files serves a false size for a
+// skill SAM trusts as reference, and a non-number files
+// folds into those surfaces as "many" / "[object Object]"
+// dressed as a count. Proven against the built dist on
+// scratch beside one clean install: records stored with
+// files 0, -1, 42.5, 1000, "2", "many", null, true, {},
+// or [] all read back raw through installedSkills()
+// unnamed, and a record stored with files absent read
+// back with the field silently missing. The writers grade
+// the shape by construction - installSkill, the only
+// creation writer, counts written starting at the
+// SKILL.md write and adds one per additional file written
+// out of files.slice(0, MAX_FILES) with MAX_FILES 40, and
+// inserts the record only after that counting completes,
+// so a stored files is an integer from 1 to 41; the
+// legacy migration imports records as stored keyed only
+// by name (its fixtures, files 1, and all four live
+// installs, files 1 / 4 / 1 / 1, sit inside that shape) -
+// the read fold is the one place it rides bare. The
+// readers (installedSkills and findInstalledRow) now
+// grade every returned record through
+// assertInstalledSkillFiles beside
+// assertInstalledSkillName, assertInstalledSkillSource,
+// and assertInstalledSkillRef (an integer from 1 to 41 -
+// the writers' exact shape; anything else dies on
+// "Installed skill files is not a valid file count",
+// shape only, never a value - a count can be pasted into
+// operator surfaces, so the stored value never enters an
+// error), with the grade running after both doors'
+// store-touch try closes (the name precedent: a shape
+// failure is not a store failure and ledgers no
+// skill-installs-store-failed line of its own),
+// propagating plainly into every caller's standing catch.
+// updateInstalledSkill and removeInstalledSkill ride
+// findInstalledRow, so a write against a misshapen record
+// fails at its read instead of patching or removing by a
+// false count. rowToInstalled keeps its torn-JSON
+// contract. This is the skill installs registry grading
+// series' fourth field, after name, source, and ref.
+export function assertInstalledSkillFiles(record: InstalledSkill): void {
+  const files = (record as { files?: unknown }).files;
+  if (typeof files !== "number" || !Number.isInteger(files) || files < 1 || files > 41) throw new Error("Installed skill files is not a valid file count");
+}
+// Stored installedAt shape grading (gap found 2026-12-09, hourly
+// run 20:04 EST): the name, source, ref, and files grades above
+// left installedAt riding the fold ungraded beside them, while
+// installedAt IS the install's birth stamp. installedSkills
+// feeds the dashboard status and the CLI skills views, the
+// dashboard renders it as the install date
+// (new Date(s.installedAt).toLocaleDateString()), and
+// findInstalledSkill serves the whole record to the remove door
+// and the curator, so a misshapen installedAt serves a false
+// install date for a skill SAM trusts as reference, and a
+// non-string installedAt folds into those surfaces as "42" /
+// "[object Object]" dressed as a stamp (a numeric 42 even
+// renders as a 1970 date). Proven against the built dist on
+// scratch beside one clean install: records stored with
+// installedAt 42, "", "not-a-date", null, true, {}, [], 123.5,
+// or "2026-13-45T99:99:99.999Z" all read back raw through
+// installedSkills() unnamed, and a record stored with
+// installedAt absent read back with the field silently missing.
+// The writers grade the shape by construction - installSkill,
+// the only creation writer, stamps installedAt with
+// new Date().toISOString() at the moment it inserts the
+// record, and the legacy migration imports records as stored
+// keyed only by name (its fixtures, "2026-11-10T13:13:29.115Z"
+// and "2026-11-01T00:00:00Z", and all four live installs sit
+// inside that shape) - the read fold is the one place it rides
+// bare. The readers (installedSkills and findInstalledRow) now
+// grade every returned record through
+// assertInstalledSkillInstalledAt beside
+// assertInstalledSkillName, assertInstalledSkillSource,
+// assertInstalledSkillRef, and assertInstalledSkillFiles (a
+// string Date.parse reads to a finite time - the writers'
+// exact shape, the links created_at precedent: shape plus
+// parseability, never a value ruling; anything else dies on
+// "Installed skill installedAt is not a valid timestamp",
+// shape only, never a value - a stamp can be pasted into
+// operator surfaces, so the stored value never enters an
+// error), with the grade running after both doors' store-touch
+// try closes (the name precedent: a shape failure is not a
+// store failure and ledgers no skill-installs-store-failed
+// line of its own), propagating plainly into every caller's
+// standing catch. updateInstalledSkill and removeInstalledSkill
+// ride findInstalledRow, so a write against a misshapen record
+// fails at its read instead of patching or removing by a false
+// stamp. rowToInstalled keeps its torn-JSON contract. This is
+// the skill installs registry grading series' fifth field,
+// after name, source, ref, and files.
+export function assertInstalledSkillInstalledAt(record: InstalledSkill): void {
+  const installedAt = (record as { installedAt?: unknown }).installedAt;
+  if (typeof installedAt !== "string" || !Number.isFinite(Date.parse(installedAt))) throw new Error("Installed skill installedAt is not a valid timestamp");
+}
+// Stored actor shape grading (gap found 2026-12-09, hourly
+// run 21:04 EST): the name, source, ref, files, and
+// installedAt grades above left actor riding the fold
+// ungraded beside them, while actor IS the install's
+// attribution - who installed the skill (the profile whose
+// gate approval executed it, or the operator at the CLI).
+// installedSkills feeds the dashboard status and the CLI
+// skills views, and findInstalledSkill serves the whole
+// record to the remove door and the curator, so a
+// misshapen actor serves false attribution for a skill
+// SAM trusts as reference, and a non-string actor folds
+// into those surfaces as "42" / "[object Object]" dressed
+// as an installer. Proven against the built dist on
+// scratch beside one clean install: records stored with
+// actor "", "Dip", "DIP", " sam", "sam ", "a b", "-bad",
+// "9bad", "../escape", "a/b", "_bad", a 65-char string,
+// 42, null, true, {}, [], or 123.5 all read back raw
+// through installedSkills() unnamed, and a record stored
+// with actor absent read back with the field silently
+// missing. The writers grade the shape by construction -
+// installSkill, the only creation writer, stores its
+// opts.actor verbatim, and its only callers grade that
+// shape: the ONE gate path (applyDecision) passes the
+// proposal's actor, which proposeAction validated against
+// /^[a-z][a-z0-9._-]{0,63}$/ (the sam core name rides the
+// same pattern), the CLI install door passes the literal
+// "operator", and the legacy migration imports records as
+// stored keyed only by name (its fixtures, "dip" /
+// "operator" / "sam", and all four live installs, actor
+// "dip", sit inside that shape) - the read fold is the
+// one place it rides bare. The readers (installedSkills
+// and findInstalledRow) now grade every returned record
+// through assertInstalledSkillActor beside
+// assertInstalledSkillName, assertInstalledSkillSource,
+// assertInstalledSkillRef, assertInstalledSkillFiles, and
+// assertInstalledSkillInstalledAt (a string matching
+// /^[a-z][a-z0-9._-]{0,63}$/ - the writers' exact shape,
+// shape only, never a registry-existence ruling: a
+// well-formed actor naming a since-removed profile still
+// reads back exactly, the background-actor precedent;
+// anything else dies on "Installed skill actor is not a
+// valid actor", shape only, never a value - an actor can
+// be pasted into operator surfaces, so the stored value
+// never enters an error), with the grade running after
+// both doors' store-touch try closes (the name precedent:
+// a shape failure is not a store failure and ledgers no
+// skill-installs-store-failed line of its own),
+// propagating plainly into every caller's standing catch.
+// updateInstalledSkill and removeInstalledSkill ride
+// findInstalledRow, so a write against a misshapen record
+// fails at its read instead of patching or removing by a
+// false attribution. rowToInstalled keeps its torn-JSON
+// contract. This is the skill installs registry grading
+// series' sixth and final field, after name, source, ref,
+// files, and installedAt; grading it closes the series.
+export function assertInstalledSkillActor(record: InstalledSkill): void {
+  const actor = (record as { actor?: unknown }).actor;
+  if (typeof actor !== "string" || !/^[a-z][a-z0-9._-]{0,63}$/.test(actor)) throw new Error("Installed skill actor is not a valid actor");
+}
 function storeExists(root: string): boolean {
   return existsSync(installsDbFile(root)) || existsSync(installsFile(root));
 }
 export function installedSkills(root: string): InstalledSkill[] {
   if (!storeExists(root)) return [];
   const db = openInstallsGuarded(root, "read");
+  const items: InstalledSkill[] = [];
   try {
     const rows = db.prepare("SELECT data FROM skill_installs ORDER BY rowid").all() as Array<{ data: string }>;
-    const items: InstalledSkill[] = [];
     for (const row of rows) { const rec = rowToInstalled(row.data); if (rec) items.push(rec); }
-    return items;
   } catch (error) { failSkillInstallsStore(root, "read", error); }
   finally { db.close(); }
+  for (const rec of items) { assertInstalledSkillName(rec); assertInstalledSkillSource(rec); assertInstalledSkillRef(rec); assertInstalledSkillFiles(rec); assertInstalledSkillInstalledAt(rec); assertInstalledSkillActor(rec); }
+  return items;
 }
 function findInstalledRow(root: string, name: string): InstalledSkill | null {
   if (!storeExists(root)) return null;
   const db = openInstallsGuarded(root, "read");
+  let rec: InstalledSkill | null = null;
   try {
     const row = db.prepare("SELECT data FROM skill_installs WHERE name = ?").get(name) as { data: string } | undefined;
-    return row ? rowToInstalled(row.data) : null;
+    rec = row ? rowToInstalled(row.data) : null;
   } catch (error) { failSkillInstallsStore(root, "read", error); }
   finally { db.close(); }
+  if (rec) { assertInstalledSkillName(rec); assertInstalledSkillSource(rec); assertInstalledSkillRef(rec); assertInstalledSkillFiles(rec); assertInstalledSkillInstalledAt(rec); assertInstalledSkillActor(rec); }
+  return rec;
 }
 function insertInstalledRow(root: string, rec: InstalledSkill): void {
   const db = openInstallsGuarded(root, "write");

@@ -94,7 +94,7 @@ function deadlineStub(mode: "throw" | "ledger") {
         return { content: "Work that ran before the stop: sam_code, sam_code, sam_reach, sam_workspace_list, sam_code. Nothing was deleted, and the turn is on my activity record.", calls: [] };
       }
       if (step === 1) return { content: null, calls: [{ id: "c1", name: "sam_code", args: { action: "write", path: "a.txt", content: "hello" } }] };
-      await sleep(150);
+      await sleep(1000);
       return { content: null, calls: [{ id: "c" + step, name: "sam_workspace_list", args: {} }] };
     },
   } as unknown as OpenAICompatibleProvider;
@@ -105,7 +105,18 @@ for (const mode of ["throw", "ledger"] as const) {
     const { parent, root } = codeFixture();
     try {
       const chatId = "chat-closeout-" + mode;
-      const control = createTurnControl(root, chatId, { deadlineMs: 250 });
+      // The scenario's invariant is: the code write lands,
+      // several busy rounds pass, then the deadline trips.
+      // The write round is unslept (pure execution), the busy
+      // rounds sleep 1000ms each, and the deadline sits at
+      // 5000ms - so the write has ~25x headroom over its
+      // loaded latency and the deadline can only trip several
+      // rounds in. The old shape (250ms deadline, 150ms
+      // rounds) let a loaded box spend the whole deadline on
+      // the first round's execution, closing the turn before
+      // the write ever ran and failing the heads-up assertion
+      // on a healthy build.
+      const control = createTurnControl(root, chatId, { deadlineMs: 5000 });
       const fake = deadlineStub(mode);
       const reply = await ownToolsChat(root, "sam", fake, "test-model",
         [{ role: "user", content: "Please write a.txt for me and keep polishing it" }],

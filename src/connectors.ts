@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDatabase } from "./sqlite.js";
 import { readActivity, recordActivity } from "./activity.js";
-import { getVaultCredentialValue, vaultCredentialBlocker, vaultConnectorUseLedgerSummary } from "./vault.js";
+import { getVaultCredentialValue, vaultCredentialBlocker, vaultConnectorUseLedgerSummary, VAULT_NAME_RE } from "./vault.js";
 import { errorReason } from "./telegram.js";
 
 // A connector's credential comes from exactly one of two places:
@@ -172,6 +172,253 @@ export function assertConnectorEnabled(connector:Connector):void{
  const enabled=(connector as {enabled?:unknown}).enabled;
  if(typeof enabled!=="boolean"){
   const error=new Error("Connector enabled is not a boolean") as Error&{connectorShape?:boolean};
+  error.connectorShape=true;
+  throw error;
+ }
+}
+// The credential-source grade (gap found 2026-12-07,
+// hourly run 01:04 EST): rowToConnector cast each stored
+// row's JSON straight to Connector, so tokenEnv and
+// vaultKey rode the fold ungraded while together they
+// ARE the connector's credential source -
+// resolveConnectorCredential resolves a truthy vaultKey
+// against the vault by name, else reads
+// process.env[tokenEnv] as the credential that goes
+// into the MCP exchange's Authorization header. Proven
+// against the built dist on scratch beside one clean
+// control: a connector stored with tokenEnv "PATH" read
+// back raw and the resolver yielded the PATH value
+// itself as the connector credential (an arbitrary
+// environment variable becomes the credential - the
+// channel tokenEnv class, one store over); a lowercase
+// tokenEnv silently resolved to nothing; tokenEnv 42
+// and tokenEnv "" with no vaultKey read back raw,
+// credential-less and unnamed; vaultKey "Bridge_Key"
+// (a non-slug) read back raw and silently resolved to
+// nothing (the vault reader matches exact slugs only);
+// vaultKey 42 read back raw; and a record carrying BOTH
+// a valid vault slug and a valid env name read back raw
+// with the vault silently winning, the env name dead
+// data no writer ever stores. The writers grade the
+// source by construction (addConnector stores exactly
+// an envPattern tokenEnv and no vaultKey;
+// addConnectorVault stores tokenEnv "" and a vaultKey
+// naming a deposited credential, whose writer-side
+// shape is the vault's own VAULT_NAME_RE slug) - the
+// read fold was the one place the pair rode bare. The
+// readers (connectors(), findConnectorRow -
+// rowToConnector's only consumers) now grade every
+// returned record through assertConnectorCredential
+// beside assertConnectorAllowedTools and
+// assertConnectorEnabled (exactly ONE source, in the
+// writers' shapes: a VAULT_NAME_RE vaultKey paired with
+// an empty-or-absent tokenEnv, or no vaultKey - absent
+// or null - paired with an envPattern tokenEnv;
+// anything else dies on "Connector credential source is
+// not a valid credential source", shape only, never a
+// value - credential names are authorization data and
+// never enter an error), with the grade running after
+// both doors' store-touch try closes so a shape failure
+// ledgers no connector-failed line of its own
+// (failConnector skips the ledger for a shape-tagged
+// error). A vault key naming a credential the vault no
+// longer holds keeps its standing credential-absent
+// read at call time (existence is not shape; the
+// resolver already fails closed on it). updateConnector
+// rides findConnectorRow, so a write against a
+// misshapen record fails at its read instead of
+// patching blind. rowToConnector keeps its torn-JSON
+// contract (an unparseable row still reads as no
+// connector; only a parsed record is graded).
+export function assertConnectorCredential(connector:Connector):void{
+ const vaultKey=(connector as {vaultKey?:unknown}).vaultKey;
+ const tokenEnv=(connector as {tokenEnv?:unknown}).tokenEnv;
+ const vaultOk=typeof vaultKey==="string"&&VAULT_NAME_RE.test(vaultKey);
+ const valid=vaultOk
+  ? tokenEnv===""||tokenEnv===undefined
+  : (vaultKey===undefined||vaultKey===null)&&typeof tokenEnv==="string"&&envPattern.test(tokenEnv);
+ if(!valid){
+  const error=new Error("Connector credential source is not a valid credential source") as Error&{connectorShape?:boolean};
+  error.connectorShape=true;
+  throw error;
+ }
+}
+// The name grade (gap found 2026-12-07, hourly run
+// 02:04 EST): rowToConnector cast each stored row's JSON
+// straight to Connector, so name rode the fold ungraded
+// while name IS the connector's human identity and its
+// name-addressing key (addConnector's duplicate check is
+// c.name === name, connectorPinId / connectorPinBlocker
+// match and fold c.name, connector-pairing's rebind
+// refusal is c.name === name, stack watch names its
+// connector pick, status / CLI / self-audit print it
+// raw). Proven against the built dist on scratch beside
+// one clean control: a connector stored with name 42
+// read back raw and connectorPinBlocker died on a raw
+// TypeError ((value ?? '').toLowerCase is not a
+// function) at the pin gate; name "" read back raw with
+// a blank registry label in the pin refusal; "Bad\nName!"
+// and a 65-char name read back raw; null and an absent
+// name read back raw unnamed. The writers grade the
+// shape by construction (addConnector and
+// addConnectorVault both refuse a name failing
+// namePattern) - the read fold was the one place it
+// rode bare. The readers (connectors(), findConnectorRow
+// - rowToConnector's only consumers) now grade every
+// returned record through assertConnectorName beside
+// assertConnectorAllowedTools, assertConnectorEnabled,
+// and assertConnectorCredential (a string matching the
+// writers' namePattern passes; anything else dies on
+// "Connector name is not a valid connector name", shape
+// only, never a value), with the grade running after
+// both doors' store-touch try closes so a shape failure
+// ledgers no connector-failed line of its own
+// (failConnector skips the ledger for a shape-tagged
+// error). No diagnostic exemption is needed (the
+// channel-name precedent's heartbeat gate has no
+// connector analogue: the one defensive reader, code.ts's
+// env-name scrub, already wraps connectors() in
+// try/catch, and the pin gate that died rides
+// connectors() itself, so the grade fixes it at the
+// source). updateConnector rides findConnectorRow, so a
+// write against a misshapen record fails at its read
+// instead of patching blind. rowToConnector keeps its
+// torn-JSON contract (an unparseable row still reads as
+// no connector; only a parsed record is graded).
+export function assertConnectorName(connector:Connector):void{
+ const name=(connector as {name?:unknown}).name;
+ if(typeof name!=="string"||!namePattern.test(name)){
+  const error=new Error("Connector name is not a valid connector name") as Error&{connectorShape?:boolean};
+  error.connectorShape=true;
+  throw error;
+ }
+}
+// The url grade (gap found 2026-12-07, hourly run
+// 03:04 EST): rowToConnector cast each stored row's JSON
+// straight to Connector, so url rode the fold ungraded
+// while url IS the connector's endpoint (exchange
+// fetches it with the resolved credential in the
+// Authorization header, and the registry read serves it
+// raw to the status payload, the CLI, self-audit, stack
+// watch's connector pick, and spawn validation). The
+// call seams (getConnector, mcpCall, testConnector)
+// re-run allowedUrl, so a misshapen string died there
+// on named errors - but the registry read never graded,
+// and a non-string or unparseable url died at the call
+// seam on a raw TypeError. Proven against the built
+// dist on scratch beside one clean control: url 42,
+// "", "not a url", null, and an absent url all read
+// back raw through connectors() and getConnector died
+// on a raw "TypeError: Invalid URL" for each; a url
+// carrying embedded credentials and one carrying a
+// query token read back raw through connectors() (a
+// credential spelled into an endpoint is served to
+// every print surface that reads the registry); a
+// non-loopback http url and an https url with an
+// explicit port read back raw the same way. The
+// writers grade the shape by construction (addConnector
+// and addConnectorVault both store only allowedUrl's
+// normalized return) - the read fold was the one place
+// it rode bare. The readers (connectors(),
+// findConnectorRow - rowToConnector's only consumers)
+// now grade every returned record through
+// assertConnectorUrl beside assertConnectorAllowedTools,
+// assertConnectorEnabled, assertConnectorCredential,
+// and assertConnectorName: the writers' STRUCTURAL
+// shape only (a string that parses as a URL, carrying
+// no username, password, hash, or search, and either a
+// loopback host on plain http with an explicit port or
+// any other host on https with no port; anything else
+// dies on "Connector url is not a valid MCP endpoint
+// URL", shape only, never a value - an endpoint can
+// carry a credential in its userinfo or query, so the
+// stored value never enters an error), with the grade
+// running after both doors' store-touch try closes so
+// a shape failure ledgers no connector-failed line of
+// its own (failConnector skips the ledger for a
+// shape-tagged error). The env / pair allowlist
+// membership is NOT graded: it is an environment fact,
+// not a shape (the credential grade's
+// existence-is-not-shape rule) - a host the operator
+// later de-allowlistes keeps its standing call-time
+// refusal, because allowedUrl still runs at
+// getConnector, mcpCall, and testConnector exactly as
+// before. updateConnector rides findConnectorRow, so a
+// write against a misshapen record fails at its read
+// instead of patching blind. rowToConnector keeps its
+// torn-JSON contract (an unparseable row still reads as
+// no connector; only a parsed record is graded). With
+// this grade the connector registry's five stored
+// fields are all graded at the read seams.
+export function assertConnectorUrl(connector:Connector):void{
+ const url=(connector as {url?:unknown}).url;
+ let valid=false;
+ if(typeof url==="string"&&url){
+  try{
+   const u=new URL(url);
+   if(!u.username&&!u.password&&!u.hash&&!u.search){
+    const host=u.hostname.toLowerCase();
+    const loopback=host==="127.0.0.1"||host==="localhost"||host==="::1";
+    valid=loopback?(u.protocol==="http:"&&!!u.port):(u.protocol==="https:"&&!u.port);
+   }
+  }catch{valid=false;}
+ }
+ if(!valid){
+  const error=new Error("Connector url is not a valid MCP endpoint URL") as Error&{connectorShape?:boolean};
+  error.connectorShape=true;
+  throw error;
+ }
+}
+// The id grade (gap found 2026-12-08, hourly run
+// 22:04 EST): rowToConnector cast each stored row's JSON
+// straight to Connector, so id rode the fold ungraded
+// beside the allowedTools, enabled, credential, name,
+// and url grades while id IS the connector's key: the
+// store's primary key, the handle getConnector,
+// updateConnector, and removeConnector address a
+// connector by, the handle connector pins resolve
+// through (connectorPinId matches c.id, profiles pin a
+// connector by it, spawn validation re-checks it), and
+// the value the status payload and CLI views print as
+// the connector's identity, so a stored record whose
+// data id is misshapen claims a key that is not the key
+// of the row that holds it, or no key at all. Proven
+// against the built dist on scratch beside one clean
+// control: connectors stored with id 42, "", "   ",
+// " padded", "padded ", null, true, {}, [], or absent
+// all read back raw through connectors() AND
+// getConnector unnamed. The writers' only stored shape
+// is a real key: addConnector and addConnectorVault
+// stamp a randomUUID, updateConnector forces the
+// current id on every patch, and the legacy migration
+// imports connectors.json rows checking only a
+// non-empty string id, so every record the writers
+// store carries a string that is its own trim and at
+// least one character, the same shape this codebase's
+// other id grades measure (channels, drafts, bindings,
+// minis). The readers (connectors(), findConnectorRow
+// - rowToConnector's only consumers) now grade every
+// returned record through assertConnectorId beside the
+// five standing grades, in the same positions those
+// grades occupy (anything else dies on "Connector id
+// is not a valid connector id", shape only, never a
+// value - an id can be pasted into operator surfaces,
+// so the stored value never enters an error), with the
+// grade running after both doors' store-touch try
+// closes so a shape failure ledgers no
+// connector-failed line of its own (failConnector
+// skips the ledger for a shape-tagged error).
+// updateConnector rides findConnectorRow, so a write
+// against a misshapen record fails at its read instead
+// of patching blind. rowToConnector keeps its
+// torn-JSON contract (an unparseable row still reads
+// as no connector; only a parsed record is graded).
+// With this grade the connector registry's six stored
+// fields are all graded at the read seams.
+export function assertConnectorId(connector:Connector):void{
+ const id=(connector as {id?:unknown}).id;
+ if(typeof id!=="string"||id!==id.trim()||id.length<1){
+  const error=new Error("Connector id is not a valid connector id") as Error&{connectorShape?:boolean};
   error.connectorShape=true;
   throw error;
  }
@@ -364,12 +611,16 @@ export function connectors(root:string):Connector[]{
   for(const row of rows){const connector=rowToConnector(row.data);if(connector)items.push(connector);}
  }catch(error){failConnector(root,"read",error);}
  finally{db!.close();}
- // The allowed-tools and enabled grades (see
- // assertConnectorAllowedTools / assertConnectorEnabled)
- // run after the store touch closes: a shape failure is
- // not a store failure and ledgers no connector-failed
- // line of its own.
- for(const connector of items){assertConnectorAllowedTools(connector);assertConnectorEnabled(connector);}
+ // The allowed-tools, enabled, credential-source,
+ // name, url, and id grades (see
+ // assertConnectorAllowedTools /
+ // assertConnectorEnabled / assertConnectorCredential /
+ // assertConnectorName / assertConnectorUrl /
+ // assertConnectorId) run after
+ // the store touch closes: a shape failure is not a
+ // store failure and ledgers no connector-failed line
+ // of its own.
+ for(const connector of items){assertConnectorAllowedTools(connector);assertConnectorEnabled(connector);assertConnectorCredential(connector);assertConnectorName(connector);assertConnectorUrl(connector);assertConnectorId(connector);}
  return items;
 }
 // The connector-pin field gate (gap found 2026-11-25,
@@ -427,11 +678,15 @@ function findConnectorRow(root:string,id:string):Connector|null{
   const row=db.prepare("SELECT data FROM connectors WHERE id = ?").get(id) as {data:string}|undefined;
   found=row?rowToConnector(row.data):null;
  }finally{db.close();}
- // The allowed-tools and enabled grades (see
- // assertConnectorAllowedTools / assertConnectorEnabled)
- // run after the store touch closes, for the same reason
- // as in connectors().
- if(found){assertConnectorAllowedTools(found);assertConnectorEnabled(found);}
+ // The allowed-tools, enabled, credential-source,
+ // name, url, and id grades (see
+ // assertConnectorAllowedTools /
+ // assertConnectorEnabled / assertConnectorCredential /
+ // assertConnectorName / assertConnectorUrl /
+ // assertConnectorId) run after
+ // the store touch closes, for the same reason as in
+ // connectors().
+ if(found){assertConnectorAllowedTools(found);assertConnectorEnabled(found);assertConnectorCredential(found);assertConnectorName(found);assertConnectorUrl(found);assertConnectorId(found);}
  return found;
 }
 function insertConnectorRow(root:string,item:Connector):void{

@@ -100,6 +100,16 @@ test("delegate gate: an env-named binary that is not a file does not satisfy the
 
 test("delegate gate: a named fake binary satisfies the gate and the same spec proposes - the gate is a read, not a latch", () => {
   const f = fixture();
+  // The propose callback is the real proposeAction, and the
+  // action gate re-validates the delegate detail against
+  // process.env (the production door has no injected env), so
+  // the named binary must be installed there too, with the
+  // previous value restored after. Without this the test only
+  // passed on machines with an ambient codex on PATH (it
+  // failed every clean CI run); the injected-env assertions
+  // below are unchanged.
+  const prev = process.env.SAM_CODEX_BIN;
+  process.env.SAM_CODEX_BIN = f.fake;
   try {
     const env = { PATH: f.emptyEnv.PATH, SAM_CODEX_BIN: f.fake } as NodeJS.ProcessEnv;
     assert.equal(delegateBinary("codex", env), f.fake);
@@ -107,7 +117,10 @@ test("delegate gate: a named fake binary satisfies the gate and the same spec pr
     assert.equal(job.status, "pending");
     assert.equal(listDelegations(f.root).length, 1);
     assert.equal(listActions(f.root).filter(a => a.kind === "delegate" && a.status === "pending").length, 1);
-  } finally { f.cleanup(); }
+  } finally {
+    if (prev === undefined) delete process.env.SAM_CODEX_BIN; else process.env.SAM_CODEX_BIN = prev;
+    f.cleanup();
+  }
 });
 
 test("delegate gate: a binary found on PATH satisfies the gate with no env name set", () => {

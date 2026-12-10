@@ -253,13 +253,455 @@ function failDoor(root:string,phase:DoorPhase,error:unknown):never{
   throw error;
 }
 
+// Stored enabled shape grading (gap found 2026-12-07, hourly run
+// 05:04 EST, proven in that run's research): rowToDoor casts each
+// stored row's JSON straight to Door, so enabled rode the fold
+// ungraded while enabled IS the door's on/off switch for a P10
+// bearer credential, and every consumer reads it by truthiness,
+// not by exact boolean (doorLive gates doorForKey, doorModeForKey,
+// doorHomeLink, and doorEnabled; listDoors prints it raw into the
+// P10 audit; describeDoorState prints it into door-off refusals).
+// Beside one clean control, a door stored with enabled "false"
+// (the string) still resolved its key through doorForKey and read
+// doorEnabled true - a door the operator disabled comes back if
+// the stored flag is a truthy misshape; enabled 42 read the same;
+// enabled null, absent, and 0 read back raw and read as disabled
+// only by falsy accident. The writers grade the shape by
+// construction (issueDoorKey writes enabled: true, a real boolean,
+// and disableDoor writes enabled: false) - the read fold is the
+// one place it rides bare. The central load() fold (the ONE read
+// every door surface rides: readDoorStore, listDoors, doorForKey,
+// doorModeForKey, doorHomeLink, doorEnabled, doorOffBlocker,
+// peekSessionChat, rotateSessionChat) now grades every door it
+// returns through assertDoorEnabled (a real boolean passes, true
+// and false both standing reads; anything else dies on "Door
+// enabled is not a boolean", shape only, never the value - a door
+// record never enters an error, a door key is a P10 bearer
+// credential), with the grade running after load's store touch
+// closes (the channels / connectors enabled precedent: a shape
+// failure is not a store failure and ledgers no door-failed line
+// of its own), propagating plainly into every caller's standing
+// catch. disableDoor grades its own direct rowToDoor read the
+// same way, so a write against a misshapen record fails at its
+// read instead of patching blind. Per-record isolation is
+// impossible by the fold's own logic: load() folds the whole
+// registry into key resolution, so a skipped record would
+// silently drop (or silently keep) a bearer door. rowToDoor
+// keeps its torn-JSON contract (an unparseable row still reads
+// as no door; only a parsed record is graded).
+export function assertDoorEnabled(door:Door):void{
+  if(typeof door.enabled!=="boolean")throw new Error("Door enabled is not a boolean");
+}
+
+// Stored mode shape grading (gap found 2026-12-07, hourly run
+// 06:04 EST, proven in that run's research): rowToDoor casts
+// each stored row's JSON straight to Door, so mode rode the
+// fold ungraded while mode IS the P12 owner/visitor scoping
+// switch, and its one live consumer reads it strictly, not
+// by truthiness or fold: the dashboard tests
+// doorModeForKey(...) === "visitor" to decide that a chat
+// is a visitor chat, marked visitor, with preference
+// capture NEVER run on it - visitor words become neither
+// law nor confirmed fact. Beside one clean control, a
+// visitor door stored with mode "Visitor", "VISITOR",
+// "owners", "visitor " (trailing space), 42, or true read
+// back raw through doorModeForKey, failed the strict
+// visitor check, and so served as an OWNER door - capture
+// would run on a customer's words, the exact breach P12
+// exists to prevent; mode null read "owner" through the
+// ?? fold in doorModeForKey and listDoors; listDoors
+// printed each misshape raw into the P10 audit. The
+// writers grade the shape by construction (issueDoorKey
+// writes exactly "owner" or "visitor" - never null, never
+// absent on a new record) - the read fold is the one
+// place it rides bare. One shape is deliberately NOT a
+// misshape: an absent mode. Records written before modes
+// existed carry none and read as owner doors by design
+// (the P12 note at issueDoorKey), so the grade passes
+// undefined and that legacy read keeps standing. The
+// central load() fold now grades every door it returns
+// through assertDoorMode beside assertDoorEnabled
+// (undefined, "owner", and "visitor" pass; anything else
+// dies on "Door mode is not a valid door mode", shape
+// only, never the value - a door record never enters an
+// error, a door key is a P10 bearer credential), with the
+// grade running after load's store touch closes (the
+// enabled precedent: a shape failure is not a store
+// failure and ledgers no door-failed line of its own).
+// disableDoor grades its own direct rowToDoor read the
+// same way, beside its enabled grade, so a write against
+// a misshapen record fails at its read instead of
+// patching blind. rowToDoor keeps its torn-JSON contract
+// (an unparseable row still reads as no door; only a
+// parsed record is graded).
+export function assertDoorMode(door:Door):void{
+  if(door.mode!==undefined&&door.mode!=="owner"&&door.mode!=="visitor")throw new Error("Door mode is not a valid door mode");
+}
+
+// Stored keyHash shape grading (gap found 2026-12-07, hourly
+// run 07:04 EST, proven in that run's research): rowToDoor
+// casts each stored row's JSON straight to Door, so keyHash
+// rode the fold ungraded while keyHash IS the P10 bearer
+// credential's stored half: the three key resolvers
+// (doorForKey, doorModeForKey, doorHomeLink) loop over EVERY
+// door the fold returns and run Buffer.from(door.keyHash,
+// "hex") plus a length check and timingSafeEqual against the
+// presented key's hash. Beside one clean control, a door
+// stored with keyHash 42, null, true, {}, or absent made
+// doorForKey throw a raw TypeError out of Buffer.from - and
+// because the loop touches every live door, ONE misshapen
+// record kills key resolution for every door on the install,
+// with an engine error that is neither the named door-failed
+// ledger shape (the throw happens after load returns, outside
+// its failDoor seam) nor a clean invalid-key null. A door
+// stored with keyHash "zzzz" (non-hex), "" (empty), or a
+// truncated 32-hex string read back raw and silently never
+// matched: the real key holder's door reads exactly like a
+// wrong key, a dead credential with no named cause anywhere.
+// The writers grade the shape by construction (issueDoorKey
+// stores hashKey(key), a sha256 hex digest: exactly 64
+// lowercase hex chars, and every fixture and the legacy
+// import path carry that same writer shape) - the read fold
+// is the one place it rides bare. The central load() fold now
+// grades every door it returns through assertDoorKeyHash
+// beside assertDoorEnabled and assertDoorMode (a string of
+// exactly 64 lowercase hex chars passes; anything else dies
+// on "Door keyHash is not a valid key hash", shape only,
+// never the value - a door record never enters an error, and
+// the hash, while not the key itself, is credential material
+// that stays out of errors on the same rule), with the grade
+// running after load's store touch closes (the enabled /
+// mode precedent: a shape failure is not a store failure and
+// ledgers no door-failed line of its own). disableDoor
+// grades its own direct rowToDoor read the same way, beside
+// its enabled and mode grades, so a write against a
+// misshapen record fails at its read instead of patching
+// blind. rowToDoor keeps its torn-JSON contract (an
+// unparseable row still reads as no door; only a parsed
+// record is graded).
+export function assertDoorKeyHash(door:Door):void{
+  if(typeof door.keyHash!=="string"||!/^[0-9a-f]{64}$/.test(door.keyHash))throw new Error("Door keyHash is not a valid key hash");
+}
+
+// Stored homeLink shape grading (gap found 2026-12-07, hourly
+// run 08:04 EST, proven in that run's research): rowToDoor
+// casts each stored row's JSON straight to Door, so homeLink
+// rode the fold ungraded while homeLink IS the switch that
+// puts a "Main SAM" link in a door page's header
+// (miniDoorPage's homeAnchor; operator doors only, by the
+// CLI door door's own description), and its consumers read
+// it by truthiness, not by exact boolean: doorHomeLink
+// returns !!door.homeLink for the resolved key, and
+// listDoors prints !!door.homeLink into the P10 audit.
+// Beside one clean control, a door issued WITHOUT the home
+// link (the default) stored with homeLink "false" (the
+// string), "true", 42, 1, {}, or [] read back raw and
+// doorHomeLink resolved TRUE for its real key - a door
+// whose operator never granted the link serves the Main
+// SAM link anyway, and the audit reports it granted;
+// homeLink 0 and null read false only by falsy accident.
+// The writers grade the shape by construction
+// (issueDoorKey writes homeLink: !!opts?.homeLink, a real
+// boolean on every new record) - the read fold is the one
+// place it rides bare. One shape is deliberately NOT a
+// misshape: an absent homeLink. Records written before
+// the flag existed carry none and read as no home link by
+// design (the !! fold), so the grade passes undefined and
+// that legacy read keeps standing (the door mode
+// precedent). The central load() fold now grades every
+// door it returns through assertDoorHomeLink beside
+// assertDoorEnabled, assertDoorMode, and
+// assertDoorKeyHash (undefined and a real boolean pass,
+// true and false both standing reads; anything else dies
+// on "Door homeLink is not a boolean", shape only, never
+// the value - a door record never enters an error), with
+// the grade running after load's store touch closes (the
+// enabled precedent: a shape failure is not a store
+// failure and ledgers no door-failed line of its own).
+// disableDoor grades its own direct rowToDoor read the
+// same way, beside its enabled, mode, and keyHash grades,
+// so a write against a misshapen record fails at its
+// read instead of patching blind. rowToDoor keeps its
+// torn-JSON contract (an unparseable row still reads as
+// no door; only a parsed record is graded).
+export function assertDoorHomeLink(door:Door):void{
+  if(door.homeLink!==undefined&&typeof door.homeLink!=="boolean")throw new Error("Door homeLink is not a boolean");
+}
+
+// Stored keyVersion shape grading (gap found 2026-12-07,
+// hourly run 09:04 EST, proven in that run's research):
+// rowToDoor casts each stored row's JSON straight to Door,
+// so keyVersion rode the fold ungraded while keyVersion IS
+// the audit's record of which key generation a door
+// carries: listDoors (the P10 audit) is its one consumer
+// and prints door.keyVersion ?? 1 raw. Beside clean
+// controls, a door stored with keyVersion "2" (the
+// string), "1", 42, 0, -1, 1.5, true, {}, or [] read back
+// raw and the audit printed each verbatim - a version no
+// writer ever wrote reported as the record's true
+// generation - and the door's key still resolved for
+// every misshape; keyVersion null read 1 only by the ??
+// fold's accident, a corrupt record silently masquerading
+// as a legacy v1 door. The writers grade the shape by
+// construction (issueDoorKey writes keyVersion: 2, a real
+// integer, on every new record, and no writer in the
+// repo's history ever wrote an explicit 1) - the read
+// fold is the one place it rides bare. Two shapes are
+// deliberately NOT misshapes: an absent keyVersion
+// (records written before versions existed, including
+// the legacy mini-doors.json import, read as version 1
+// by the ?? fold's design, the standing legacy read) and
+// a positive integer (1 is the legacy generation the fold
+// itself names, 2 is the current writer, and a future
+// generation is an integer by construction). The central
+// load() fold now grades every door it returns through
+// assertDoorKeyVersion beside assertDoorEnabled,
+// assertDoorMode, assertDoorKeyHash, and
+// assertDoorHomeLink (undefined and a positive integer
+// pass; anything else dies on "Door keyVersion is not a
+// valid key version", shape only, never the value - a
+// door record never enters an error), with the grade
+// running after load's store touch closes (the enabled
+// precedent: a shape failure is not a store failure and
+// ledgers no door-failed line of its own). disableDoor
+// grades its own direct rowToDoor read the same way,
+// beside its enabled, mode, keyHash, and homeLink
+// grades, so a write against a misshapen record fails at
+// its read instead of patching blind. rowToDoor keeps
+// its torn-JSON contract (an unparseable row still reads
+// as no door; only a parsed record is graded). With this
+// grade the door store's writer-shaped fields are all
+// graded: enabled, mode, keyHash, homeLink, keyVersion.
+export function assertDoorKeyVersion(door:Door):void{
+  if(door.keyVersion!==undefined&&(!Number.isInteger(door.keyVersion)||(door.keyVersion as number)<1))throw new Error("Door keyVersion is not a valid key version");
+}
+
+// Stored session chatId shape grading (gap found
+// 2026-12-07, hourly run 10:04 EST, proven in that run's
+// research): rowToSession casts each stored row's JSON
+// straight to DoorSession, so chatId rode both session
+// read seams ungraded while chatId IS the session's
+// binding to exactly one chat: peekSessionChat returns
+// it to the dashboard history handler (which hands any
+// truthy value to ChatStore.messages as a chat id),
+// sessionChat returns it to the message handler (which
+// hands it to runChatTurn as the chat the person's
+// words land in), and rotateSessionChat spreads the
+// found record forward into the rotated binding. Beside
+// one clean control, a session stored with chatId 42,
+// "", null, true, {}, or [] read back raw through
+// peekSessionChat and readDoorStore - 42, true, {}, and
+// [] are truthy, so the history handler would query a
+// phantom chat instead of reading no chat, while "" and
+// null read as no chat only by falsy accident - and the
+// sessionChat touch on chatId 42 returned 42 and
+// rewrote updated_at, preserving the misshape as the
+// standing binding. The writers grade the shape by
+// construction (sessionChat and rotateSessionChat store
+// createChat()'s return, the dashboard's maker being
+// ChatStore.create().id, a generated id string) - the
+// read seams are the one place it rides bare. The
+// central load() fold now grades every session it
+// returns through assertDoorSessionChatId (a non-empty
+// string that is its own trim passes - the generated-id
+// writer shape; anything else dies on "Door session
+// chatId is not a valid chat id", shape only, never the
+// value - a session's chat binding never enters an
+// error), with the grade running after load's store
+// touch closes (the door-field grades' precedent: a
+// shape failure is not a store failure and ledgers no
+// door-failed line of its own). sessionChat grades its
+// own direct rowToSession read the same way (the
+// disableDoor precedent), so a touch against a
+// misshapen record fails at its read instead of
+// returning the misshape and preserving it.
+// rowToSession keeps its torn-JSON contract (an
+// unparseable row still reads as no session; only a
+// parsed record is graded).
+export function assertDoorSessionChatId(session:DoorSession):void{
+  if(typeof session.chatId!=="string"||session.chatId.length<1||session.chatId!==session.chatId.trim())throw new Error("Door session chatId is not a valid chat id");
+}
+
+// Stored session updated_at shape grading (gap found
+// 2026-12-07, hourly run 11:04 EST, proven in that run's
+// research): rowToSession casts each stored row's JSON
+// straight to DoorSession, so updated_at rode the
+// central load() fold ungraded while updated_at IS the
+// session record's freshness stamp: readDoorStore (the
+// store's own read door) returns it raw to any consumer
+// of the full door snapshot, and every writer stamps it
+// by construction (sessionChat's create and touch, and
+// rotateSessionChat, all write new Date().toISOString()).
+// Beside one clean control, a session stored with
+// updated_at 42, "", null, true, {}, [], "not-a-date",
+// or absent read back raw through readDoorStore, and
+// peekSessionChat still served the session's chat for
+// every misshape - a freshness stamp no writer ever
+// wrote reported as the record's true last-touch time,
+// and any consumer parsing it gets NaN or a coerced
+// phantom date (the delivery queuedAt lesson: Date.parse
+// coerces a stored number 42 to the year 2042). The
+// sessionChat touch overwrites updated_at, so the fold
+// is the seam where the misshape stands unrepaired and
+// is served. The central load() fold now grades every
+// session it returns through assertDoorSessionUpdatedAt
+// beside assertDoorSessionChatId (a string Date.parse
+// reads to a finite time passes - the delivery queuedAt
+// grade's shape: shape plus parseability, never a value
+// ruling, so a parseable string passes even when it is
+// not the writers' ISO shape; anything else dies on
+// "Door session updated_at is not a valid timestamp",
+// shape only, never the value - a session's stamp never
+// enters an error), with the grade running after load's
+// store touch closes (the door-field grades' precedent:
+// a shape failure is not a store failure and ledgers no
+// door-failed line of its own). sessionChat grades its
+// own direct rowToSession read the same way (the
+// chatId precedent), so a touch against a misshapen
+// record fails at its read instead of silently
+// overwriting the evidence. rowToSession keeps its
+// torn-JSON contract (an unparseable row still reads
+// as no session; only a parsed record is graded).
+export function assertDoorSessionUpdatedAt(session:DoorSession):void{
+  if(typeof session.updated_at!=="string"||!Number.isFinite(Date.parse(session.updated_at)))throw new Error("Door session updated_at is not a valid timestamp");
+}
+
+// Stored session mini shape grading (gap found
+// 2026-12-07, hourly run 12:04 EST, proven in that run's
+// research): rowToSession casts each stored row's JSON
+// straight to DoorSession, so mini rode the central
+// load() fold ungraded while mini IS the session
+// record's owner binding: peekSessionChat and
+// rotateSessionChat find a session by matching s.mini
+// against the door's mini name, listDoors counts a
+// door's sessions by the same match, and readDoorStore
+// returns the record raw to any consumer of the full
+// door snapshot. Beside one clean control, a session
+// stored with mini 42, "", " sam", null, true, {}, [],
+// or absent read back raw through readDoorStore,
+// peekSessionChat returned null for every misshape (the
+// session silently orphaned - its person's next door
+// visit mints a NEW chat and loses the standing binding,
+// with no error anywhere), listDoors counted 0 sessions
+// for the sam door, and the sessionChat touch still
+// returned the chat and rewrote updated_at with the
+// misshapen mini preserved (its row lookup rides the
+// storage key, never the record's own mini field, so
+// the one seam that touches the record never consults
+// it). (A stored mini of "SAM" also orphaned the
+// session in the proof, but it is a well-shaped name
+// for a different door, a value mismatch, not a shape
+// misshape: this grade polices shape only, never
+// registry membership, so it still reads, by design.)
+// The writers grade the shape by construction
+// (sessionChat and rotateSessionChat store the miniName
+// they were handed, which in production is a door's own
+// mini resolved through doorForKey - a name
+// miniDoorBlocker validated at issue) - the read seams
+// are the one place it rides bare. The central load()
+// fold now grades every session it returns through
+// assertDoorSessionMini beside assertDoorSessionChatId
+// and assertDoorSessionUpdatedAt (a non-empty string
+// that is its own trim passes - the chatId grade's
+// shape, the issued-name writer shape; anything else
+// dies on "Door session mini is not a valid mini name",
+// shape only, never a value ruling - the grade polices
+// the shape, never membership in the door registry, so
+// a session whose door was later removed still reads),
+// with the grade running after load's store touch
+// closes (the door-field grades' precedent: a shape
+// failure is not a store failure and ledgers no
+// door-failed line of its own). sessionChat grades its
+// own direct rowToSession read the same way (the
+// chatId / updated_at precedent), so a touch against a
+// misshapen record fails at its read instead of
+// returning the chat and preserving the misshape.
+// rowToSession keeps its torn-JSON contract (an
+// unparseable row still reads as no session; only a
+// parsed record is graded).
+export function assertDoorSessionMini(session:DoorSession):void{
+  if(typeof session.mini!=="string"||session.mini.length<1||session.mini!==session.mini.trim())throw new Error("Door session mini is not a valid mini name");
+}
+
+// Stored session session shape grading (gap found
+// 2026-12-07, hourly run 13:04 EST, proven in that run's
+// research): rowToSession casts each stored row's JSON
+// straight to DoorSession, so session rode the central
+// load() fold ungraded while session IS the session
+// record's own lookup token: peekSessionChat and
+// rotateSessionChat find a session by matching s.session
+// against the caller's token, sessionChat's row lookup
+// rides the storage key (mini + session) and never
+// consults the record's own session field, and
+// readDoorStore returns the record raw to any consumer
+// of the full door snapshot. Beside one clean control, a
+// session stored with session 42, "", " sam", "short",
+// null, true, {}, [], or absent read back raw through
+// readDoorStore, peekSessionChat returned null for every
+// misshape (the session silently orphaned - its person's
+// next door visit mints a NEW chat and loses the
+// standing binding, with no error anywhere), listDoors
+// still counted the session for the sam door, and the
+// sessionChat touch still returned the chat and rewrote
+// updated_at with the misshapen session preserved. The
+// writers grade the shape by construction (the door
+// page mints crypto.randomUUID() or the "s"+timestamp+
+// hex fallback, and both entry seams enforce exactly
+// /^[A-Za-z0-9-]{16,64}$/ on the token - peekSessionChat
+// returns null for any other shape and sessionChat
+// throws "Invalid session" - so a stored token in any
+// other shape can never be matched by any caller, ever:
+// it is unreachable by construction, not merely
+// unusual). The central load() fold now grades every
+// session it returns through assertDoorSessionSession
+// beside assertDoorSessionChatId,
+// assertDoorSessionUpdatedAt, and assertDoorSessionMini
+// (a string matching /^[A-Za-z0-9-]{16,64}$/ passes -
+// the entry seams' own token shape, the writer shape;
+// anything else dies on "Door session session is not a
+// valid session id", shape only, never a value - the
+// grade polices the shape, never which session a record
+// belongs to, so a well-shaped token for a different
+// session still reads), with the grade running after
+// load's store touch closes (the door-field grades'
+// precedent: a shape failure is not a store failure and
+// ledgers no door-failed line of its own). sessionChat
+// grades its own direct rowToSession read the same way
+// (the chatId / updated_at / mini precedent), so a touch
+// against a misshapen record fails at its read instead
+// of returning the chat and preserving the misshape.
+// rowToSession keeps its torn-JSON contract (an
+// unparseable row still reads as no session; only a
+// parsed record is graded). With this grade the door
+// store's session half is fully graded (chatId,
+// updated_at, mini, session) and the door store grading
+// series is closed.
+export function assertDoorSessionSession(session:DoorSession):void{
+  if(typeof session.session!=="string"||!/^[A-Za-z0-9-]{16,64}$/.test(session.session))throw new Error("Door session session is not a valid session id");
+}
+
 function load(root:string,phase:DoorPhase="read"):DoorFile{
   if(!storeExists(root))return {doors:[],sessions:[]};
   let db:Database.Database;
   try{db=openDoorsStore(root);}catch(error){failDoor(root,phase,error);}
-  try{return {doors:readDoors(db!),sessions:readSessions(db!)};}
+  let file:DoorFile={doors:[],sessions:[]};
+  try{file={doors:readDoors(db!),sessions:readSessions(db!)};}
   catch(error){failDoor(root,phase,error);}
   finally{db!.close();}
+  // The enabled, mode, keyHash, homeLink, and keyVersion
+  // grades (see assertDoorEnabled / assertDoorMode /
+  // assertDoorKeyHash / assertDoorHomeLink /
+  // assertDoorKeyVersion) run after the store touch
+  // closes: a shape failure is not a store failure and
+  // ledgers no door-failed line of its own.
+  for(const door of file.doors){assertDoorEnabled(door);assertDoorMode(door);assertDoorKeyHash(door);assertDoorHomeLink(door);assertDoorKeyVersion(door);}
+  // The session chatId, updated_at, mini, and session
+  // grades (see assertDoorSessionChatId /
+  // assertDoorSessionUpdatedAt / assertDoorSessionMini /
+  // assertDoorSessionSession) run in the same place,
+  // after the store touch closes, for the same reason.
+  for(const session of file.sessions){assertDoorSessionChatId(session);assertDoorSessionUpdatedAt(session);assertDoorSessionMini(session);assertDoorSessionSession(session);}
+  return file;
 }
 // The store's read door (the readPairingStore precedent): the full
 // door snapshot read through the store's own shape. A pure read on
@@ -350,6 +792,14 @@ export function disableDoor(root:string,miniName:string):boolean{
   try{
     const row=db.prepare("SELECT data FROM mini_doors WHERE mini = ?").get(miniName) as {data:string}|undefined;
     const door=row?rowToDoor(row.data):null;
+    // The enabled, mode, keyHash, homeLink, and
+    // keyVersion grades (see assertDoorEnabled /
+    // assertDoorMode / assertDoorKeyHash /
+    // assertDoorHomeLink / assertDoorKeyVersion) ride
+    // this door's own direct read too: a write against a
+    // misshapen record fails at its read instead of
+    // patching blind.
+    if(door){assertDoorEnabled(door);assertDoorMode(door);assertDoorKeyHash(door);assertDoorHomeLink(door);assertDoorKeyVersion(door);}
     if(!door||!door.enabled)return false;
     door.enabled=false;
     db.prepare("UPDATE mini_doors SET data = ? WHERE mini = ?").run(JSON.stringify(door),miniName);
@@ -450,6 +900,16 @@ export function sessionChat(root:string,miniName:string,session:string,createCha
     try{
       const row=db.prepare("SELECT data FROM mini_door_sessions WHERE k = ?").get(sessionKey(miniName,session)) as {data:string}|undefined;
       const found=row?rowToSession(row.data):null;
+      // The session chatId, updated_at, mini, and
+      // session grades (see assertDoorSessionChatId /
+      // assertDoorSessionUpdatedAt /
+      // assertDoorSessionMini /
+      // assertDoorSessionSession) ride this session's
+      // own direct read too: a touch against a misshapen
+      // record fails at its read instead of returning
+      // the misshape and preserving it, or silently
+      // overwriting the stamp's evidence.
+      if(found){assertDoorSessionChatId(found);assertDoorSessionUpdatedAt(found);assertDoorSessionMini(found);assertDoorSessionSession(found);}
       if(found){
         // The touch: exactly this session's row moves, nothing else.
         found.updated_at=new Date().toISOString();

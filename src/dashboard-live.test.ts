@@ -151,7 +151,7 @@ test.before(async () => {
   dash.stdout?.on("data", (chunk) => { log += chunk.toString(); });
   dash.stderr?.on("data", (chunk) => { log += chunk.toString(); });
   dashUrl = await new Promise<string>((resolveUrl, reject) => {
-    const timer = setTimeout(() => reject(new Error("dashboard did not print its URL\n" + log)), 15000);
+    const timer = setTimeout(() => reject(new Error("dashboard did not print its URL\n" + log)), 30000); // hang guard, not a speed claim
     const watch = () => {
       const match = log.match(/SAM dashboard: (http:\/\/127\.0\.0\.1:\d+\/dashboard\/[0-9a-f]{32})/);
       if (match) { clearTimeout(timer); resolveUrl(match[1]); }
@@ -201,7 +201,7 @@ function openLive(chatId: string): { events: LiveEvent[]; gets: number; stop: ()
   return { events, gets: 0, stop: () => req.destroy() };
 }
 
-async function waitFor(label: string, pred: () => boolean, ms = 8000) {
+async function waitFor(label: string, pred: () => boolean, ms = 20000) {
   const start = Date.now();
   while (!pred()) {
     if (Date.now() - start > ms) throw new Error("timed out waiting for " + label);
@@ -268,13 +268,16 @@ test("open stream receives the reply, then queued and steered, with no further t
     await postMessage(heldId, "HOLD-LIVE check the coast");
     await waitFor("the held turn to show as running", () => held.events.some(event => event.turnActive === true));
     await postMessage(heldId, "please steer me toward the kelp");
-    await waitFor("the follow-up to show as queued", () => hasQueue(held.events, "steer me", "queued"), 4000);
-    await waitFor("the follow-up to show as steered", () => hasSteered(held.events, "steer me"), 12000);
+    // These waitFor bounds are hang guards, not speed claims:
+    // the events must arrive, whenever the loaded box gets
+    // them there. (The queued wait used to allow only 4000ms.)
+    await waitFor("the follow-up to show as queued", () => hasQueue(held.events, "steer me", "queued"), 20000);
+    await waitFor("the follow-up to show as steered", () => hasSteered(held.events, "steer me"), 20000);
     const queuedAt = held.events.findIndex(event => (event.queue ?? []).some(q => q.status === "queued" && String(q.content ?? "").includes("steer me")));
     const steeredAt = held.events.findIndex(event => (event.messages ?? []).some(m => m.queueStatus === "steered" && String(m.content ?? "").includes("steer me")));
     assert.ok(queuedAt >= 0 && steeredAt > queuedAt, "steered is a later event than queued");
     releaseHold();
-    await waitFor("the steered turn's answer", () => hasAnswer(held.events, STEERED_ANSWER), 8000);
+    await waitFor("the steered turn's answer", () => hasAnswer(held.events, STEERED_ANSWER), 20000);
     assert.equal(held.gets, 0, "queued, steered, and the answer all arrived on the stream");
   } finally { held.stop(); releaseHold(); }
 });

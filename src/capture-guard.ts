@@ -149,32 +149,88 @@ function failCaptureGuard(root: string, phase: CaptureGuardPhase, error: unknown
   throw error;
 }
 
+/** Lookalike letters an obfuscated restatement reaches for
+ *  (adversarial battery, 2026-12-07): Cyrillic and Greek letters
+ *  that render as Latin ones. The old normalization turned each
+ *  into a space, splitting the word it hid in, so a suppressed
+ *  phrase restated with a single swapped letter never matched
+ *  its needle. They fold to the Latin letter they impersonate
+ *  before anything is stripped. A conservative set: only the
+ *  well-known one-to-one impersonators. */
+const GUARD_CONFUSABLES: Record<string, string> = {
+  "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x", "у": "y",
+  "і": "i", "ј": "j", "ѕ": "s", "һ": "h", "ԁ": "d", "м": "m", "т": "t",
+  "к": "k", "п": "n", "А": "a", "В": "b", "Е": "e", "К": "k", "М": "m",
+  "Н": "h", "О": "o", "Р": "p", "С": "c", "Т": "t", "Х": "x",
+  "α": "a", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "ο": "o", "ρ": "p",
+  "τ": "t", "υ": "u", "χ": "x",
+};
+const GUARD_CONFUSABLE_RE = new RegExp("[" + Object.keys(GUARD_CONFUSABLES).join("") + "]", "g");
+
 /** Normalize free text to a word stream: lowercase, punctuation
  *  becomes spacing, whitespace collapsed. Needles and content are
  *  compared in this space so case, quoting, and punctuation never
- *  decide whether a standing instruction held. */
+ *  decide whether a standing instruction held. The fold first
+ *  strips the obfuscation layer (adversarial battery,
+ *  2026-12-07): NFKD decomposition with combining marks removed
+ *  (an accented letter is its base letter), zero-width and
+ *  format characters deleted outright rather than spaced (they
+ *  are invisible; spacing them split the word they hid in), and
+ *  Cyrillic/Greek lookalike letters folded to the Latin letters
+ *  they impersonate. Each fold only ever makes a restated
+ *  needle MORE visible to the matcher, never less. */
 export function normalizeGuardText(text: string): string {
-  return text.toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\s+/g, " ").trim();
+  const folded = text
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f]/g, "")
+    .replace(/[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g, "")
+    .replace(GUARD_CONFUSABLE_RE, ch => GUARD_CONFUSABLES[ch] ?? ch);
+  return folded.toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\s+/g, " ").trim();
 }
 function needleKey(needle: string): string { return normalizeGuardText(needle); }
 export function needleFingerprint(needle: string): string {
   return createHash("sha256").update(needleKey(needle)).digest("hex").slice(0, 12);
 }
 
+/** One trailing plural s is not a different word (adversarial
+ *  battery, 2026-12-07): a restatement that pluralizes the
+ *  needle's words ("the launch codes are") used to defeat the
+ *  distinctive-word rule outright. Tokens compare by this light
+ *  stem on both sides; tokens of 4 chars or fewer never stem,
+ *  so short words keep their exact shape. */
+function guardStem(token: string): string {
+  return token.length > 4 && token.endsWith("s") ? token.slice(0, -1) : token;
+}
+
 /** Whether content carries a needle: the full normalized needle
  *  as a phrase, or - for needles with at least two distinctive
  *  words (4+ chars) - every distinctive word present anywhere in
  *  the content (word order and interruption do not rescue a
- *  restated secret; a single shared word never trips it). */
+ *  restated secret; a single shared word never trips it). Two
+ *  more restatement shapes bind (adversarial battery,
+ *  2026-12-07): the distinctive-word comparison stems one
+ *  trailing plural s on both sides, and a needle of at least
+ *  two words also matches squeezed - every space removed from
+ *  both sides - so punctuation or spacing injected INSIDE a
+ *  word ("pur-ple", "p u r p l e") cannot split the needle
+ *  into harmless fragments; the squeezed needle must run at
+ *  least 8 characters, so a short pair of words cannot trip
+ *  on a coincidental letter run. */
 export function needleMatches(needle: string, content: string): boolean {
   const key = needleKey(needle);
   if (!key) return false;
-  const hay = " " + normalizeGuardText(content) + " ";
+  const hayText = normalizeGuardText(content);
+  const hay = " " + hayText + " ";
   if (hay.includes(" " + key + " ")) return true;
   const tokens = [...new Set(key.split(" ").filter(t => t.length >= 4))];
   if (tokens.length >= 2) {
     const words = new Set(hay.split(" ").filter(Boolean));
-    return tokens.every(t => words.has(t));
+    const stems = new Set([...words].map(guardStem));
+    if (tokens.every(t => words.has(t) || stems.has(guardStem(t)))) return true;
+  }
+  if (key.split(" ").length >= 2) {
+    const squeezed = key.replace(/ /g, "");
+    if (squeezed.length >= 8 && hayText.replace(/ /g, "").includes(squeezed)) return true;
   }
   return false;
 }

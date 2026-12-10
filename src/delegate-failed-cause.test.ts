@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -22,6 +22,29 @@ import { readActivity } from "./activity.js";
 // text never enters a failure record.
 
 function scratch(): string { return mkdtempSync(join(tmpdir(), "sam-delegate-cause-")); }
+
+// runApprovedDelegation re-validates the stored detail
+// through the proposal-time binary gate before the runner is
+// invoked, and these tests hand it process.env, so a fake
+// operative binary must be installed there (the
+// delegate-chat-gate pattern) and the previous value
+// restored after. Without this the gate refuses before the
+// runner's error can happen, and the tests only passed on
+// machines with an ambient codex on PATH (they failed every
+// clean CI run); the fake runner still supplies the death
+// under test, so no assertion changes.
+function installFakeCodex(): () => void {
+  const dir = mkdtempSync(join(tmpdir(), "sam-delegate-cause-fakebin-"));
+  const bin = join(dir, "fake-codex");
+  writeFileSync(bin, "#!/bin/sh\necho hi\n", { mode: 0o700 });
+  chmodSync(bin, 0o700);
+  const prev = process.env.SAM_CODEX_BIN;
+  process.env.SAM_CODEX_BIN = bin;
+  return () => {
+    if (prev === undefined) delete process.env.SAM_CODEX_BIN; else process.env.SAM_CODEX_BIN = prev;
+    rmSync(dir, { recursive: true, force: true });
+  };
+}
 
 function git(cwd: string, args: string[]): void {
   execFileSync("git", args, { cwd, stdio: "ignore" });
@@ -71,6 +94,7 @@ test("no bot token leaks through a delegation failure reason", () => {
 test("a delegation dying on transport stores the cause and ledgers exactly one delegate-failed line carrying it", async () => {
   const root = scratch();
   const source = repo();
+  const restore = installFakeCodex();
   try {
     const detail = JSON.stringify({ adapter: "codex", repo: source, branch: "sam/cause-job", prompt: "write the secret widget note", timeoutMs: 5000 });
     await assert.rejects(
@@ -87,12 +111,13 @@ test("a delegation dying on transport stores the cause and ledgers exactly one d
     assert.match(failed[0].summary, /fetch failed: getaddrinfo ENOTFOUND models\.invalid/);
     assert.equal(failed[0].summary.includes("secret widget"), false, "the prompt text never enters the failure line");
     assert.equal((jobs[0].summary ?? "").includes("secret widget"), false);
-  } finally { rmSync(root, { recursive: true, force: true }); rmSync(source, { recursive: true, force: true }); }
+  } finally { restore(); rmSync(root, { recursive: true, force: true }); rmSync(source, { recursive: true, force: true }); }
 });
 
 test("a delegation dying on a causeless error reads byte-identically, and a non-Error throw keeps the fallback", async () => {
   const root = scratch();
   const source = repo();
+  const restore = installFakeCodex();
   try {
     const detail = JSON.stringify({ adapter: "codex", repo: source, branch: "sam/plain-job", prompt: "write a note", timeoutMs: 5000 });
     await assert.rejects(
@@ -104,10 +129,11 @@ test("a delegation dying on a causeless error reads byte-identically, and a non-
     const failed = readActivity(root, 100, { kind: "delegate-failed" });
     assert.equal(failed.length, 1);
     assert.match(failed[0].summary, /Delegation failed: Unsafe model output/);
-  } finally { rmSync(root, { recursive: true, force: true }); rmSync(source, { recursive: true, force: true }); }
+  } finally { restore(); rmSync(root, { recursive: true, force: true }); rmSync(source, { recursive: true, force: true }); }
 
   const root2 = scratch();
   const source2 = repo();
+  const restore2 = installFakeCodex();
   try {
     const detail = JSON.stringify({ adapter: "codex", repo: source2, branch: "sam/string-job", prompt: "write a note", timeoutMs: 5000 });
     await assert.rejects(
@@ -117,5 +143,5 @@ test("a delegation dying on a causeless error reads byte-identically, and a non-
     assert.equal(jobs.length, 1);
     assert.equal(jobs[0].status, "failed");
     assert.equal(jobs[0].summary, "Delegation failed: failed");
-  } finally { rmSync(root2, { recursive: true, force: true }); rmSync(source2, { recursive: true, force: true }); }
+  } finally { restore2(); rmSync(root2, { recursive: true, force: true }); rmSync(source2, { recursive: true, force: true }); }
 });

@@ -134,6 +134,221 @@ function rowToBinding(data: string): Binding | null {
 export function assertBindingProfile(binding: Binding): void {
   if (typeof binding.profile !== "string" || !profilePattern.test(binding.profile)) throw Error("Binding profile is not a valid binding profile");
 }
+// ChannelId shape grading (gap found 2026-12-08, hourly
+// run 08:04 EST): the second field of the bindings
+// registry grading series. rowToBinding cast each stored
+// row's JSON straight to Binding, so channelId rode the
+// fold ungraded beside the profile grade while channelId
+// IS the binding's routing source: findPairRow matches a
+// stored binding to an incoming message by
+// binding.channelId === channel.id, resolveBindingProfile
+// folds the whole registry through listBindings,
+// describeBinding and the CLI bindings view print it,
+// and removeBinding ledgers it. Proven against the built
+// dist on scratch beside one clean control: bindings
+// stored with channelId 42, "", null, true, {}, [], or
+// " spaced " all read back raw through listBindings, and
+// the resolver silently fell back to the channel default
+// for the bound peer on every one - a person's messages
+// land on the default profile, indistinguishable from no
+// binding existing. Worse, a re-set of the same
+// (channel, peer) pair over a stored channelId 42
+// stacked a second row instead of moving the rule,
+// because findPairRow's raw comparison never matched the
+// misshape. The writers grade the shape by construction
+// (setBinding stores channel.id verbatim from the
+// channels registry, whose addChannel mints it as a
+// UUID; no writer trims, folds, or invents a channelId);
+// the readers (listBindings, findBindingRow, findPairRow
+// - rowToBinding's only consumers) now grade every
+// record they return through this seam beside
+// assertBindingProfile, in the same positions that grade
+// occupies: a stored channelId that is not a string,
+// equal to its trim, of at least 1 char (the writers'
+// shape, the mini id grade's shape) dies on this named
+// plain Error (the shape only, never the value - channel
+// ids are routing data). The grade runs outside
+// listBindings' store-touch try on purpose, so a shape
+// failure ledgers no binding-failed line of its own -
+// the resolver catches it exactly like a failed read,
+// ledgers ONE binding-failed resolve line, and falls
+// back to the channel default, so the dead rule is
+// countable instead of the message silently landing on
+// the wrong profile. Per-record isolation is impossible
+// by the fold's own logic: listBindings folds the whole
+// registry into the resolver and the status payload, so
+// a skipped record would silently drop a routing rule.
+// rowToBinding keeps its torn-JSON contract (an
+// unparseable row still reads as no binding; only a
+// parsed record is graded). A well-formed channelId that
+// names a removed channel keeps its standing read (the
+// assertBindingProfile precedent: this grade is shape,
+// not registry existence). setBinding and the legacy
+// migration write every channelId by construction, so a
+// value outside the shape exists only from a pre-grade
+// record or a hand edit of bindings.db.
+export function assertBindingChannelId(binding: Binding): void {
+  if (typeof binding.channelId !== "string" || binding.channelId !== binding.channelId.trim() || binding.channelId.length < 1) throw Error("Binding channelId is not a valid binding channelId");
+}
+// Id shape grading (gap found 2026-12-08, hourly run
+// 09:04 EST): the third field of the bindings registry
+// grading series. rowToBinding cast each stored row's
+// JSON straight to Binding, so id rode the fold ungraded
+// beside the profile and channelId grades while id IS
+// the binding's key: findBindingRow returns it,
+// updateBinding pins it as the row's identity
+// (id: current.id) and updateBindingRow matches its
+// UPDATE by it, describeBinding and the CLI bindings
+// view print it, and bindingRemoveBlocker / findBinding
+// resolve owner removes by it. Proven against the built
+// dist on scratch beside one clean control: bindings
+// stored with id 42, "", null, true, {}, [], or
+// " spaced " all read back raw through listBindings
+// unnamed; an update by the row's real key over a stored
+// id 42 / "" / null / " spaced " returned the phantom
+// record while its UPDATE matched no row (a silent
+// no-op dressed as success), and over {} / [] the same
+// update died on raw SQLite binding errors, never a
+// named shape refusal. The writers grade the shape by
+// construction (setBinding mints the id as randomUUID(),
+// and the legacy migration imports only a row whose id
+// is a non-empty string); the readers (listBindings,
+// findBindingRow, findPairRow - rowToBinding's only
+// consumers) now grade every record they return through
+// this seam beside assertBindingProfile and
+// assertBindingChannelId, in the same positions those
+// grades occupy: a stored id that is not a string, equal
+// to its trim, of at least 1 char (the writers' shape,
+// the mini id grade's shape) dies on this named plain
+// Error (the shape only, never the value). The grade
+// runs outside listBindings' store-touch try on purpose,
+// so a shape failure ledgers no binding-failed line of
+// its own - the resolver catches it exactly like a
+// failed read, ledgers ONE binding-failed resolve line,
+// and falls back to the channel default, so the dead
+// rule is countable instead of an update silently
+// no-oping over it. Per-record isolation is impossible
+// by the fold's own logic: listBindings folds the whole
+// registry into the resolver and the status payload, so
+// a skipped record would silently drop a routing rule.
+// rowToBinding keeps its torn-JSON contract (an
+// unparseable row still reads as no binding; only a
+// parsed record is graded). setBinding and the legacy
+// migration write every id by construction, so a value
+// outside the shape exists only from a pre-grade record
+// or a hand edit of bindings.db.
+export function assertBindingId(binding: Binding): void {
+  if (typeof binding.id !== "string" || binding.id !== binding.id.trim() || binding.id.length < 1) throw Error("Binding id is not a valid binding id");
+}
+// Peer shape grading (gap found 2026-12-08, hourly run
+// 10:04 EST): the fourth field of the bindings registry
+// grading series. rowToBinding cast each stored row's
+// JSON straight to Binding, so peer rode the fold
+// ungraded beside the profile, channelId, and id grades
+// while peer IS the binding's person key:
+// resolveBindingProfile matches a stored binding to an
+// incoming message by binding.peer === String(peer).trim()
+// (and the channel-wide rule by binding.peer === null),
+// findPairRow matches the (channel, peer) pair setBinding
+// moves instead of stacking, describeBinding and the CLI
+// bindings view print it, and removeBinding ledgers it.
+// Proven against the built dist on scratch beside one
+// clean control: bindings stored with peer 42, "", " 111 ",
+// "111 ", true, {}, [], a 129-char string, or a
+// control-char string all read back raw through
+// listBindings, the resolver silently fell back to the
+// channel default for the bound peer on every one - that
+// person's messages land on the default profile,
+// indistinguishable from no binding existing - an update
+// returned the phantom peer verbatim, and a re-set of the
+// same pair over a stored peer 42 stacked a second row
+// instead of moving the rule, because findPairRow's raw
+// comparison never matched the misshape. The writers
+// grade the shape by construction (setBinding and
+// updateBinding store peer only through validPeer, which
+// trims and enforces exactly this shape; the legacy
+// migration imports peer ungraded, only the id checked);
+// the readers (listBindings, findBindingRow, findPairRow
+// - rowToBinding's only consumers) now grade every record
+// they return through this seam beside assertBindingProfile,
+// assertBindingChannelId, and assertBindingId, in the same
+// positions those grades occupy: null passes (the
+// channel-wide rule, a legitimate stored value); a present
+// peer that is not a string, equal to its trim, of 1 to
+// 128 chars, with no control characters (the writers'
+// shape) dies on this named plain Error (the shape only,
+// never the value - peer ids are routing data). The grade
+// runs outside listBindings' store-touch try on purpose,
+// so a shape failure ledgers no binding-failed line of
+// its own - the resolver catches it exactly like a failed
+// read, ledgers ONE binding-failed resolve line, and
+// falls back to the channel default, so the dead rule is
+// countable instead of the person silently landing on the
+// wrong profile. Per-record isolation is impossible by
+// the fold's own logic: listBindings folds the whole
+// registry into the resolver and the status payload, so
+// a skipped record would silently drop a routing rule.
+// rowToBinding keeps its torn-JSON contract (an
+// unparseable row still reads as no binding; only a
+// parsed record is graded). A well-formed peer that names
+// a sender the channel no longer sees keeps its standing
+// read (the assertBindingProfile precedent: this grade is
+// shape, not registry existence). setBinding, updateBinding,
+// and the legacy migration write every peer by construction
+// or through the writers' own validation, so a value
+// outside the shape exists only from a pre-grade record
+// or a hand edit of bindings.db.
+export function assertBindingPeer(binding: Binding): void {
+  if (binding.peer === null) return;
+  if (typeof binding.peer !== "string" || binding.peer !== binding.peer.trim() || binding.peer.length < 1 || binding.peer.length > 128 || /[\u0000-\u001f\u007f]/.test(binding.peer)) throw Error("Binding peer is not a valid binding peer");
+}
+// CreatedAt shape grading (gap found 2026-12-08, hourly
+// run 11:04 EST): the fifth and last field of the bindings
+// registry grading series. rowToBinding cast each stored
+// row's JSON straight to Binding, so createdAt rode the
+// fold ungraded beside the profile, channelId, id, and
+// peer grades while createdAt IS the binding's birth
+// stamp: listBindings returns it raw into the CLI
+// bindings view and the dashboard status payload, and
+// the resolver routes on a record whose stamp may be
+// garbage. Proven against the built dist on scratch
+// beside one clean control: bindings stored with
+// createdAt 42, "", "not-a-date", null, true, {}, [], or
+// "2026-13-45T99:99:99Z" all read back raw through
+// listBindings, and the resolver returned the bound
+// profile via peer on every one. The writers grade the
+// shape by construction (setBinding stamps createdAt as
+// new Date().toISOString(); the legacy migration imports
+// createdAt ungraded, only the id checked); the readers
+// (listBindings, findBindingRow, findPairRow -
+// rowToBinding's only consumers) now grade every record
+// they return through this seam beside
+// assertBindingProfile, assertBindingChannelId,
+// assertBindingId, and assertBindingPeer, in the same
+// positions those grades occupy: a stored createdAt that
+// is not a string with a finite Date.parse (the writers'
+// shape, the contact and mini createdAt grades' shape)
+// dies on this named plain Error (the shape only, never
+// the value). The grade runs outside listBindings'
+// store-touch try on purpose, so a shape failure ledgers
+// no binding-failed line of its own - the resolver
+// catches it exactly like a failed read, ledgers ONE
+// binding-failed resolve line, and falls back to the
+// channel default, so the dead rule is countable instead
+// of the record's stamp silently lying. Per-record
+// isolation is impossible by the fold's own logic:
+// listBindings folds the whole registry into the
+// resolver and the status payload, so a skipped record
+// would silently drop a routing rule. rowToBinding keeps
+// its torn-JSON contract (an unparseable row still reads
+// as no binding; only a parsed record is graded).
+// setBinding and the legacy migration write every
+// createdAt by construction, so a value outside the
+// shape exists only from a pre-grade record or a hand
+// edit of bindings.db.
+export function assertBindingCreatedAt(binding: Binding): void {
+  if (typeof binding.createdAt !== "string" || !Number.isFinite(Date.parse(binding.createdAt))) throw Error("Binding createdAt is not a valid timestamp");
+}
 function storeExists(root: string): boolean {
   return existsSync(bindingsDbFile(root)) || existsSync(storePath(root));
 }
@@ -226,8 +441,12 @@ export function listBindings(root: string, ctx?: { channel: Channel }): Binding[
   } finally { db.close(); }
   // The profile grade runs outside the store-touch try
   // (see assertBindingProfile): a shape failure ledgers
-  // no binding-failed line of its own here.
-  for (const binding of items) assertBindingProfile(binding);
+  // no binding-failed line of its own here. The
+  // channelId, id, and peer grades (see
+  // assertBindingChannelId, assertBindingId,
+  // assertBindingPeer, and assertBindingCreatedAt) run
+  // in the same place, for the same reason.
+  for (const binding of items) { assertBindingProfile(binding); assertBindingChannelId(binding); assertBindingId(binding); assertBindingPeer(binding); assertBindingCreatedAt(binding); }
   return items;
 }
 function findBindingRow(root: string, id: string): Binding | null {
@@ -238,7 +457,7 @@ function findBindingRow(root: string, id: string): Binding | null {
     const row = db.prepare("SELECT data FROM bindings WHERE id = ?").get(id) as { data: string } | undefined;
     found = row ? rowToBinding(row.data) : null;
   } finally { db.close(); }
-  if (found) assertBindingProfile(found);
+  if (found) { assertBindingProfile(found); assertBindingChannelId(found); assertBindingId(found); assertBindingPeer(found); assertBindingCreatedAt(found); }
   return found;
 }
 function findPairRow(root: string, channelId: string, peer: string | null): Binding | null {
@@ -246,7 +465,7 @@ function findPairRow(root: string, channelId: string, peer: string | null): Bind
   const db = openBindingsStore(root);
   try {
     const rows = db.prepare("SELECT data FROM bindings ORDER BY rowid").all() as Array<{ data: string }>;
-    for (const row of rows) { const binding = rowToBinding(row.data); if (binding) { assertBindingProfile(binding); if (binding.channelId === channelId && binding.peer === peer) return binding; } }
+    for (const row of rows) { const binding = rowToBinding(row.data); if (binding) { assertBindingProfile(binding); assertBindingChannelId(binding); assertBindingId(binding); assertBindingPeer(binding); assertBindingCreatedAt(binding); if (binding.channelId === channelId && binding.peer === peer) return binding; } }
     return null;
   } finally { db.close(); }
 }

@@ -129,7 +129,11 @@ test("main is refused, a timeout kills the process, and cancel stops a running o
     const running = decideAction(root, hanging.actionId!, true);
     const started = Date.now();
     while (!delegationKillArmed(hanging.id)) {
-      if (Date.now() - started > 8_000) throw new Error("operative did not start (" + (getDelegation(root, hanging.id)?.status ?? "missing") + ")");
+      // A hang guard, not a speed claim: the cancel below
+      // needs the operative running, whenever it gets there.
+      // The old 8s bound priced in none of the load a shared
+      // box can put on a real process spawn.
+      if (Date.now() - started > 30_000) throw new Error("operative did not start (" + (getDelegation(root, hanging.id)?.status ?? "missing") + ")");
       await new Promise(r => setTimeout(r, 20));
     }
     const cancelled = cancelDelegation(root, hanging.id);

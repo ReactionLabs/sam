@@ -72,6 +72,399 @@ function rowToDraft(data: string): Draft | null {
   try { const value: unknown = JSON.parse(data); return value && typeof value === "object" ? value as Draft : null; }
   catch { return null; }
 }
+// Draft status grading (gap found 2026-12-08, hourly run
+// 12:04 EST): rowToDraft cast each stored row's JSON
+// straight to Draft, and this module carried no field
+// grade at all, so status rode the fold ungraded while
+// status IS the draft's P12 line - the module's whole
+// doctrine is that a draft is where SAM's power stops
+// (there is deliberately no send function anywhere behind
+// it; the owner copies the text out and sends it with
+// their own hand), the type is the literal "draft",
+// createDraft writes that literal, and updateDraft forces
+// it on every patch ("a draft stays a draft"). Proven
+// against the built dist on scratch beside one clean
+// control in that run's research: drafts stored with
+// status "sent", 42, "", null, true, {}, [], "Draft", or
+// " draft" all read back raw through listDrafts and
+// getDraft unnamed - a stored "sent" serves into the CLI
+// drafts views and the dashboard status payload as a
+// claim that the owner's outbound words were sent, a
+// state SAM can never produce. The legacy migration
+// imports drafts.json rows checking only a non-empty
+// string id, so a pre-grade record or a hand edit of the
+// data column reaches the fold intact. The readers
+// (listDrafts, findDraftRow - rowToDraft's only
+// consumers) now grade every returned record through
+// assertDraftStatus: status is exactly "draft", the
+// writers' only shape; anything else dies on "Draft
+// status is not a valid draft status", shape only, never
+// a value, no draft-failed ledger line of its own - the
+// grades run after the store touch closes, and the row
+// seam tags its grade error ledgered so the getDraft /
+// updateDraft failDraft wrappers rethrow it without
+// counting a store failure that never happened.
+// rowToDraft keeps its torn-JSON contract. This opens
+// the drafts registry grading series; the remaining
+// fields are later seams, one per run.
+export function assertDraftStatus(draft: Draft): void {
+  if (draft.status !== "draft") throw new Error("Draft status is not a valid draft status");
+}
+// Draft actor grading (gap found 2026-12-08, hourly run
+// 13:04 EST): rowToDraft cast each stored row's JSON
+// straight to Draft, so actor rode the fold ungraded
+// beside the status grade while actor IS the draft's
+// attribution: listDrafts returns it raw into the CLI
+// drafts views and the dashboard status payload,
+// describeDraft prints it in registry refusals, and
+// createDraft's ledger line carries the actor as its
+// ledger actor, so a stored misshape accounts a draft
+// to no real profile or to a phantom one. Proven
+// against the built dist on scratch beside one clean
+// control in that run's research: drafts stored with
+// actor "../escape", "Sam", "SAM", "", 42, null, true,
+// {}, [], " sam", "a b", "-bad", or "9bad" all read
+// back raw through listDrafts and getDraft unnamed.
+// The writers' only shape is createDraft's own
+// validation (a string matching the profile pattern
+// below; "sam" matches it, its separate check there is
+// redundant), and the ONE gate's draft executor names
+// its actor by construction. The legacy migration
+// imports drafts.json rows checking only a non-empty
+// string id, so a pre-grade record or a hand edit of
+// the data column reaches the fold intact. The readers
+// (listDrafts, findDraftRow - rowToDraft's only
+// consumers) now grade every returned record through
+// assertDraftActor beside assertDraftStatus, in the
+// same positions that grade occupies: anything else
+// dies on "Draft actor is not a valid draft actor",
+// shape only, never a value, no draft-failed ledger
+// line of its own - the grades run after the store
+// touch closes, and the row seam tags its grade error
+// ledgered so the getDraft / updateDraft failDraft
+// wrappers rethrow it without counting a store
+// failure that never happened. A well-formed actor
+// naming a removed profile keeps its standing read
+// (the draftProfileBlocker precedent: createDraft is
+// deliberately not registry-gated, so this grade is
+// shape, not registry existence). rowToDraft keeps
+// its torn-JSON contract. This is the drafts registry
+// grading series' second field.
+const DRAFT_ACTOR_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;
+export function assertDraftActor(draft: Draft): void {
+  if (typeof draft.actor !== "string" || !DRAFT_ACTOR_PATTERN.test(draft.actor)) throw new Error("Draft actor is not a valid draft actor");
+}
+// Draft to grading (gap found 2026-12-08, hourly run
+// 14:04 EST): rowToDraft cast each stored row's JSON
+// straight to Draft, so to rode the fold ungraded
+// beside the status and actor grades while to IS the
+// draft's recipient: listDrafts returns it raw into
+// the CLI drafts views and the dashboard status
+// payload, createDraft's ledger line is "Drafted
+// <channel> to <to>" (the draft scorecard parses that
+// line), and createDraft's no-drafts contact fence
+// (draftBlockedFor) keys on the recipient name, so a
+// stored misshape names nobody the fence or the owner
+// can account for. Proven against the built dist on
+// scratch beside one clean control in that run's
+// research: drafts stored with to "", "  padded  ",
+// " lead", "trail ", 42, null, true, {}, [], or a
+// 121-char string all read back raw through
+// listDrafts and getDraft unnamed. The writers' only
+// shape is draftShapeBlocker's recipient rule, which
+// createDraft enforces at write time (a string that
+// is its own trim, 1 to 120 chars; createDraft stores
+// the trimmed value), and the ONE gate's draft
+// executor names its recipient through that same
+// shape at proposal time. The legacy migration
+// imports drafts.json rows checking only a non-empty
+// string id, so a pre-grade record or a hand edit of
+// the data column reaches the fold intact. The
+// readers (listDrafts, findDraftRow - rowToDraft's
+// only consumers) now grade every returned record
+// through assertDraftTo beside assertDraftStatus and
+// assertDraftActor, in the same positions those
+// grades occupy: anything else dies on "Draft to is
+// not a valid draft recipient", shape only, never a
+// value, no draft-failed ledger line of its own - the
+// grades run after the store touch closes, and the
+// row seam tags its grade error ledgered so the
+// getDraft / updateDraft failDraft wrappers rethrow
+// it without counting a store failure that never
+// happened. rowToDraft keeps its torn-JSON contract.
+// This is the drafts registry grading series' third
+// field.
+export function assertDraftTo(draft: Draft): void {
+  if (typeof draft.to !== "string" || draft.to !== draft.to.trim() || draft.to.length < 1 || draft.to.length > 120) throw new Error("Draft to is not a valid draft recipient");
+}
+// Draft channel grading (gap found 2026-12-08, hourly
+// run 15:04 EST): rowToDraft cast each stored row's
+// JSON straight to Draft, so channel rode the fold
+// ungraded beside the status, actor, and to grades
+// while channel IS the draft's bucket: listDrafts
+// returns it raw into the CLI drafts views and the
+// dashboard status payload, describeDraft prints it
+// in registry refusals, and the draft scorecard
+// buckets drafts by channel (the five names in this
+// module's CHANNELS registry), so a stored misshape
+// files the draft in no bucket the scorecard, the
+// dashboard, or the owner ever reads. Proven against
+// the built dist on scratch beside one clean control
+// in that run's research: drafts stored with channel
+// "sms", "Email", "EMAIL", " email", "email ", "",
+// 42, null, true, {}, [], "e mail", or "e-mail" all
+// read back raw through listDrafts and getDraft
+// unnamed. The writers' only stored shape is
+// createDraft's normalization (the channel is
+// trimmed and lowercased, then draftShapeBlocker /
+// draftChannelBlocker refuses anything whose
+// measured value is not one of the five CHANNELS;
+// an absent channel stores the "message" default),
+// so every record the writers store carries exactly
+// one of the five names. The legacy migration
+// imports drafts.json rows checking only a non-empty
+// string id, so a pre-grade record or a hand edit of
+// the data column reaches the fold intact. The
+// readers (listDrafts, findDraftRow - rowToDraft's
+// only consumers) now grade every returned record
+// through assertDraftChannel beside assertDraftStatus,
+// assertDraftActor, and assertDraftTo, in the same
+// positions those grades occupy: anything else dies
+// on "Draft channel is not a valid draft channel",
+// shape only, never a value, no draft-failed ledger
+// line of its own - the grades run after the store
+// touch closes, and the row seam tags its grade
+// error ledgered so the getDraft / updateDraft
+// failDraft wrappers rethrow it without counting a
+// store failure that never happened. rowToDraft
+// keeps its torn-JSON contract. This is the drafts
+// registry grading series' fourth field.
+export function assertDraftChannel(draft: Draft): void {
+  if (typeof draft.channel !== "string" || !CHANNELS.includes(draft.channel)) throw new Error("Draft channel is not a valid draft channel");
+}
+// Draft subject grading (gap found 2026-12-08, hourly
+// run 16:04 EST): rowToDraft cast each stored row's
+// JSON straight to Draft, so subject rode the fold
+// ungraded beside the status, actor, to, and channel
+// grades while subject IS the draft's headline:
+// listDrafts returns it raw into the CLI drafts views
+// and the dashboard status payload, and createDraft's
+// ledger line carries it ("Drafted <channel> to <to>:
+// <subject>", the line the draft scorecard parses), so
+// a stored misshape serves as the headline of the
+// owner's outbound words and rides the ledger summary
+// shape downstream. Proven against the built dist on
+// scratch beside one clean control in this run's
+// research: drafts stored with subject "", "  padded
+// ", " lead", "trail ", 42, true, {}, [], or a
+// 201-char string all read back raw through listDrafts
+// and getDraft unnamed. The writers' only stored
+// shape is createDraft's normalization: the subject
+// is trimmed, an empty trimmed value stores null, and
+// draftShapeBlocker refuses a subject whose trimmed
+// length exceeds 200, so every record the writers
+// store carries either null or a string that is its
+// own trim, 1 to 200 chars. The legacy migration
+// imports drafts.json rows checking only a non-empty
+// string id, so a pre-grade record or a hand edit of
+// the data column reaches the fold intact. The
+// readers (listDrafts, findDraftRow - rowToDraft's
+// only consumers) now grade every returned record
+// through assertDraftSubject beside assertDraftStatus,
+// assertDraftActor, assertDraftTo, and
+// assertDraftChannel, in the same positions those
+// grades occupy: anything else dies on "Draft subject
+// is not a valid draft subject", shape only, never a
+// value, no draft-failed ledger line of its own - the
+// grades run after the store touch closes, and the
+// row seam tags its grade error ledgered so the
+// getDraft / updateDraft failDraft wrappers rethrow
+// it without counting a store failure that never
+// happened. rowToDraft keeps its torn-JSON contract.
+// This is the drafts registry grading series' fifth
+// field.
+export function assertDraftSubject(draft: Draft): void {
+  if (draft.subject !== null && (typeof draft.subject !== "string" || draft.subject !== draft.subject.trim() || draft.subject.length < 1 || draft.subject.length > 200)) throw new Error("Draft subject is not a valid draft subject");
+}
+// Draft body grading (gap found 2026-12-08, hourly
+// run 17:04 EST): rowToDraft cast each stored row's
+// JSON straight to Draft, so body rode the fold
+// ungraded beside the status, actor, to, channel, and
+// subject grades while body IS the draft itself: the
+// owner's outbound words, the text listDrafts returns
+// into the CLI drafts views and the dashboard status
+// payload for the owner to copy out and send with
+// their own hand (P12: there is deliberately no send
+// function behind a draft). Proven against the built
+// dist on scratch beside one clean control in this
+// run's research: drafts stored with body "", "  padded
+// ", " lead", 42, null, true, {}, [], or an 8001-char
+// string all read back raw through listDrafts and
+// getDraft unnamed. The writers' only stored shape is
+// createDraft's normalization: the body is trimmed,
+// and draftShapeBlocker refuses an empty trimmed body
+// or one whose trimmed length exceeds 8000, so every
+// record the writers store carries a string that is
+// its own trim, 1 to 8000 chars. The legacy migration
+// imports drafts.json rows checking only a non-empty
+// string id, so a pre-grade record or a hand edit of
+// the data column reaches the fold intact. The
+// readers (listDrafts, findDraftRow - rowToDraft's
+// only consumers) now grade every returned record
+// through assertDraftBody beside assertDraftStatus,
+// assertDraftActor, assertDraftTo, assertDraftChannel,
+// and assertDraftSubject, in the same positions those
+// grades occupy: anything else dies on "Draft body is
+// not a valid draft body", shape only, never a value,
+// no draft-failed ledger line of its own - the grades
+// run after the store touch closes, and the row seam
+// tags its grade error ledgered so the getDraft /
+// updateDraft failDraft wrappers rethrow it without
+// counting a store failure that never happened.
+// rowToDraft keeps its torn-JSON contract. This is
+// the drafts registry grading series' sixth field.
+export function assertDraftBody(draft: Draft): void {
+  if (typeof draft.body !== "string" || draft.body !== draft.body.trim() || draft.body.length < 1 || draft.body.length > 8000) throw new Error("Draft body is not a valid draft body");
+}
+// Draft createdAt grading (gap found 2026-12-08, hourly
+// run 18:04 EST): rowToDraft cast each stored row's
+// JSON straight to Draft, so createdAt rode the fold
+// ungraded beside the status, actor, to, channel,
+// subject, and body grades while createdAt IS the
+// draft's creation stamp: listDrafts returns it raw
+// into the CLI drafts views and the dashboard status
+// payload, describeDraft prints it in registry
+// refusals ("created <createdAt>"), and readers sort
+// and slice on it as a timestamp, so a stored misshape
+// serves as a false creation time for the owner's
+// outbound words. Proven against the built dist on
+// scratch beside one clean control in this run's
+// research: drafts stored with createdAt 42, "",
+// "not-a-date", null, true, {}, [], or absent all read
+// back raw through listDrafts AND getDraft unnamed.
+// The writers' only stored shape is createDraft's
+// stamp: a new Date().toISOString() at creation, so
+// every record the writers store carries a string
+// Date.parse reads to a finite time. The legacy
+// migration imports drafts.json rows checking only a
+// non-empty string id, so a pre-grade record or a hand
+// edit of the data column reaches the fold intact.
+// The readers (listDrafts, findDraftRow - rowToDraft's
+// only consumers) now grade every returned record
+// through assertDraftCreatedAt beside assertDraftStatus,
+// assertDraftActor, assertDraftTo, assertDraftChannel,
+// assertDraftSubject, and assertDraftBody, in the same
+// positions those grades occupy: anything else dies on
+// "Draft createdAt is not a valid timestamp", shape
+// only, never a value, no draft-failed ledger line of
+// its own - the grades run after the store touch
+// closes, and the row seam tags its grade error
+// ledgered so the getDraft / updateDraft failDraft
+// wrappers rethrow it without counting a store failure
+// that never happened. rowToDraft keeps its torn-JSON
+// contract. This is the drafts registry grading series'
+// seventh field.
+export function assertDraftCreatedAt(draft: Draft): void {
+  if (typeof draft.createdAt !== "string" || !Number.isFinite(Date.parse(draft.createdAt))) throw new Error("Draft createdAt is not a valid timestamp");
+}
+// Draft via grading (gap found 2026-12-08, hourly
+// run 19:04 EST): rowToDraft cast each stored row's
+// JSON straight to Draft, so via rode the fold
+// ungraded beside the status, actor, to, channel,
+// subject, body, and createdAt grades while via IS
+// the draft's origin: the record of HOW the owner's
+// outbound words entered the store - typed at the
+// CLI by the owner's own hand, or executed through
+// the ONE approval gate from an approved proposal
+// (actions.ts) - and listDrafts returns it raw into
+// the CLI drafts views and the dashboard status
+// payload, so a stored misshape claims an origin
+// SAM never produced for a draft, or none at all.
+// Proven against the built dist on scratch beside
+// one clean control in this run's research: drafts
+// stored with via "dashboard", "CLI", "Proposal",
+// "", " cli", 42, null, true, {}, [], or absent all
+// read back raw through listDrafts AND getDraft
+// unnamed. The writers' only stored shapes are the
+// two literals: the CLI create door passes "cli",
+// the ONE gate's draft executor passes "proposal",
+// and createDraft defaults an absent via to "cli",
+// so every record the writers store carries exactly
+// one of the two. The legacy migration imports
+// drafts.json rows checking only a non-empty string
+// id, so a pre-grade record or a hand edit of the
+// data column reaches the fold intact. The readers
+// (listDrafts, findDraftRow - rowToDraft's only
+// consumers) now grade every returned record
+// through assertDraftVia beside assertDraftStatus,
+// assertDraftActor, assertDraftTo, assertDraftChannel,
+// assertDraftSubject, assertDraftBody, and
+// assertDraftCreatedAt, in the same positions those
+// grades occupy: anything else dies on "Draft via
+// is not a valid draft origin", shape only, never a
+// value, no draft-failed ledger line of its own -
+// the grades run after the store touch closes, and
+// the row seam tags its grade error ledgered so the
+// getDraft / updateDraft failDraft wrappers rethrow
+// it without counting a store failure that never
+// happened. rowToDraft keeps its torn-JSON
+// contract. This is the drafts registry grading
+// series' eighth field; the remaining field (id) is
+// the final seam, a later run.
+export function assertDraftVia(draft: Draft): void {
+  if (draft.via !== "cli" && draft.via !== "proposal") throw new Error("Draft via is not a valid draft origin");
+}
+// Draft id grading (gap found 2026-12-08, hourly
+// run 20:04 EST): rowToDraft cast each stored row's
+// JSON straight to Draft, so id rode the fold
+// ungraded beside the status, actor, to, channel,
+// subject, body, createdAt, and via grades while id
+// IS the draft's key: the store's primary key, the
+// only handle the CLI show / remove doors and the
+// draft registry gates address a draft by,
+// describeDraft leads with it in registry refusals,
+// and findDraftRow looks a row up by its id column -
+// so a stored record whose data id is misshapen
+// claims a key that is not the key of the row that
+// holds it, or no key at all, and listDrafts returns
+// it raw into the CLI drafts views and the dashboard
+// status payload under that false key. Proven
+// against the built dist on scratch beside one clean
+// control in this run's research: drafts stored with
+// id 42, "", "   ", " padded", "padded ", null,
+// true, {}, [], or absent all read back raw through
+// listDrafts AND getDraft unnamed. The writers' only
+// stored shape is a real key: createDraft stamps a
+// randomUUID, updateDraft forces the current id on
+// every patch ("the id and status are immutable"),
+// and the legacy migration imports drafts.json rows
+// checking only a non-empty string id - so every
+// record the writers store carries a string that is
+// its own trim and at least one character, the same
+// shape this codebase's other id grades measure
+// (bindings, heartbeat jobs). The legacy migration
+// still imports rows checking only a non-empty
+// string id, so a pre-grade record or a hand edit of
+// the data column reaches the fold intact. The
+// readers (listDrafts, findDraftRow - rowToDraft's
+// only consumers) now grade every returned record
+// through assertDraftId beside assertDraftStatus,
+// assertDraftActor, assertDraftTo, assertDraftChannel,
+// assertDraftSubject, assertDraftBody,
+// assertDraftCreatedAt, and assertDraftVia, in the
+// same positions those grades occupy: anything else
+// dies on "Draft id is not a valid draft id", shape
+// only, never a value, no draft-failed ledger line
+// of its own - the grades run after the store touch
+// closes, and the row seam tags its grade error
+// ledgered so the getDraft / updateDraft failDraft
+// wrappers rethrow it without counting a store
+// failure that never happened. rowToDraft keeps its
+// torn-JSON contract. This is the drafts registry
+// grading series' ninth and final field.
+export function assertDraftId(draft: Draft): void {
+  if (typeof draft.id !== "string" || draft.id !== draft.id.trim() || draft.id.length < 1) throw new Error("Draft id is not a valid draft id");
+}
 function storeExists(root: string): boolean {
   return existsSync(draftsDbFile(root)) || existsSync(draftsPath(root));
 }
@@ -194,21 +587,42 @@ export function listDrafts(root: string): Draft[] {
   if (!storeExists(root)) return [];
   let db: Database.Database;
   try { db = openDraftsStore(root); } catch (error) { failDraft(root, "read", error); }
+  const items: Draft[] = [];
   try {
     const rows = db!.prepare("SELECT data FROM drafts ORDER BY rowid").all() as Array<{ data: string }>;
-    const items: Draft[] = [];
     for (const row of rows) { const draft = rowToDraft(row.data); if (draft) items.push(draft); }
-    return items;
   } catch (error) { failDraft(root, "read", error); }
   finally { db!.close(); }
+  // The status, actor, to, channel, subject, body, createdAt, via, and id grades (see
+  // assertDraftStatus, assertDraftActor,
+  // assertDraftTo, assertDraftChannel,
+  // assertDraftSubject, assertDraftBody, assertDraftCreatedAt, assertDraftVia, and assertDraftId) run after
+  // the store touch closes, so a shape failure
+  // ledgers no draft-failed line of its own.
+  for (const draft of items) { assertDraftStatus(draft); assertDraftActor(draft); assertDraftTo(draft); assertDraftChannel(draft); assertDraftSubject(draft); assertDraftBody(draft); assertDraftCreatedAt(draft); assertDraftVia(draft); assertDraftId(draft); }
+  return items;
 }
 function findDraftRow(root: string, id: string): Draft | null {
   if (!storeExists(root)) return null;
   const db = openDraftsStore(root);
+  let found: Draft | null = null;
   try {
     const row = db.prepare("SELECT data FROM drafts WHERE id = ?").get(id) as { data: string } | undefined;
-    return row ? rowToDraft(row.data) : null;
+    found = row ? rowToDraft(row.data) : null;
   } finally { db.close(); }
+  // The status, actor, to, channel, subject, body, createdAt, via, and id grades (see
+  // assertDraftStatus, assertDraftActor,
+  // assertDraftTo, assertDraftChannel,
+  // assertDraftSubject, assertDraftBody, assertDraftCreatedAt, assertDraftVia, and assertDraftId) run after
+  // the store touch closes, exactly as in listDrafts;
+  // their error is tagged ledgered so the getDraft /
+  // updateDraft failDraft wrappers rethrow it without
+  // counting a store failure that never happened.
+  if (found) {
+    try { assertDraftStatus(found); assertDraftActor(found); assertDraftTo(found); assertDraftChannel(found); assertDraftSubject(found); assertDraftBody(found); assertDraftCreatedAt(found); assertDraftVia(found); assertDraftId(found); }
+    catch (error) { tagDraftLedgered(error); throw error; }
+  }
+  return found;
 }
 // The store's update door (the contacts precedent): patch one draft by
 // id through the store's own shape. The id and status are immutable - a

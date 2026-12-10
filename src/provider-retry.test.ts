@@ -254,12 +254,19 @@ test("an abort during the backoff cancels the pending retry at once", async () =
     const provider = new OpenAICompatibleProvider(`http://127.0.0.1:${addr.port}/v1/chat/completions`, "");
     const controller = new AbortController();
     provider.abortSignal = controller.signal;
-    provider.onProviderRetry = info => { retries.push({ status: info.status, retry: info.retry }); };
-    const started = Date.now();
-    setTimeout(() => controller.abort(), 120);
+    // The abort fires from inside the retry report, which the
+    // provider makes at the moment the retry is scheduled,
+    // before the backoff wait begins - so the abort is
+    // guaranteed to land inside the backoff by construction.
+    // The old form raced a 120ms wall-clock timer against the
+    // first request: under load the timer could fire before
+    // the 529 was even processed (aborting the fetch itself,
+    // a different error) or the verdict rode an elapsed-time
+    // bound. The proof is now the server count: an ignored
+    // abort lets the whole schedule fire (hits climbs past 1);
+    // a honored abort leaves hits at exactly 1, no stopwatch.
+    provider.onProviderRetry = info => { retries.push({ status: info.status, retry: info.retry }); controller.abort(); };
     await assert.rejects(provider.completeConnectorTurn("mock", [{ role: "user", content: "hi" }], []), /HTTP 529/, "the original provider error surfaces, so the turn layer's control checks close the turn");
-    const elapsed = Date.now() - started;
-    assert.ok(elapsed < 3000, "the abort cut the backoff short instead of waiting out the schedule (took " + elapsed + "ms)");
     assert.equal(hits, 1, "no retry fired into an aborted turn");
     assert.deepEqual(retries, [{ status: 529, retry: 1 }], "the one scheduled retry was reported before it was cancelled");
   } finally { server.close(); await once(server, "close"); }

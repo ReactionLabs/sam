@@ -127,7 +127,7 @@ export function isEventLedgered(error: unknown): boolean {
     && (error as { eventLedgered?: boolean }).eventLedgered === true;
 }
 
-const EVENT_VALIDATION = [/^Invalid event name$/, /^Invalid profile$/, /^secretEnv must be/, /^Event binding already exists:/, /^Event binding limit reached$/];
+const EVENT_VALIDATION = [/^Invalid event name$/, /^Invalid profile$/, /^secretEnv must be/, /^Event binding already exists:/, /^Event binding limit reached$/, /^Event binding name is not a valid event binding name$/, /^Event binding profile is not a valid event binding profile$/, /^Event binding secretEnv is not a valid event binding secretEnv$/];
 
 function isEventValidation(error: unknown): boolean {
   return error instanceof Error && EVENT_VALIDATION.some(re => re.test(error.message));
@@ -198,9 +198,119 @@ function migrateLegacyEvents(db: Database.Database, root: string): void {
 function storeExists(root: string): boolean {
   return existsSync(eventsDbFile(root)) || existsSync(bindingPath(root)) || existsSync(seenPath(root));
 }
+// Event binding name grading (gap found 2026-12-09, hourly
+// run 09:04 EST): the opening field of the events registry
+// grading series, the row-cast census's next registry after
+// the background series closed at ten fields. rowToBinding
+// folded each stored row through legacyBinding, which checks
+// only that name, profile, and secretEnv are strings, so a
+// stored name rode the fold ungraded while name IS the
+// binding's address: eventBindings feeds the signed-webhook
+// accept door (a binding whose stored name no longer matches
+// its door silently stops matching signed events), the CLI
+// events views, and the accept / unbind registry gates.
+// Proven against the built dist on scratch beside one clean
+// binding: bindings stored with name "SAM", "Lead Arrived",
+// "", "-bad", "a b", "9bad", or a 65-char string all read
+// back raw through eventBindings unnamed, and a binding
+// stored with name 42, true, {}, [], null, or absent was
+// silently DROPPED from the read - a signed door vanishing
+// from the registry with no line anywhere. The writers
+// grade the shape by construction (bindEvent, the only
+// creation writer, refuses any name failing NAME_RE, and
+// updateEventBinding never changes the name - it is
+// immutable, the door's address); the fold now grades every
+// parsed record through this seam: a stored name that is
+// not a string matching NAME_RE dies on this named plain
+// Error (the shape only, never the value). The message
+// joins EVENT_VALIDATION, so a shape failure is not a store
+// failure and ledgers no event-failed line of its own.
+// legacyBinding keeps its forgiving contract for the
+// legacy-file migration import, its only other caller, and
+// rowToBinding keeps its torn-JSON contract (unparseable
+// or non-object payloads still read null).
+export function assertEventBindingName(binding: EventBinding): void {
+  const name = (binding as { name?: unknown }).name;
+  if (typeof name !== "string" || !NAME_RE.test(name)) throw Error("Event binding name is not a valid event binding name");
+}
+// Event binding profile grading (gap found 2026-12-09,
+// hourly run 10:04 EST): the events registry grading
+// series' second field, after name (09:04). rowToBinding
+// graded only the name, so a stored profile rode the fold
+// ungraded while profile IS the binding's target:
+// eventBindings feeds the signed-webhook accept door, and
+// acceptEvent wakes binding.profile (a profile that no
+// longer names a real agent wakes a phantom or nothing),
+// the CLI events views, and the accept / unbind registry
+// gates. Proven against the built dist on scratch beside
+// one clean binding: bindings stored with profile "SAM",
+// "Lead Profile", "", "-bad", "a b", "9bad", a 65-char
+// string, 42, true, {}, [], null, 123.5, or absent all
+// read back raw through eventBindings unnamed. The
+// writers grade the shape by construction (bindEvent, the
+// only creation writer, refuses any profile failing
+// NAME_RE, and updateEventBinding validates a patched
+// profile against NAME_RE the same way); the fold now
+// grades every parsed record through this seam beside the
+// name grade: a stored profile that is not a string
+// matching NAME_RE dies on this named plain Error (the
+// shape only, never the value). The message joins
+// EVENT_VALIDATION, so a shape failure is not a store
+// failure and ledgers no event-failed line of its own.
+// legacyBinding keeps its forgiving contract for the
+// legacy-file migration import, its only other caller, and
+// rowToBinding keeps its torn-JSON contract (unparseable
+// or non-object payloads still read null).
+export function assertEventBindingProfile(binding: EventBinding): void {
+  const profile = (binding as { profile?: unknown }).profile;
+  if (typeof profile !== "string" || !NAME_RE.test(profile)) throw Error("Event binding profile is not a valid event binding profile");
+}
+// Event binding secretEnv grading (gap found 2026-12-09,
+// hourly run 11:04 EST): the events registry grading
+// series' third and last record field, after name (09:04)
+// and profile (10:04). rowToBinding graded name and
+// profile, so a stored secretEnv rode the fold ungraded
+// while secretEnv IS the binding's key door: eventBindings
+// feeds the signed-webhook accept door, and acceptEvent
+// looks up env[binding.secretEnv] to verify the HMAC
+// signature (a secretEnv that is not a real env NAME
+// silently verifies against nothing, or names an unrelated
+// variable), the CLI events views, and the accept / unbind
+// registry gates. Proven against the built dist on scratch
+// beside one clean binding: bindings stored with secretEnv
+// "lowercase_env", "sam_event", "", "-BAD", "A B", "9BAD",
+// a 65-char string, 42, true, {}, [], null, or 123.5 all
+// read back raw through eventBindings unnamed, and a
+// binding stored with secretEnv absent read back with the
+// field silently missing. The writers grade the shape by
+// construction (bindEvent, the only creation writer,
+// refuses any secretEnv failing ENV_RE, and
+// updateEventBinding validates a patched secretEnv against
+// ENV_RE the same way); the fold now grades every parsed
+// record through this seam beside the name and profile
+// grades: a stored secretEnv that is not a string matching
+// ENV_RE dies on this named plain Error (the shape only,
+// never the value - the refusal must not echo or ledger
+// any stored secret name beyond its shape verdict). The
+// message joins EVENT_VALIDATION, so a shape failure is
+// not a store failure and ledgers no event-failed line of
+// its own. legacyBinding keeps its forgiving contract for
+// the legacy-file migration import, its only other caller,
+// and rowToBinding keeps its torn-JSON contract
+// (unparseable or non-object payloads still read null).
+export function assertEventBindingSecretEnv(binding: EventBinding): void {
+  const secretEnv = (binding as { secretEnv?: unknown }).secretEnv;
+  if (typeof secretEnv !== "string" || !ENV_RE.test(secretEnv)) throw Error("Event binding secretEnv is not a valid event binding secretEnv");
+}
 function rowToBinding(data: string): EventBinding | null {
-  try { return legacyBinding(JSON.parse(data)); }
-  catch { return null; }
+  let value: unknown;
+  try { value = JSON.parse(data); } catch { return null; }
+  if (!value || typeof value !== "object") return null;
+  const binding = value as EventBinding;
+  assertEventBindingName(binding);
+  assertEventBindingProfile(binding);
+  assertEventBindingSecretEnv(binding);
+  return binding;
 }
 function readBindings(db: Database.Database): EventBinding[] {
   const rows = db.prepare("SELECT data FROM event_bindings ORDER BY rowid").all() as Array<{ data: string }>;

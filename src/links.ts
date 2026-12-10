@@ -71,6 +71,208 @@ function rowToLink(data:string):LinkGroup|null{
  try{const value:unknown=JSON.parse(data);return value&&typeof value==="object"?value as LinkGroup:null;}
  catch{return null;}
 }
+// Stored id shape grading (gap found 2026-12-09, hourly
+// run 12:04 EST): rowToLink cast each stored row's JSON
+// straight to LinkGroup with no grades at all, so a
+// stored id rode the fold ungraded while id IS the
+// link's scope key - visibleScopes mints the shared
+// scope "link:" + g.id on every memory read, so a
+// misshapen id mints a phantom scope no real link owns,
+// and the delete / member / talk registry gates key by
+// it. Proven against the built dist on scratch beside
+// one clean link: groups stored with id "", " link-x",
+// "link-x ", "   ", 42, true, {}, [], null, or 123.5
+// all read back raw through links() unnamed (scopes
+// "link:", "link:42", "link:[object Object]" minted),
+// and a group stored with id absent read back with the
+// field silently missing. The writers grade the shape
+// by construction - createLink, the only creation
+// writer, mints randomUUID(), and the legacy migration
+// imports only a record whose id is a non-empty string,
+// keyed by that id (its fixtures carry ids like
+// "link-1", so a UUID-only grade would refuse legitimate
+// migrated records; the grade takes the union of the
+// writers' shapes, the mini id precedent) - the read
+// fold is the one place it rides bare. The readers
+// (links() via readLinks, and findLinkRow - rowToLink's
+// only consumers) now grade every returned record
+// through assertLinkId (a non-empty string that is its
+// own trim passes; anything else dies on "Link id is
+// not a valid link id", shape only, never a value - an
+// id can be pasted into operator surfaces, so the stored
+// value never enters an error), with the grade running
+// after both doors' store-touch try closes (the mini
+// precedent: a shape failure is not a store failure and
+// ledgers no link-failed line of its own), propagating
+// plainly into every caller's standing catch.
+// updateLinkGroup, addLinkMember, and removeLinkMember
+// ride findLinkRow, so a write against a misshapen
+// record fails at its read instead of patching blind.
+// rowToLink keeps its torn-JSON contract (an
+// unparseable row still reads as no link; only a parsed
+// record is graded). This opens the links registry
+// grading series at its first field.
+export function assertLinkId(group:LinkGroup):void{
+ const id=(group as {id?:unknown}).id;
+ if(typeof id!=="string"||id!==id.trim()||id.length<1)throw new Error("Link id is not a valid link id");
+}
+// Stored name shape grading (gap found 2026-12-09,
+// hourly run 13:04 EST): the id grade above landed at
+// 12:04, but a stored name still rode the fold ungraded
+// beside it while name IS the link's human label -
+// describeLinkGroup prints it into every registry
+// refusal on this store (the delete / member / talk
+// gates), the CLI links views carry it, and the spawn
+// path's link note quotes it. Proven against the built
+// dist on scratch beside one clean link: groups stored
+// with name "", " alex + blair", "alex + blair ",
+// "   ", an 81-char string, 42, true, {}, [], null, or
+// 123.5 all read back raw through links() unnamed, and
+// a group stored with name absent read back with the
+// field silently missing. The writers grade the shape
+// by construction - createLink, the only creation
+// writer, refuses a name whose trim is empty or whose
+// raw length exceeds 80 and stores name.trim(), and
+// the legacy migration's fixtures carry ordinary
+// trimmed labels inside that shape - the read fold is
+// the one place it rides bare. The readers (links()
+// via readLinks, and findLinkRow - rowToLink's only
+// consumers) now grade every returned record through
+// assertLinkName beside assertLinkId (a string that is
+// its own trim with length 1..80 passes; anything else
+// dies on "Link name is not a valid link name", shape
+// only, never a value - a name is a human label pasted
+// into operator surfaces, so the stored value never
+// enters an error), with the grade running after both
+// doors' store-touch try closes (the id precedent: a
+// shape failure is not a store failure and ledgers no
+// link-failed line of its own), propagating plainly
+// into every caller's standing catch. updateLinkGroup,
+// addLinkMember, and removeLinkMember ride findLinkRow,
+// so a write against a misshapen record fails at its
+// read instead of patching blind. rowToLink keeps its
+// torn-JSON contract (an unparseable row still reads
+// as no link; only a parsed record is graded). This is
+// the links registry grading series second field,
+// after id.
+export function assertLinkName(group:LinkGroup):void{
+ const name=(group as {name?:unknown}).name;
+ if(typeof name!=="string"||name!==name.trim()||name.length<1||name.length>80)throw new Error("Link name is not a valid link name");
+}
+// Stored members shape grading (gap found 2026-12-09,
+// hourly run 14:04 EST): the id and name grades landed
+// at 12:04 and 13:04, but a stored members still rode
+// the fold ungraded beside them while members IS the
+// link's membership - visibleScopes filters on
+// g.members.includes(actor) to mint the shared scope on
+// every memory read, the member / talk registry gates
+// key by it, and describeLinkGroup prints its length
+// into refusals. Proven against the built dist on
+// scratch beside one clean link: groups stored with
+// members as the string "alexandra" read back raw
+// through links() unnamed AND visibleScopes("alex")
+// minted that link's scope anyway (String.includes is
+// a substring test, so a string members grants the
+// scope to any profile whose name is a substring);
+// members 42, true, {}, null, or absent read back raw
+// and then crashed visibleScopes with a raw TypeError
+// ("includes is not a function" / "Cannot read
+// properties of undefined"); members ["alex","alex"],
+// ["ALEX","sam"], [" alex","sam"], ["","sam"],
+// [42,"sam"], [null,"sam"], a 65-char member, or
+// ["al ex","sam"] all read back raw unnamed. The
+// writers grade the shape by construction - createLink,
+// the only creation writer, dedupes its input, refuses
+// fewer than two unique members, and checks every
+// member through linkProfileBlocker, so each stored
+// member is exactly a live profile name: "sam" or an
+// agent name, and createAgent binds agent names to
+// /^[a-z][a-z0-9._-]{0,63}$/ ("sam" matches it too);
+// addLinkMember validates the same way and never pushes
+// a duplicate; removeLinkMember only filters, so it can
+// legitimately shrink a stored array below two, to one
+// or even zero - the grade therefore takes any length,
+// uniqueness and the per-member profile-name shape
+// being the invariant every writer keeps. The legacy
+// migration's fixtures carry ordinary profile names
+// (["alex","blair"]) inside that shape. updateLinkGroup
+// is a permissive store patch door whose callers ride
+// findLinkRow (the name precedent). The readers (links()
+// via readLinks, and findLinkRow - rowToLink's only
+// consumers) now grade every returned record through
+// assertLinkMembers beside assertLinkId and
+// assertLinkName (an array of unique strings each
+// matching the profile-name shape passes; anything else
+// dies on "Link members is not a valid link members",
+// shape only, never a value - member lists are scoping
+// data, so no stored member ever enters an error), with
+// the grade running after both doors' store-touch try
+// closes (the id / name precedent: a shape failure is
+// not a store failure and ledgers no link-failed line
+// of its own), propagating plainly into every caller's
+// standing catch. updateLinkGroup, addLinkMember, and
+// removeLinkMember ride findLinkRow, so a write against
+// a misshapen record fails at its read instead of
+// patching blind. rowToLink keeps its torn-JSON
+// contract (an unparseable row still reads as no link;
+// only a parsed record is graded). This is the links
+// registry grading series third field, after id and
+// name.
+const LINK_MEMBER_RE=/^[a-z][a-z0-9._-]{0,63}$/;
+export function assertLinkMembers(group:LinkGroup):void{
+ const members=(group as {members?:unknown}).members;
+ if(!Array.isArray(members)||members.some(m=>typeof m!=="string"||!LINK_MEMBER_RE.test(m))||new Set(members).size!==members.length)throw new Error("Link members is not a valid link members");
+}
+// Stored created_at shape grading (gap found 2026-12-09,
+// hourly run 15:04 EST): the id, name, and members grades
+// landed at 12:04, 13:04, and 14:04, but a stored
+// created_at still rode the fold ungraded beside them
+// while created_at IS the link's birth stamp - the CLI
+// links views carry the whole record, so the stamp is
+// served raw as the group's true creation time. Proven
+// against the built dist on scratch beside one clean
+// link: groups stored with created_at 42, "",
+// "not-a-date", null, true, {}, [], or 123.5 all read
+// back raw through links() unnamed (a stored 42 parses
+// through Date.parse to the year 2042 - the mini
+// created_at grade's coercion lesson - and every other
+// misshape parses to NaN), a group stored with
+// created_at absent read back with the field silently
+// missing, and updateLinkGroup rewrote the record with
+// the misshapen stamp preserved. The writers grade the
+// shape by construction - createLink, the only creation
+// writer, stamps new Date().toISOString(); the legacy
+// migration imports records as stored and its fixtures
+// carry ISO stamps; updateLinkGroup spreads the stored
+// record - the read fold is the one place it rides
+// bare. The readers (links() via readLinks, and
+// findLinkRow - rowToLink's only consumers) now grade
+// every returned record through assertLinkCreatedAt
+// beside assertLinkId, assertLinkName, and
+// assertLinkMembers (a string Date.parse reads to a
+// finite time passes - the mini created_at grade's
+// shape: shape plus parseability, never a value ruling,
+// so a parseable string passes even when it is not the
+// writers' ISO form; anything else dies on "Link
+// created_at is not a valid timestamp", shape only,
+// never a value - the stamp never enters an error),
+// with the grade running after both doors' store-touch
+// try closes (the id / name / members precedent: a
+// shape failure is not a store failure and ledgers no
+// link-failed line of its own), propagating plainly
+// into every caller's standing catch. updateLinkGroup,
+// addLinkMember, and removeLinkMember ride findLinkRow,
+// so a write against a misshapen record fails at its
+// read instead of preserving the misshape. rowToLink
+// keeps its torn-JSON contract (an unparseable row
+// still reads as no link; only a parsed record is
+// graded). This is the links registry grading series
+// fourth field, after id, name, and members, and closes
+// that registry's grading series.
+export function assertLinkCreatedAt(group:LinkGroup):void{
+ const createdAt=(group as {created_at?:unknown}).created_at;
+ if(typeof createdAt!=="string"||!Number.isFinite(Date.parse(createdAt)))throw new Error("Link created_at is not a valid timestamp");
+}
 function storeExists(root:string):boolean{
  return existsSync(linksDbFile(root))||existsSync(linksPath(root));
 }
@@ -203,13 +405,19 @@ function readLinks(root:string,phase:LinkPhase,actor:string):LinkGroup[]{
  if(!storeExists(root))return [];
  let db:Database.Database;
  try{ db=openLinksStore(root); }catch(error){ failLink(root,phase,actor,error); }
+ let items:LinkGroup[]=[];
  try{
   const rows=db!.prepare("SELECT data FROM link_groups ORDER BY rowid").all() as Array<{data:string}>;
-  const items:LinkGroup[]=[];
   for(const row of rows){const group=rowToLink(row.data);if(group)items.push(group);}
-  return items;
  }catch(error){ failLink(root,phase,actor,error); }
  finally{ db!.close(); }
+ // The id, name, members, and created_at grades (see
+ // assertLinkId / assertLinkName / assertLinkMembers /
+ // assertLinkCreatedAt) run after the store touch
+ // closes, so a shape failure ledgers no link-failed
+ // line of its own.
+ for(const group of items){ assertLinkId(group); assertLinkName(group); assertLinkMembers(group); assertLinkCreatedAt(group); }
+ return items;
 }
 export function links(root:string):LinkGroup[]{
  return readLinks(root,"read","sam");
@@ -217,10 +425,18 @@ export function links(root:string):LinkGroup[]{
 function findLinkRow(root:string,id:string):LinkGroup|null{
  if(!storeExists(root))return null;
  const db=openLinksStore(root);
+ let group:LinkGroup|null=null;
  try{
   const row=db.prepare("SELECT data FROM link_groups WHERE id = ?").get(id) as {data:string}|undefined;
-  return row?rowToLink(row.data):null;
+  group=row?rowToLink(row.data):null;
  }finally{db.close();}
+ // The id, name, members, and created_at grades (see
+ // assertLinkId / assertLinkName / assertLinkMembers /
+ // assertLinkCreatedAt) run after the store touch
+ // closes, so a shape failure ledgers no link-failed
+ // line of its own.
+ if(group){ assertLinkId(group); assertLinkName(group); assertLinkMembers(group); assertLinkCreatedAt(group); }
+ return group;
 }
 function insertLinkRow(root:string,item:LinkGroup):void{
  const db=openLinksStore(root);

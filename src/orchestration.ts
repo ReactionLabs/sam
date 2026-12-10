@@ -18,6 +18,16 @@
 //   time (the spawn layer's concurrency cap), a stuck or rejected worker is
 //   retired and replaced once inside the same job, and a failed lane is
 //   named as a blocker in the consolidated result, never silently dropped.
+// - Layering (#108): this module is the owner-facing wave API -
+//   done-shapes, worker hiring, verification, the consolidated
+//   result. The durable typed task graph (task-graph.ts) is the
+//   dependency substrate under it: typed node kinds (the five lane
+//   kinds are its built-ins), typed edges, write-time cycle refusal,
+//   and an executor whose claims and completions persist per node,
+//   so a process death mid-graph resumes or fails cleanly instead
+//   of stranding a job at "running". graphFromOrchestrationJob
+//   projects a planned job's lanes onto that graph; nothing here
+//   changes behavior because of it.
 // - Budgets ride the spawn layer's parent pool honestly: per-kind lane
 //   budgets live in ORCH_LANE_BUDGETS (Lane F's owner-budget doctrine
 //   landed as owner-turn budgets and left the spawn pool as it was, so

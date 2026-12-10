@@ -223,9 +223,815 @@ export function isContactLedgered(error: unknown): boolean {
 }
 
 function failContact(root: string, phase: ContactPhase, error: unknown): never {
-  if (!isContactLedgered(error)) recordContactFailure(root, phase, error);
+  if (!isContactLedgered(error) && !isContactShapeError(error)) recordContactFailure(root, phase, error);
   tagContactLedgered(error);
   throw error;
+}
+// The noDraft grade (gap found 2026-12-07, hourly run
+// 16:04 EST): rowToContact cast each stored row's JSON
+// straight to Contact, so noDraft rode the fold
+// ungraded while noDraft IS the one hard permission a
+// contact record carries - draftBlockedFor returns the
+// contact when contact.noDraft is truthy and the
+// drafting path refuses outright on it; the dashboard
+// contacts render and own-tools read the same field by
+// truthiness. Proven against the built dist on scratch
+// beside one clean control: a contact stored with
+// noDraft "false" (the string) read back raw through
+// listContacts and draftBlockedFor BLOCKED the person -
+// the stored intent inverted, because every consumer
+// reads the flag by truthiness; 42, {}, and [] blocked
+// the same way; 0, null, and an absent noDraft read
+// back raw unnamed and read as draftable only by
+// accident of falsiness. The writers grade the shape
+// by construction (upsertContact stores !!input.noDraft
+// on both the create and patch paths) - the read fold
+// was the one place it rode bare. The readers
+// (listContacts and findContactRow - rowToContact's
+// only consumers) now grade every returned record
+// through assertContactNoDraft (a real boolean passes -
+// true and false are both standing reads, false being
+// the draftable read; anything else dies on "Contact
+// noDraft is not a boolean", shape only, never a
+// value), with the grade running after both doors'
+// store-touch try closes so a shape failure ledgers no
+// contact-failed line of its own (failContact skips
+// the ledger for a shape-tagged error, the connector
+// precedent). getContact, draftBlockedFor,
+// updateContact, and upsertContact ride the graded
+// reads, so a write against a misshapen record fails
+// at its read instead of preserving the misshape.
+// rowToContact keeps its torn-JSON contract (an
+// unparseable row still reads as no contact; only a
+// parsed record is graded).
+export function assertContactNoDraft(contact: Contact): void {
+  const noDraft = (contact as { noDraft?: unknown }).noDraft;
+  if (typeof noDraft !== "boolean") {
+    const error = new Error("Contact noDraft is not a boolean") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
+// The name grade (gap found 2026-12-07, hourly run
+// 17:04 EST, proven in that run's research; built
+// 2026-12-07, hourly run 18:04 EST): rowToContact cast
+// each stored row's JSON straight to Contact, so name
+// rode the fold ungraded beside the noDraft grade,
+// while name IS the contact record's identity token -
+// the row key is the slug, contactRegistryBlocker and
+// the scorecard name records by it, and
+// writeAddressBook builds each person's file path from
+// it (personFilePath joins the Address Book dir with
+// contact.name + ".md"). Proven against the built dist
+// on scratch beside one clean control: a contact stored
+// with name 42, "", " sam", null, true, {}, [], or
+// absent read back raw through listContacts and
+// getContact, unnamed; and a contact stored with name
+// "../escape" read back raw and writeAddressBook wrote
+// escape.md OUTSIDE the address-book directory (into
+// .sam/ itself) - a misshapen name is not only a broken
+// lookup, it is a path escape at the render every
+// mutation rides. The writers grade the shape by
+// construction (upsertContact stores
+// name = contactSlug(display); the legacy migration
+// imports any non-empty string name) - the read fold
+// was the one place it rode bare. The readers
+// (listContacts and findContactRow - rowToContact's
+// only consumers) now grade every returned record
+// through assertContactName beside assertContactNoDraft
+// (a non-empty string that is its own trim and carries
+// no path separator and is not a dot segment passes -
+// the mini id grade's union of the writers' shapes,
+// plus the one refusal the render path itself demands:
+// a name with "/" or "\" in it, or "." / "..", is a
+// path, not a name, and the Address Book join would
+// carry it out of the directory; anything else dies on
+// "Contact name is not a valid contact name", shape
+// only, never a value), with the grade
+// running after both doors' store-touch try closes so a
+// shape failure ledgers no contact-failed line of its
+// own (failContact skips the ledger for a shape-tagged
+// error, the noDraft precedent). getContact,
+// draftBlockedFor, updateContact, and upsertContact ride
+// the graded reads, so a write against a misshapen
+// record fails at its read instead of preserving the
+// misshape - and the Address Book render can no longer
+// be handed a name that walks out of its directory.
+// rowToContact keeps its torn-JSON contract (an
+// unparseable row still reads as no contact; only a
+// parsed record is graded).
+export function assertContactName(contact: Contact): void {
+  const name = (contact as { name?: unknown }).name;
+  if (typeof name !== "string" || name !== name.trim() || name.length < 1
+    || name.includes("/") || name.includes("\\") || name === "." || name === "..") {
+    const error = new Error("Contact name is not a valid contact name") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
+// The display grade (gap found 2026-12-07, hourly run
+// 19:04 EST): rowToContact cast each stored row's JSON
+// straight to Contact, so display rode the fold
+// ungraded beside the noDraft and name grades, while
+// display IS the person's human-facing heading -
+// renderPersonFile heads the Address Book page with
+// it, renderAddressBookIndex prints it bold, and
+// addressBookOrder sorts on it. Proven against the
+// built dist on scratch beside one clean control: a
+// contact stored with display 42, "", " sam", null,
+// true, {}, [], or absent read back raw through
+// listContacts and getContact, unnamed; a stored 42
+// rendered the page head "# 42" (an object renders
+// "# [object Object]"); and a 500-char display read
+// back raw past the writers' 120 cap. The writers
+// grade the shape by construction (upsertContact
+// stores display = the trimmed input name, refusing a
+// display over 120 chars and any name with no slug) -
+// the read fold was the one place it rode bare. The
+// readers (listContacts and findContactRow -
+// rowToContact's only consumers) now grade every
+// returned record through assertContactDisplay beside
+// assertContactNoDraft and assertContactName (a string
+// that is its own trim, 1 to 120 chars, passes - the
+// writers' shape; anything else dies on "Contact
+// display is not a valid contact display", shape only,
+// never a value), with the grade running after both
+// doors' store-touch try closes so a shape failure
+// ledgers no contact-failed line of its own (failContact
+// skips the ledger for a shape-tagged error, the
+// noDraft precedent). getContact, draftBlockedFor,
+// updateContact, and upsertContact ride the graded
+// reads, so a write against a misshapen record fails
+// at its read instead of preserving the misshape.
+// rowToContact keeps its torn-JSON contract (an
+// unparseable row still reads as no contact; only a
+// parsed record is graded).
+export function assertContactDisplay(contact: Contact): void {
+  const display = (contact as { display?: unknown }).display;
+  if (typeof display !== "string" || display !== display.trim() || display.length < 1 || display.length > 120) {
+    const error = new Error("Contact display is not a valid contact display") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
+// The note grade (gap found 2026-12-07, hourly run
+// 20:04 EST): rowToContact cast each stored row's JSON
+// straight to Contact, so note rode the fold ungraded
+// beside the noDraft, name, and display grades, while
+// note IS the owner's standing permission words for the
+// person - renderPersonFile prints it verbatim under
+// "## Permission note" on the person's Address Book
+// page, and the drafting surfaces read it as the
+// context around the noDraft rule. Proven against the
+// built dist on scratch beside one clean control: a
+// contact stored with note 42, null, true, {}, [], an
+// untrimmed string, a 2001-char string, or absent read
+// back raw through listContacts and getContact,
+// unnamed; a stored 42 rendered the page's permission
+// section as "42" (an object renders "[object
+// Object]"); and a 2001-char note read back raw past
+// the writers' 2000 cap. The writers grade the shape
+// by construction (upsertContact stores
+// note = (input.note ?? "").trim(), refusing a note
+// over 2000 chars) - the read fold was the one place
+// it rode bare. The readers (listContacts and
+// findContactRow - rowToContact's only consumers) now
+// grade every returned record through
+// assertContactNote beside assertContactNoDraft,
+// assertContactName, and assertContactDisplay (a
+// string that is its own trim, at most 2000 chars,
+// passes - the writers' shape, the empty string being
+// the standing no-note read; anything else dies on
+// "Contact note is not a valid contact note", shape
+// only, never a value - a note is the owner's words
+// about a person and never enters an error), with the
+// grade running after both doors' store-touch try
+// closes so a shape failure ledgers no contact-failed
+// line of its own (failContact skips the ledger for a
+// shape-tagged error, the noDraft precedent).
+// getContact, draftBlockedFor, updateContact, and
+// upsertContact ride the graded reads, so a write
+// against a misshapen record fails at its read instead
+// of preserving the misshape. rowToContact keeps its
+// torn-JSON contract (an unparseable row still reads
+// as no contact; only a parsed record is graded).
+export function assertContactNote(contact: Contact): void {
+  const note = (contact as { note?: unknown }).note;
+  if (typeof note !== "string" || note !== note.trim() || note.length > 2000) {
+    const error = new Error("Contact note is not a valid contact note") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
+// The createdAt grade (gap found 2026-12-07, hourly run
+// 21:04 EST): rowToContact cast each stored row's JSON
+// straight to Contact, so createdAt rode the fold
+// ungraded beside the noDraft, name, display, and note
+// grades, while createdAt IS the contact record's
+// creation stamp - consumers parse and fall back on it
+// (the Address Book ordering stamp chain and the
+// first-mention fallback), and upsertContact backfills
+// firstMentionedAt FROM a misshapen createdAt,
+// propagating the misshape into a second field. Proven
+// against the built dist on scratch beside one clean
+// control: a contact stored with createdAt 42, "",
+// "not-a-date", null, true, {}, [], or absent read back
+// raw through listContacts, unnamed (a stored 42 parses
+// through Date.parse to the year 2042, every other
+// misshape to NaN - the mini created_at lesson). The
+// writers grade the shape by construction
+// (upsertContact stamps new Date().toISOString() on
+// create; the patch path preserves the stored stamp) -
+// the read fold was the one place it rode bare. The
+// readers (listContacts and findContactRow -
+// rowToContact's only consumers) now grade every
+// returned record through assertContactCreatedAt
+// beside the standing grades (a string Date.parse
+// reads to a finite time passes - the mini created_at
+// grade's shape: shape plus parseability, never a
+// value ruling; anything else dies on "Contact
+// createdAt is not a valid timestamp", shape only,
+// never a value), with the grade running after both
+// doors' store-touch try closes so a shape failure
+// ledgers no contact-failed line of its own (failContact
+// skips the ledger for a shape-tagged error, the
+// noDraft precedent). getContact, draftBlockedFor,
+// updateContact, and upsertContact ride the graded
+// reads, so a write against a misshapen record fails
+// at its read instead of preserving (or propagating)
+// the misshape. rowToContact keeps its torn-JSON
+// contract (an unparseable row still reads as no
+// contact; only a parsed record is graded).
+export function assertContactCreatedAt(contact: Contact): void {
+  const createdAt = (contact as { createdAt?: unknown }).createdAt;
+  if (typeof createdAt !== "string" || !Number.isFinite(Date.parse(createdAt))) {
+    const error = new Error("Contact createdAt is not a valid timestamp") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
+// The updatedAt grade (gap found 2026-12-07, hourly run
+// 22:04 EST): rowToContact cast each stored row's JSON
+// straight to Contact, so updatedAt rode the fold
+// ungraded beside the noDraft, name, display, note, and
+// createdAt grades, while updatedAt IS the contact
+// record's recency stamp - addressBookOrder's stamp
+// chain sorts every people surface on it as a string,
+// renderPersonFile prints its day slice as the person's
+// Last mentioned line, and the dashboard contacts sort
+// compares it as a string. Proven against the built
+// dist on scratch beside one clean control: a contact
+// stored with updatedAt 42, "", "not-a-date", null,
+// true, {}, [], or absent read back raw through
+// listContacts, unnamed (a stored 42 parses through
+// Date.parse to the year 2042, so a misshapen record
+// would sort as the most recently touched person on
+// every surface). The writers grade the shape by
+// construction (upsertContact stamps
+// new Date().toISOString() on create and on patch) -
+// the read fold was the one place it rode bare. The
+// readers (listContacts and findContactRow -
+// rowToContact's only consumers) now grade every
+// returned record through assertContactUpdatedAt
+// beside the standing grades (a string Date.parse
+// reads to a finite time passes - the createdAt
+// grade's shape: shape plus parseability, never a
+// value ruling; anything else dies on "Contact
+// updatedAt is not a valid timestamp", shape only,
+// never a value), with the grade running after both
+// doors' store-touch try closes so a shape failure
+// ledgers no contact-failed line of its own (failContact
+// skips the ledger for a shape-tagged error, the
+// noDraft precedent). getContact, draftBlockedFor,
+// updateContact, and upsertContact ride the graded
+// reads, so a write against a misshapen record fails
+// at its read instead of preserving the misshape.
+// rowToContact keeps its torn-JSON contract (an
+// unparseable row still reads as no contact; only a
+// parsed record is graded).
+export function assertContactUpdatedAt(contact: Contact): void {
+  const updatedAt = (contact as { updatedAt?: unknown }).updatedAt;
+  if (typeof updatedAt !== "string" || !Number.isFinite(Date.parse(updatedAt))) {
+    const error = new Error("Contact updatedAt is not a valid timestamp") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
+// The relationship grade (gap found 2026-12-07, hourly
+// run 23:04 EST): rowToContact cast each stored row's
+// JSON straight to Contact, so relationship rode the
+// fold ungraded beside the noDraft, name, display,
+// note, createdAt, and updatedAt grades, while
+// relationship IS who the person is to the owner, in
+// the owner's own words only - renderPersonFile prints
+// it verbatim as the person's "- Relationship:" line,
+// renderAddressBookIndex joins it into the index detail
+// line, and the dashboard contacts render appends it
+// to the person's name. Proven against the built dist
+// on scratch beside one clean control: a contact
+// stored with relationship 42, "", " sam ", null, true,
+// {}, [], or a 201-char string read back raw through
+// listContacts, unnamed; a stored 42 rendered the page
+// line as "- Relationship: 42" (an object renders
+// "[object Object]"); and a 201-char value read back
+// raw past the writers' 200 cap. Absent read back as
+// absent, which is the standing legitimate read for an
+// optional field: a card never invents a relationship,
+// so absence is not a misshape. The writers grade the
+// shape by construction (upsertContact stores
+// relationship = cleanField(input.relationship, 200):
+// trimmed, empty becomes absent, over 200 refused) -
+// the read fold was the one place it rode bare. The
+// readers (listContacts and findContactRow -
+// rowToContact's only consumers) now grade every
+// returned record through assertContactRelationship
+// beside the standing grades (absent passes; a present
+// value passes only as a string that is its own trim,
+// 1 to 200 chars - the writers' shape; anything else
+// dies on "Contact relationship is not a valid contact
+// relationship", shape only, never a value - a
+// relationship is the owner's words about a person and
+// never enters an error), with the grade running after
+// both doors' store-touch try closes so a shape failure
+// ledgers no contact-failed line of its own (failContact
+// skips the ledger for a shape-tagged error, the
+// noDraft precedent). getContact, draftBlockedFor,
+// updateContact, and upsertContact ride the graded
+// reads, so a write against a misshapen record fails
+// at its read instead of preserving the misshape.
+// rowToContact keeps its torn-JSON contract (an
+// unparseable row still reads as no contact; only a
+// parsed record is graded).
+export function assertContactRelationship(contact: Contact): void {
+  const relationship = (contact as { relationship?: unknown }).relationship;
+  if (relationship === undefined) return;
+  if (typeof relationship !== "string" || relationship !== relationship.trim() || relationship.length < 1 || relationship.length > 200) {
+    const error = new Error("Contact relationship is not a valid contact relationship") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
+// The email grade (gap found 2026-12-08, hourly run
+// 00:04 EST): rowToContact cast each stored row's JSON
+// straight to Contact, so email rode the fold ungraded
+// beside the noDraft, name, display, note, createdAt,
+// updatedAt, and relationship grades, while email IS
+// the person's address as the owner recorded it -
+// renderPersonFile prints it verbatim as the person's
+// "- Email:" line, renderAddressBookIndex prefers it
+// over phone in the index detail line, and the contacts
+// tool surface hands it to the model as the person's
+// email. Proven against the built dist on scratch
+// beside one clean control: a contact stored with
+// email 42, "", " sam@example.com ", null, true, {},
+// [], or a 201-char string read back raw through
+// listContacts, unnamed; a stored 42 rendered the page
+// line as "- Email: 42" (an object renders "[object
+// Object]"); and a 201-char value read back raw past
+// the writers' 200 cap. Absent read back as absent,
+// which is the standing legitimate read for an optional
+// field: a card never invents an address, so absence
+// is not a misshape. The writers grade the shape by
+// construction (upsertContact stores email =
+// cleanField(input.email, 200): trimmed, empty becomes
+// absent, over 200 refused) - the read fold was the
+// one place it rode bare. The readers (listContacts
+// and findContactRow - rowToContact's only consumers)
+// now grade every returned record through
+// assertContactEmail beside the standing grades
+// (absent passes; a present value passes only as a
+// string that is its own trim, 1 to 200 chars - the
+// writers' shape; anything else dies on "Contact email
+// is not a valid contact email", shape only, never a
+// value - an email is a person's address and never
+// enters an error), with the grade running after both
+// doors' store-touch try closes so a shape failure
+// ledgers no contact-failed line of its own (failContact
+// skips the ledger for a shape-tagged error, the
+// noDraft precedent). getContact, draftBlockedFor,
+// updateContact, and upsertContact ride the graded
+// reads, so a write against a misshapen record fails
+// at its read instead of preserving the misshape.
+// rowToContact keeps its torn-JSON contract (an
+// unparseable row still reads as no contact; only a
+// parsed record is graded).
+export function assertContactEmail(contact: Contact): void {
+  const email = (contact as { email?: unknown }).email;
+  if (email === undefined) return;
+  if (typeof email !== "string" || email !== email.trim() || email.length < 1 || email.length > 200) {
+    const error = new Error("Contact email is not a valid contact email") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
+// The phone grade (gap found 2026-12-08, hourly run
+// 01:04 EST): rowToContact cast each stored row's JSON
+// straight to Contact, so phone rode the fold ungraded
+// beside the noDraft, name, display, note, createdAt,
+// updatedAt, relationship, and email grades, while
+// phone IS the person's number as the owner recorded
+// it - renderPersonFile prints it verbatim as the
+// person's "- Phone:" line, renderAddressBookIndex
+// falls back to it in the index detail line when no
+// email is present, and the contacts tool surface
+// hands it to the model as the person's phone. Proven
+// against the built dist on scratch beside one clean
+// control: a contact stored with phone 42, "",
+// " 555-0100 ", null, true, {}, [], or a 61-char string
+// read back raw through listContacts, unnamed; a
+// stored 42 rendered the page line as "- Phone: 42"
+// (an object renders "[object Object]"); and a 61-char
+// value read back raw past the writers' 60 cap. Absent
+// read back as absent, which is the standing
+// legitimate read for an optional field: a card never
+// invents a number, so absence is not a misshape. The
+// writers grade the shape by construction
+// (upsertContact stores phone = cleanField(input.phone,
+// 60): trimmed, empty becomes absent, over 60 refused)
+// - the read fold was the one place it rode bare. The
+// readers (listContacts and findContactRow -
+// rowToContact's only consumers) now grade every
+// returned record through assertContactPhone beside
+// the standing grades (absent passes; a present value
+// passes only as a string that is its own trim, 1 to
+// 60 chars - the writers' shape; anything else dies on
+// "Contact phone is not a valid contact phone", shape
+// only, never a value - a phone is a person's number
+// and never enters an error), with the grade running
+// after both doors' store-touch try closes so a shape
+// failure ledgers no contact-failed line of its own
+// (failContact skips the ledger for a shape-tagged
+// error, the noDraft precedent). getContact,
+// draftBlockedFor, updateContact, and upsertContact
+// ride the graded reads, so a write against a
+// misshapen record fails at its read instead of
+// preserving the misshape. rowToContact keeps its
+// torn-JSON contract (an unparseable row still reads
+// as no contact; only a parsed record is graded).
+export function assertContactPhone(contact: Contact): void {
+  const phone = (contact as { phone?: unknown }).phone;
+  if (phone === undefined) return;
+  if (typeof phone !== "string" || phone !== phone.trim() || phone.length < 1 || phone.length > 60) {
+    const error = new Error("Contact phone is not a valid contact phone") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
+// The handles grade (gap found 2026-12-08, hourly run
+// 02:04 EST): rowToContact cast each stored row's JSON
+// straight to Contact, so handles rode the fold
+// ungraded beside the noDraft, name, display, note,
+// createdAt, updatedAt, relationship, email, and phone
+// grades, while handles ARE the person's public
+// identities as the owner recorded them -
+// renderPersonFile prints them joined verbatim as the
+// person's "- Handles:" line, and the contacts tool
+// surface hands them to the model as the person's
+// handles. Proven against the built dist on scratch
+// beside one clean control: a contact stored with
+// handles 42, "@shape", "", null, true, {}, [],
+// ["@ok", 42], [" @untrimmed"], [""], a 121-char entry,
+// or 11 entries read back raw through listContacts,
+// unnamed; a mixed array rendered the page line as
+// "- Handles: @ok, 42", and a bare string handles
+// crashed writeAddressBook outright with a raw
+// "contact.handles.join is not a function" TypeError.
+// Absent read back as absent, which is the standing
+// legitimate read for an optional field: a card never
+// invents a handle, so absence is not a misshape. The
+// writers grade the shape by construction
+// (upsertContact stores handles = the input list
+// mapped to trimmed non-empty strings, refusing more
+// than 10 entries or any entry over 120 chars, an
+// empty result becoming absent) - the read fold was
+// the one place it rode bare. The readers (listContacts
+// and findContactRow - rowToContact's only consumers)
+// now grade every returned record through
+// assertContactHandles beside the standing grades
+// (absent passes; a present value passes only as an
+// array of 1 to 10 strings, each its own trim, 1 to
+// 120 chars - the writers' shape; anything else dies
+// on "Contact handles is not a valid contact handles",
+// shape only, never a value - handles are a person's
+// public identities and never enter an error), with
+// the grade running after both doors' store-touch try
+// closes so a shape failure ledgers no contact-failed
+// line of its own (failContact skips the ledger for a
+// shape-tagged error, the noDraft precedent).
+// getContact, draftBlockedFor, updateContact, and
+// upsertContact ride the graded reads, so a write
+// against a misshapen record fails at its read instead
+// of preserving the misshape. rowToContact keeps its
+// torn-JSON contract (an unparseable row still reads
+// as no contact; only a parsed record is graded).
+export function assertContactHandles(contact: Contact): void {
+  const handles = (contact as { handles?: unknown }).handles;
+  if (handles === undefined) return;
+  if (!Array.isArray(handles) || handles.length < 1 || handles.length > 10 || handles.some(h => typeof h !== "string" || h !== h.trim() || h.length < 1 || h.length > 120)) {
+    const error = new Error("Contact handles is not a valid contact handles") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
+// The notes grade (gap found 2026-12-08, hourly run
+// 03:04 EST): rowToContact cast each stored row's JSON
+// straight to Contact, so notes rode the fold ungraded
+// beside the noDraft, name, display, note, createdAt,
+// updatedAt, relationship, email, phone, and handles
+// grades, while notes ARE the facts SAM learned about
+// the person - renderPersonFile prints each one
+// verbatim as a "- " fact line under the person's
+// Notes heading, and the contacts tool surface hands
+// them to the model as the person's notes. Proven
+// against the built dist on scratch beside one clean
+// control: a contact stored with notes 42, "bare
+// fact", "", null, true, {}, [], ["ok fact", 42],
+// [" untrimmed"], [""], a 1001-char entry, or 101
+// entries read back raw through listContacts, unnamed;
+// a bare string rendered the person's page as one fact
+// line per character, and a mixed array rendered
+// "- 42" as a learned fact. Absent read back as
+// absent, which is the standing legitimate read for an
+// optional field: a card never invents a fact, so
+// absence is not a misshape. The writers grade the
+// shape by construction (upsertContact maps input
+// notes to trimmed non-empty strings, refusing any
+// entry over 1000 chars, an empty result becoming
+// absent, and the append door keeps only the last 100
+// with slice(-100)) - the read fold was the one place
+// it rode bare. The readers (listContacts and
+// findContactRow - rowToContact's only consumers) now
+// grade every returned record through
+// assertContactNotes beside the standing grades
+// (absent passes; a present value passes only as an
+// array of 1 to 100 strings, each its own trim, 1 to
+// 1000 chars - the writers' shape; anything else dies
+// on "Contact notes is not a valid contact notes",
+// shape only, never a value - notes are the person's
+// facts and never enter an error), with the grade
+// running after both doors' store-touch try closes so
+// a shape failure ledgers no contact-failed line of
+// its own (failContact skips the ledger for a
+// shape-tagged error, the noDraft precedent).
+// getContact, draftBlockedFor, updateContact, and
+// upsertContact ride the graded reads, so a write
+// against a misshapen record fails at its read instead
+// of preserving the misshape. rowToContact keeps its
+// torn-JSON contract (an unparseable row still reads
+// as no contact; only a parsed record is graded).
+export function assertContactNotes(contact: Contact): void {
+  const notes = (contact as { notes?: unknown }).notes;
+  if (notes === undefined) return;
+  if (!Array.isArray(notes) || notes.length < 1 || notes.length > 100 || notes.some(n => typeof n !== "string" || n !== n.trim() || n.length < 1 || n.length > 1000)) {
+    const error = new Error("Contact notes is not a valid contact notes") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
+// Contact special grading (gap found 2026-12-08,
+// hourly run 04:04 EST): rowToContact cast each stored
+// row's JSON straight to Contact, so special rode the
+// fold ungraded beside the noDraft, name, display,
+// note, createdAt, updatedAt, relationship, email,
+// phone, handles, and notes grades, while special IS
+// the owner's inner-circle mark - every consumer reads
+// it by truthiness: renderPersonFile prints the " ★"
+// heading mark and the "★ Special: inner circle" line,
+// renderAddressBookIndex prefixes "★ " and
+// addressBookOrder sorts special people first, the
+// contacts tool surface hands the model special:true,
+// and the dashboard contacts render prefixes "★ ".
+// Proven against the built dist on scratch beside one
+// clean control: a contact stored with special 42,
+// "false", "true", "", null, {}, [], 0, or 1 read back
+// raw through listContacts, unnamed; the string "false"
+// rendered the person MARKED SPECIAL - the stored
+// intent inverted, the noDraft "false" class on an
+// optional field - and 42, {}, [], and 1 marked the
+// person the same way, while "", null, and 0 read as
+// not special only by accident of falsiness. Absent
+// read back as absent, which is the standing
+// legitimate read for an optional field: a card never
+// invents an inner-circle mark, so absence is not a
+// misshape. The writers grade the shape by
+// construction (upsertContact stores !!input.special
+// on both the create and patch paths, only when the
+// input names the field) - the read fold was the one
+// place it rode bare. The readers (listContacts and
+// findContactRow - rowToContact's only consumers) now
+// grade every returned record through
+// assertContactSpecial beside the standing grades
+// (absent passes; a present value passes only as a
+// boolean, true and false both standing reads - the
+// writers' shape; anything else dies on "Contact
+// special is not a valid contact special", shape only,
+// never a value), with the grade running after both
+// doors' store-touch try closes so a shape failure
+// ledgers no contact-failed line of its own
+// (failContact skips the ledger for a shape-tagged
+// error, the noDraft precedent). getContact,
+// draftBlockedFor, updateContact, and upsertContact
+// ride the graded reads, so a write against a
+// misshapen record fails at its read instead of
+// preserving the misshape. rowToContact keeps its
+// torn-JSON contract (an unparseable row still reads
+// as no contact; only a parsed record is graded).
+export function assertContactSpecial(contact: Contact): void {
+  const special = (contact as { special?: unknown }).special;
+  if (special === undefined) return;
+  if (typeof special !== "boolean") {
+    const error = new Error("Contact special is not a valid contact special") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
+// The firstMentionedAt grade (gap found 2026-12-08,
+// hourly run 05:04 EST): rowToContact cast each stored
+// row's JSON straight to Contact, so firstMentionedAt
+// rode the fold ungraded beside the noDraft, name,
+// display, note, createdAt, updatedAt, relationship,
+// email, phone, handles, notes, and special grades,
+// while firstMentionedAt IS the person's first day in
+// SAM's memory - renderPersonFile prints its day slice
+// as the "- First mentioned:" line (falling back to
+// createdAt only on null/undefined), the contacts tool
+// surface slices it for the model, and upsertContact's
+// patch path backfills it from createdAt only when it
+// is falsy, so a stored misshape is preserved forever
+// instead of healed. Proven against the built dist on
+// scratch beside one clean control: a contact stored
+// with firstMentionedAt 42, "", "not-a-date", null,
+// true, {}, [], or 0 read back raw through
+// listContacts, unnamed; 42, true, and {} crashed
+// renderPersonFile outright ("iso.slice is not a
+// function"), "not-a-date" printed verbatim as the
+// first-mentioned day, [] printed an empty day, null
+// silently fell back to createdAt, and "" and 0
+// suppressed the line only by accident of falsiness.
+// Absent read back as absent, which is the standing
+// legitimate read for an optional field: a card never
+// invents a first mention, so absence is not a
+// misshape (the patch path backfills it on the next
+// write). The writers grade the shape by construction
+// (upsertContact stamps new Date().toISOString() on
+// create and backfills the stored createdAt, itself
+// now graded, on patch) - the read fold was the one
+// place it rode bare. The readers (listContacts and
+// findContactRow - rowToContact's only consumers) now
+// grade every returned record through
+// assertContactFirstMentionedAt beside the standing
+// grades (absent passes; a present value passes only
+// as a string Date.parse reads to a finite time - the
+// createdAt grade's shape: shape plus parseability,
+// never a value ruling; anything else dies on
+// "Contact firstMentionedAt is not a valid timestamp",
+// shape only, never a value), with the grade running
+// after both doors' store-touch try closes so a shape
+// failure ledgers no contact-failed line of its own
+// (failContact skips the ledger for a shape-tagged
+// error, the noDraft precedent). getContact,
+// draftBlockedFor, updateContact, and upsertContact
+// ride the graded reads, so a write against a
+// misshapen record fails at its read instead of
+// preserving the misshape. rowToContact keeps its
+// torn-JSON contract (an unparseable row still reads
+// as no contact; only a parsed record is graded).
+export function assertContactFirstMentionedAt(contact: Contact): void {
+  const firstMentionedAt = (contact as { firstMentionedAt?: unknown }).firstMentionedAt;
+  if (firstMentionedAt === undefined) return;
+  if (typeof firstMentionedAt !== "string" || !Number.isFinite(Date.parse(firstMentionedAt))) {
+    const error = new Error("Contact firstMentionedAt is not a valid timestamp") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
+// The lastMentionedAt grade (gap found 2026-12-08,
+// hourly run 06:04 EST): rowToContact cast each stored
+// row's JSON straight to Contact, so lastMentionedAt
+// rode the fold ungraded beside the noDraft, name,
+// display, note, createdAt, updatedAt, relationship,
+// email, phone, handles, notes, special, and
+// firstMentionedAt grades, while lastMentionedAt IS
+// the person's most recent day in SAM's memory -
+// renderPersonFile prints its day slice as the
+// "- Last mentioned:" line (falling back to updatedAt
+// only on null/undefined), addressBookOrder sorts
+// people by it, the contacts tool surface slices it
+// for the model, and the dashboard sorts the Address
+// Book by it, so a stored misshape was preserved
+// forever instead of healed (upsertContact's patch
+// path restamps it from now on every write, but a
+// record nobody writes again keeps the misshape).
+// Proven against the built dist on scratch beside one
+// clean control: a contact stored with lastMentionedAt
+// 42, "", "not-a-date", null, true, {}, [], or 0 read
+// back raw through listContacts, unnamed; 42, true, and
+// {} crashed renderPersonFile outright ("iso.slice is
+// not a function"), "not-a-date" printed verbatim as
+// the last-mentioned day, [] printed an empty day, null
+// silently fell back to updatedAt, and "" and 0
+// suppressed the line only by accident of falsiness.
+// Absent read back as absent, which is the standing
+// legitimate read for an optional field: a card never
+// invents a last mention, so absence is not a misshape
+// (the patch path restamps it on the next write). The
+// writers grade the shape by construction
+// (upsertContact stamps new Date().toISOString() on
+// create and on every patch) - the read fold was the
+// one place it rode bare. The readers (listContacts
+// and findContactRow - rowToContact's only consumers)
+// now grade every returned record through
+// assertContactLastMentionedAt beside the standing
+// grades (absent passes; a present value passes only
+// as a string Date.parse reads to a finite time - the
+// createdAt and firstMentionedAt grades' shape: shape
+// plus parseability, never a value ruling; anything
+// else dies on "Contact lastMentionedAt is not a valid
+// timestamp", shape only, never a value), with the
+// grade running after both doors' store-touch try
+// closes so a shape failure ledgers no contact-failed
+// line of its own (failContact skips the ledger for a
+// shape-tagged error, the noDraft precedent).
+// getContact, draftBlockedFor, updateContact, and
+// upsertContact ride the graded reads, so a write
+// against a misshapen record fails at its read instead
+// of preserving the misshape. rowToContact keeps its
+// torn-JSON contract (an unparseable row still reads
+// as no contact; only a parsed record is graded).
+export function assertContactLastMentionedAt(contact: Contact): void {
+  const lastMentionedAt = (contact as { lastMentionedAt?: unknown }).lastMentionedAt;
+  if (lastMentionedAt === undefined) return;
+  if (typeof lastMentionedAt !== "string" || !Number.isFinite(Date.parse(lastMentionedAt))) {
+    const error = new Error("Contact lastMentionedAt is not a valid timestamp") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
+// The sourceChats grade (gap found 2026-12-08,
+// hourly run 07:04 EST): rowToContact cast each stored
+// row's JSON straight to Contact, so sourceChats rode
+// the fold ungraded beside the noDraft, name, display,
+// note, createdAt, updatedAt, relationship, email,
+// phone, handles, notes, special, firstMentionedAt,
+// and lastMentionedAt grades, while sourceChats IS
+// the person's provenance in SAM's memory -
+// renderPersonFile prints it as the "- Source chats:"
+// line, and upsertContact's patch path folds the
+// stored list into a Set, adds the new chat, and keeps
+// the last 20. Proven against the built dist on
+// scratch beside one clean control: a contact stored
+// with sourceChats 42, "chat-bbb", "", null, true, {},
+// [], ["chat-a", 42], [""], or 21 entries read back
+// raw through listContacts, unnamed; the bare string
+// crashed renderPersonFile outright
+// ("contact.sourceChats.join is not a function"), the
+// mixed array rendered "- Source chats: chat-a, 42"
+// (a number served as a chat id), [""] rendered an
+// empty source line, and a patch over the stored bare
+// string "chat-xyz" exploded it into
+// ["c","h","a","t","-","x","y","z","chat-new"] - the
+// Set dedupe iterated the string's characters, so the
+// misshape is not just preserved, it is amplified
+// into fake provenance. Absent read back as absent,
+// which is the standing legitimate read for an
+// optional field: a card never invents a source chat,
+// so absence is not a misshape. The writers grade the
+// shape by construction (create stores [sourceChat]
+// only when a source chat is named; patch stores the
+// deduped Set capped at slice(-20), so a stored list
+// is always 1 to 20 non-empty strings) - the read
+// fold was the one place it rode bare. The readers
+// (listContacts and findContactRow - rowToContact's
+// only consumers) now grade every returned record
+// through assertContactSourceChats beside the
+// standing grades (absent passes; a present value
+// passes only as an array of 1 to 20 strings, each at
+// least 1 char - the writers' shape; anything else
+// dies on "Contact sourceChats is not a valid contact
+// sourceChats", shape only, never a value - source
+// chats are the person's provenance and never enter
+// an error), with the grade running after both doors'
+// store-touch try closes so a shape failure ledgers
+// no contact-failed line of its own (failContact
+// skips the ledger for a shape-tagged error, the
+// noDraft precedent). getContact, draftBlockedFor,
+// updateContact, and upsertContact ride the graded
+// reads, so a write against a misshapen record fails
+// at its read instead of preserving or amplifying
+// the misshape. rowToContact keeps its torn-JSON
+// contract (an unparseable row still reads as no
+// contact; only a parsed record is graded).
+export function assertContactSourceChats(contact: Contact): void {
+  const sourceChats = (contact as { sourceChats?: unknown }).sourceChats;
+  if (sourceChats === undefined) return;
+  if (!Array.isArray(sourceChats) || sourceChats.length < 1 || sourceChats.length > 20 || sourceChats.some(c => typeof c !== "string" || c.length < 1)) {
+    const error = new Error("Contact sourceChats is not a valid contact sourceChats") as Error & { contactShape?: boolean };
+    error.contactShape = true;
+    throw error;
+  }
+}
+export function isContactShapeError(error: unknown): boolean {
+  return error !== null && typeof error === "object" && (error as { contactShape?: boolean }).contactShape === true;
 }
 export function contactSlug(name: string): string {
   return (name ?? "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
@@ -234,21 +1040,51 @@ export function listContacts(root: string): Contact[] {
   if (!storeExists(root)) return [];
   let db: Database.Database;
   try { db = openContactsStore(root); } catch (error) { failContact(root, "read", error); }
+  const items: Contact[] = [];
   try {
     const rows = db!.prepare("SELECT data FROM contacts ORDER BY rowid").all() as Array<{ data: string }>;
-    const items: Contact[] = [];
     for (const row of rows) { const contact = rowToContact(row.data); if (contact) items.push(contact); }
-    return items;
   } catch (error) { failContact(root, "read", error); }
   finally { db!.close(); }
+  // The shape grades (assertContactNoDraft,
+  // assertContactName, assertContactDisplay,
+  // assertContactNote, assertContactCreatedAt,
+  // assertContactUpdatedAt,
+  // assertContactRelationship,
+  // assertContactEmail, assertContactPhone,
+  // assertContactHandles, assertContactNotes,
+  // assertContactSpecial,
+  // assertContactFirstMentionedAt,
+  // assertContactLastMentionedAt,
+  // assertContactSourceChats) run
+  // after the store touch closes, so a shape failure
+  // ledgers no contact-failed line of its own.
+  for (const contact of items) { assertContactNoDraft(contact); assertContactName(contact); assertContactDisplay(contact); assertContactNote(contact); assertContactCreatedAt(contact); assertContactUpdatedAt(contact); assertContactRelationship(contact); assertContactEmail(contact); assertContactPhone(contact); assertContactHandles(contact); assertContactNotes(contact); assertContactSpecial(contact); assertContactFirstMentionedAt(contact); assertContactLastMentionedAt(contact); assertContactSourceChats(contact); }
+  return items;
 }
 function findContactRow(root: string, slug: string): Contact | null {
   if (!storeExists(root)) return null;
   const db = openContactsStore(root);
+  let found: Contact | null = null;
   try {
     const row = db.prepare("SELECT data FROM contacts WHERE name = ?").get(slug) as { data: string } | undefined;
-    return row ? rowToContact(row.data) : null;
+    found = row ? rowToContact(row.data) : null;
   } finally { db.close(); }
+  // The shape grades (assertContactNoDraft,
+  // assertContactName, assertContactDisplay,
+  // assertContactNote, assertContactCreatedAt,
+  // assertContactUpdatedAt,
+  // assertContactRelationship,
+  // assertContactEmail, assertContactPhone,
+  // assertContactHandles, assertContactNotes,
+  // assertContactSpecial,
+  // assertContactFirstMentionedAt,
+  // assertContactLastMentionedAt,
+  // assertContactSourceChats) run
+  // after the store touch closes, so a shape failure
+  // ledgers no contact-failed line of its own.
+  if (found) { assertContactNoDraft(found); assertContactName(found); assertContactDisplay(found); assertContactNote(found); assertContactCreatedAt(found); assertContactUpdatedAt(found); assertContactRelationship(found); assertContactEmail(found); assertContactPhone(found); assertContactHandles(found); assertContactNotes(found); assertContactSpecial(found); assertContactFirstMentionedAt(found); assertContactLastMentionedAt(found); assertContactSourceChats(found); }
+  return found;
 }
 function insertContactRow(root: string, item: Contact): void {
   const db = openContactsStore(root);

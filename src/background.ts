@@ -118,7 +118,7 @@ export function isBackgroundStoreLedgered(error: unknown): boolean {
     && (error as { backgroundStoreLedgered?: boolean }).backgroundStoreLedgered === true;
 }
 
-const BACKGROUND_STORE_VALIDATION = [/^Invalid actor$/, /^Invalid background prompt$/, /^A chat is required$/, /^Background queue is full$/, /^Background task status is not a known background status$/];
+const BACKGROUND_STORE_VALIDATION = [/^Invalid actor$/, /^Invalid background prompt$/, /^A chat is required$/, /^Background queue is full$/, /^Background task status is not a known background status$/, /^Background task id is not a valid background task id$/, /^Background task actor is not a valid background task actor$/, /^Background task chatId is not a valid background task chatId$/, /^Background task title is not a valid background task title$/, /^Background task prompt is not a valid background task prompt$/, /^Background task createdAt is not a valid timestamp$/, /^Background task startedAt is not a valid timestamp$/, /^Background task finishedAt is not a valid timestamp$/, /^Background task result is not a valid background task result$/];
 
 function isBackgroundStoreValidation(error: unknown): boolean {
   return error instanceof Error && BACKGROUND_STORE_VALIDATION.some(re => re.test(error.message));
@@ -199,6 +199,411 @@ function migrateLegacyBackground(db: Database.Database, root: string): void {
 // / "failed" at the transitions), so a status outside
 // the vocabulary exists only from a pre-grade record
 // or a hand edit of background.db.
+// Id shape grading (gap found 2026-12-08, hourly
+// run 23:04 EST): rowToTask cast each stored row's JSON
+// straight to BackgroundTask, so a stored id rode the
+// fold ungraded beside the status grade while id IS the
+// task key - the store primary key, the handle
+// getBackgroundTask addresses a task by, and the value
+// updateTaskRow writes against (UPDATE ... WHERE id =
+// item.id rides the DATA id, so a misshapen data id
+// claims a key that is not the key of the row that
+// holds it and its transitions silently match no row).
+// Proven against the built dist beside one clean queued
+// task: a task stored with id 42, "", "   ", " padded",
+// "padded ", null, true, {}, [], or absent all read back
+// raw through listBackgroundTasks unnamed. The fold now
+// grades every parsed record through
+// assertBackgroundTaskId beside
+// assertBackgroundTaskStatus, in rowToTask itself (the
+// position the status grade occupies in this store): a
+// string that is its own trim and at least one character
+// passes - the writers' only stored shape:
+// queueBackgroundTask stamps a randomUUID,
+// updateBackgroundTask forces the current id on every
+// patch, and the legacy migration imports only a
+// non-empty string id; anything else dies on this named
+// plain Error (the shape only, never the value), and
+// the grade rides this store's own validation exemption
+// (BACKGROUND_STORE_VALIDATION above): a shape failure
+// is not a store failure and ledgers no
+// background-store-failed line - the error propagates
+// plainly to the caller that acts on the read.
+// Per-record isolation is impossible by the fold's own
+// logic, for the status grade's reason: list folds the
+// whole queue into the status payload, the queue cap,
+// and the drain's selection, so a skipped record would
+// silently drop a task from all three. rowToTask keeps
+// its torn-JSON contract (an unparseable row still reads
+// as no task; only a parsed record is graded). This is
+// the background registry grading series' second field,
+// after status.
+// Actor shape grading (gap found 2026-12-09, hourly
+// run 00:04 EST): rowToTask cast each stored row's JSON
+// straight to BackgroundTask, so a stored actor rode
+// the fold ungraded beside the status and id grades
+// while actor IS the task's attribution -
+// queueBackgroundTask ledgers its background-queued
+// line under the actor, the drain runs the task's turn
+// under the actor's profile, and the dashboard status
+// payload and CLI background views carry it. Proven
+// against the built dist beside one clean queued task:
+// a task stored with actor "../escape", "Sam", "SAM",
+// "", "   ", " sam", "sam ", "a b", "-bad", "9bad", 42,
+// null, true, {}, [], or absent all read back raw
+// through listBackgroundTasks unnamed - a handed-off
+// task accounted to an actor no profile could ever
+// have queued, its ledger lines and its turn running
+// under a name that is not a profile name at all. The
+// fold now grades every parsed record through
+// assertBackgroundTaskActor beside the id and status
+// grades, in rowToTask itself: a string matching
+// queueBackgroundTask's own writer shape
+// (/^[a-z][a-z0-9._-]{0,63}$/ - "sam", the core actor,
+// matches it, so the writer's extra sam clause is
+// redundant beside the grade) passes - the writers'
+// only stored shape: queueBackgroundTask refuses any
+// other actor before insert, updateBackgroundTask
+// patches only records the graded read loaded, and
+// the legacy migration imports only a non-empty string
+// id; anything else dies on this named plain Error
+// (the shape only, never the value), and the grade
+// rides this store's own validation exemption
+// (BACKGROUND_STORE_VALIDATION above): a shape failure
+// is not a store failure and ledgers no
+// background-store-failed line - the error propagates
+// plainly to the caller that acts on the read. A
+// well-formed actor naming a removed profile keeps
+// its standing read: the grade is shape, not registry
+// existence (the backgroundProfileBlocker design - a
+// profile removed after a task names it leaves the
+// record with its stored actor). Per-record isolation
+// is impossible by the fold's own logic, for the
+// status grade's reason. rowToTask keeps its
+// torn-JSON contract (an unparseable row still reads
+// as no task; only a parsed record is graded). This
+// is the background registry grading series' third
+// field, after status and id.
+// ChatId shape grading (gap found 2026-12-09, hourly
+// run 01:04 EST): rowToTask cast each stored row's JSON
+// straight to BackgroundTask, so a stored chatId rode
+// the fold ungraded beside the status, id, and actor
+// grades while chatId IS the task's chat binding - the
+// drain runs the task's turn in that chat, a failure
+// posts back into that chat, the CLI background list
+// --chat filter matches on it, and the dashboard status
+// payload carries it. Proven against the built dist
+// beside one clean queued task: a task stored with
+// chatId "", "   ", " padded", "padded ", 42, null,
+// true, {}, [], or absent all read back raw through
+// listBackgroundTasks unnamed - a handed-off task bound
+// to no chat at all, its result destined for a thread
+// that cannot receive it. The fold now grades every
+// parsed record through assertBackgroundTaskChatId
+// beside the id, actor, and status grades, in rowToTask
+// itself: a non-empty string that is its own trim
+// passes - the writers' only stored shape:
+// queueBackgroundTask refuses a falsy chatId and
+// validates the chat through ChatStore.messages before
+// insert (ChatStore.create stamps a randomUUID), and
+// this is the door-session chatId grade's shape;
+// updateBackgroundTask patches only records the graded
+// read loaded, and the legacy migration imports only a
+// non-empty string id; anything else dies on this named
+// plain Error (the shape only, never the value), and
+// the grade rides this store's own validation exemption
+// (BACKGROUND_STORE_VALIDATION above): a shape failure
+// is not a store failure and ledgers no
+// background-store-failed line - the error propagates
+// plainly to the caller that acts on the read. A
+// well-formed chatId naming a removed chat keeps its
+// standing read: the grade is shape, not registry
+// existence (the drain's failure post already tolerates
+// a gone chat). Per-record isolation is impossible by
+// the fold's own logic, for the status grade's reason.
+// rowToTask keeps its torn-JSON contract (an
+// unparseable row still reads as no task; only a parsed
+// record is graded). This is the background registry
+// grading series' fourth field, after status, id, and
+// actor.
+// Title shape grading (gap found 2026-12-09, hourly
+// run 03:04 EST): rowToTask cast each stored row's JSON
+// straight to BackgroundTask, so a stored title rode
+// the fold ungraded beside the status, id, actor, and
+// chatId grades while title IS the task's human label -
+// every background lifecycle ledger line carries it
+// (queued / started / done / failed, through the ONE
+// writers above), the history scorecard folds distinct
+// titles from those lines, the failure post in the
+// owner's chat names it, and the dashboard status
+// payload and CLI background views carry it. Proven
+// against the built dist beside one clean queued task:
+// a task stored with title "", "   ", " padded", 42,
+// null, true, {}, [], a 121-char string, or absent all
+// read back raw through listBackgroundTasks unnamed -
+// a handed-off task labeled with nothing, or with a
+// label no writer could have stored, its ledger lines
+// and its chat posts carrying the phantom label. The
+// fold now grades every parsed record through
+// assertBackgroundTaskTitle beside the id, actor,
+// chatId, and status grades, in rowToTask itself,
+// mirroring queueBackgroundTask's writer shape
+// EXACTLY: the writer stores (input.title ?? "")
+// .trim().slice(0, 120) || prompt.slice(0, 120) over a
+// trimmed non-empty prompt, so a stored title is a
+// string of length 1..120 with no leading whitespace,
+// and no trailing whitespace UNLESS its length is
+// exactly 120 - the slice can cut a trimmed source
+// mid-run of spaces, and the 03:04 research proved
+// against the built dist that the writer itself
+// stores a 120-char title ending in a space on BOTH
+// branches (explicit title and prompt fallback), so a
+// grade demanding the title be its own full trim
+// would false-fail real writer records; anything
+// outside the exact shape dies on this named plain
+// Error (the shape only, never the value), and the
+// grade rides this store's own validation exemption
+// (BACKGROUND_STORE_VALIDATION above): a shape failure
+// is not a store failure and ledgers no
+// background-store-failed line - the error propagates
+// plainly to the caller that acts on the read.
+// updateBackgroundTask patches only records the graded
+// read loaded, and the legacy migration imports only
+// a non-empty string id. Per-record isolation is
+// impossible by the fold's own logic, for the status
+// grade's reason. rowToTask keeps its torn-JSON
+// contract (an unparseable row still reads as no
+// task; only a parsed record is graded). This is the
+// background registry grading series' fifth field,
+// after status, id, actor, and chatId.
+// Prompt shape grading (gap found 2026-12-09, hourly
+// run 04:04 EST): rowToTask cast each stored row's JSON
+// straight to BackgroundTask, so a stored prompt rode
+// the fold ungraded beside the status, id, actor,
+// chatId, and title grades while prompt IS the task
+// itself - the drain runs the task's turn on exactly
+// this text (runTurn(current.chatId, current.prompt)),
+// so a misshapen prompt is not metadata, it is the
+// instruction the legs execute. Proven against the
+// built dist beside one clean queued task: a task
+// stored with prompt "", "   ", " padded", "padded ",
+// 42, null, true, {}, [], a 4001-char string, or absent
+// all read back raw through listBackgroundTasks
+// unnamed - a handed-off task whose executed
+// instruction is empty, whitespace, a non-string, or
+// longer than any writer could have stored. The fold
+// now grades every parsed record through
+// assertBackgroundTaskPrompt beside the five standing
+// grades, in rowToTask itself, mirroring
+// queueBackgroundTask's writer shape EXACTLY: the
+// writer stores (input.prompt ?? "").trim() and
+// refuses an empty prompt or one over 4000 chars, so
+// a stored prompt is a string of length 1..4000 that
+// is its own trim; anything else dies on this named
+// plain Error (the shape only, never the value - the
+// prompt is the owner's words), and the grade rides
+// this store's own validation exemption
+// (BACKGROUND_STORE_VALIDATION above): a shape failure
+// is not a store failure and ledgers no
+// background-store-failed line - the error propagates
+// plainly to the caller that acts on the read.
+// updateBackgroundTask patches only records the graded
+// read loaded, and the legacy migration imports only
+// a non-empty string id. Per-record isolation is
+// impossible by the fold's own logic, for the status
+// grade's reason. rowToTask keeps its torn-JSON
+// contract (an unparseable row still reads as no
+// task; only a parsed record is graded). This is the
+// background registry grading series' sixth field,
+// after status, id, actor, chatId, and title.
+// CreatedAt shape grading (gap found 2026-12-09, hourly
+// run 05:04 EST): rowToTask cast each stored row's JSON
+// straight to BackgroundTask, so a stored createdAt rode
+// the fold ungraded beside the status, id, actor,
+// chatId, title, and prompt grades while createdAt IS
+// the task's creation stamp - the dashboard status
+// payload and CLI background views carry it, and readers
+// sort and age tasks on it, so a misshapen stamp serves
+// as a false creation time for a handed-off task. Proven
+// against the built dist beside one clean queued task:
+// a task stored with createdAt 42, "", "not-a-date",
+// null, true, {}, [], "2026-13-45T99:99:99.999Z", or
+// absent all read back raw through getBackgroundTask
+// unnamed. The fold now grades every parsed record
+// through assertBackgroundTaskCreatedAt beside the six
+// standing grades, in rowToTask itself, mirroring the
+// writers' only stored shape (the drafts / bindings
+// createdAt precedent): queueBackgroundTask stamps a
+// new Date().toISOString() at creation, so a stored
+// createdAt is a string Date.parse reads to a finite
+// time; anything else dies on this named plain Error
+// (the shape only, never the value), and the grade rides
+// this store's own validation exemption
+// (BACKGROUND_STORE_VALIDATION above): a shape failure
+// is not a store failure and ledgers no
+// background-store-failed line - the error propagates
+// plainly to the caller that acts on the read.
+// updateBackgroundTask patches only records the graded
+// read loaded, and the legacy migration imports only a
+// non-empty string id. Per-record isolation is
+// impossible by the fold's own logic, for the status
+// grade's reason. rowToTask keeps its torn-JSON
+// contract (an unparseable row still reads as no task;
+// only a parsed record is graded). This is the
+// background registry grading series' seventh field,
+// after status, id, actor, chatId, title, and prompt.
+// StartedAt shape grading (gap found 2026-12-09, hourly
+// run 06:04 EST): rowToTask cast each stored row's JSON
+// straight to BackgroundTask, so a stored startedAt rode
+// the fold ungraded beside the status, id, actor,
+// chatId, title, prompt, and createdAt grades while
+// startedAt IS the task's start stamp - the drain's
+// stale-running recovery computes now -
+// Date.parse(startedAt) against STALE_RUNNING_MS to fail
+// a task whose runner died, and the dashboard status
+// payload and CLI background views carry it. Proven
+// against the built dist beside one clean queued task:
+// a task stored with startedAt 42, "", "not-a-date",
+// true, {}, [], 123.5, "2026-13-45T99:99:99.999Z", or
+// absent all read back raw through getBackgroundTask
+// unnamed - a handed-off task with a false start time,
+// and a running task whose NaN age can never trip stale
+// recovery. The fold now grades every parsed record
+// through assertBackgroundTaskStartedAt beside the
+// seven standing grades, in rowToTask itself, mirroring
+// the writers' only stored shapes: queueBackgroundTask
+// stamps startedAt null at creation and the drain stamps
+// a new Date().toISOString() when a task starts running,
+// so a stored startedAt is null or a string Date.parse
+// reads to a finite time; anything else dies on this
+// named plain Error (the shape only, never the value),
+// and the grade rides this store's own validation
+// exemption (BACKGROUND_STORE_VALIDATION above): a shape
+// failure is not a store failure and ledgers no
+// background-store-failed line - the error propagates
+// plainly to the caller that acts on the read.
+// updateBackgroundTask patches only records the graded
+// read loaded, and the legacy migration imports only a
+// non-empty string id. Per-record isolation is
+// impossible by the fold's own logic, for the status
+// grade's reason. rowToTask keeps its torn-JSON
+// contract (an unparseable row still reads as no task;
+// only a parsed record is graded). This is the
+// background registry grading series' eighth field,
+// after status, id, actor, chatId, title, prompt, and
+// createdAt.
+// FinishedAt shape grading (gap found 2026-12-09, hourly
+// run 07:04 EST): rowToTask cast each stored row's JSON
+// straight to BackgroundTask, so a stored finishedAt rode
+// the fold ungraded beside the status, id, actor,
+// chatId, title, prompt, createdAt, and startedAt grades
+// while finishedAt IS the task's finish stamp - the
+// dashboard status payload and CLI background views carry
+// it, and readers judge a done or failed task by when it
+// finished. Proven against the built dist beside one
+// clean queued task: a task stored with finishedAt 42,
+// "", "not-a-date", true, {}, [], 123.5,
+// "2026-13-45T99:99:99.999Z", or absent all read back raw
+// through getBackgroundTask unnamed - a handed-off task
+// with a false finish time. The fold now grades every
+// parsed record through assertBackgroundTaskFinishedAt
+// beside the eight standing grades, in rowToTask itself,
+// mirroring the writers' only stored shapes:
+// queueBackgroundTask stamps finishedAt null at creation
+// and the drain stamps a new Date().toISOString() when a
+// task finishes (done, failed, or stale-recovered), so a
+// stored finishedAt is null or a string Date.parse reads
+// to a finite time; anything else dies on this named
+// plain Error (the shape only, never the value), and the
+// grade rides this store's own validation exemption
+// (BACKGROUND_STORE_VALIDATION above): a shape failure
+// is not a store failure and ledgers no
+// background-store-failed line - the error propagates
+// plainly to the caller that acts on the read.
+// updateBackgroundTask patches only records the graded
+// read loaded, and the legacy migration imports only a
+// non-empty string id. Per-record isolation is
+// impossible by the fold's own logic, for the status
+// grade's reason. rowToTask keeps its torn-JSON contract
+// (an unparseable row still reads as no task; only a
+// parsed record is graded). This is the background
+// registry grading series' ninth field, after status,
+// id, actor, chatId, title, prompt, createdAt, and
+// startedAt.
+// Result shape grading (gap found 2026-12-09, hourly
+// run 08:04 EST): rowToTask cast each stored row's JSON
+// straight to BackgroundTask, so a stored result rode
+// the fold ungraded beside the status, id, actor,
+// chatId, title, prompt, createdAt, startedAt, and
+// finishedAt grades while result IS the task's outcome
+// text - the dashboard status payload and CLI background
+// views carry it, and the owner reads a done or failed
+// task by it. Proven against the built dist beside one
+// clean queued task: a task stored with result 42, a
+// 301-char string, true, {}, [], 123.5, or absent all
+// read back raw through getBackgroundTask unnamed - a
+// handed-off task carrying a phantom outcome. The fold
+// now grades every parsed record through
+// assertBackgroundTaskResult beside the nine standing
+// grades, in rowToTask itself, mirroring the writers'
+// only stored shapes: queueBackgroundTask stamps result
+// null at creation and the drain stamps a slice(0, 300)
+// (the reply on done, the failure message on failed) or
+// the fixed stale-recovery string, so a stored result is
+// null or a string of length 0..300 (an empty reply
+// slices to an empty string; no writer trims); anything
+// else dies on this named plain Error (the shape only,
+// never the value), and the grade rides this store's own
+// validation exemption (BACKGROUND_STORE_VALIDATION
+// above): a shape failure is not a store failure and
+// ledgers no background-store-failed line - the error
+// propagates plainly to the caller that acts on the
+// read. updateBackgroundTask patches only records the
+// graded read loaded, and the legacy migration imports
+// only a non-empty string id. Per-record isolation is
+// impossible by the fold's own logic, for the status
+// grade's reason. rowToTask keeps its torn-JSON contract
+// (an unparseable row still reads as no task; only a
+// parsed record is graded). This is the background
+// registry grading series' tenth and last record field,
+// after status, id, actor, chatId, title, prompt,
+// createdAt, startedAt, and finishedAt.
+export function assertBackgroundTaskResult(task: BackgroundTask): void {
+  const result = (task as { result?: unknown }).result;
+  if (result !== null && (typeof result !== "string" || result.length > 300)) throw Error("Background task result is not a valid background task result");
+}
+export function assertBackgroundTaskFinishedAt(task: BackgroundTask): void {
+  const finishedAt = (task as { finishedAt?: unknown }).finishedAt;
+  if (finishedAt !== null && (typeof finishedAt !== "string" || !Number.isFinite(Date.parse(finishedAt)))) throw Error("Background task finishedAt is not a valid timestamp");
+}
+export function assertBackgroundTaskStartedAt(task: BackgroundTask): void {
+  const startedAt = (task as { startedAt?: unknown }).startedAt;
+  if (startedAt !== null && (typeof startedAt !== "string" || !Number.isFinite(Date.parse(startedAt)))) throw Error("Background task startedAt is not a valid timestamp");
+}
+export function assertBackgroundTaskCreatedAt(task: BackgroundTask): void {
+  const createdAt = (task as { createdAt?: unknown }).createdAt;
+  if (typeof createdAt !== "string" || !Number.isFinite(Date.parse(createdAt))) throw Error("Background task createdAt is not a valid timestamp");
+}
+export function assertBackgroundTaskPrompt(task: BackgroundTask): void {
+  const prompt = (task as { prompt?: unknown }).prompt;
+  if (typeof prompt !== "string" || prompt.length < 1 || prompt.length > 4000 || prompt !== prompt.trim()) throw Error("Background task prompt is not a valid background task prompt");
+}
+export function assertBackgroundTaskTitle(task: BackgroundTask): void {
+  const title = (task as { title?: unknown }).title;
+  if (typeof title !== "string" || title.length < 1 || title.length > 120 || title !== title.trimStart() || (title.length < 120 && title !== title.trimEnd())) throw Error("Background task title is not a valid background task title");
+}
+export function assertBackgroundTaskChatId(task: BackgroundTask): void {
+  const chatId = (task as { chatId?: unknown }).chatId;
+  if (typeof chatId !== "string" || chatId.length < 1 || chatId !== chatId.trim()) throw Error("Background task chatId is not a valid background task chatId");
+}
+export function assertBackgroundTaskActor(task: BackgroundTask): void {
+  const actor = (task as { actor?: unknown }).actor;
+  if (typeof actor !== "string" || !/^[a-z][a-z0-9._-]{0,63}$/.test(actor)) throw Error("Background task actor is not a valid background task actor");
+}
+export function assertBackgroundTaskId(task: BackgroundTask): void {
+  const id = (task as { id?: unknown }).id;
+  if (typeof id !== "string" || id !== id.trim() || id.length < 1) throw Error("Background task id is not a valid background task id");
+}
 export function assertBackgroundTaskStatus(task: BackgroundTask): void {
   if (task.status !== "queued" && task.status !== "running" && task.status !== "done" && task.status !== "failed") throw Error("Background task status is not a known background status");
 }
@@ -207,6 +612,15 @@ function rowToTask(data: string): BackgroundTask | null {
   try { value = JSON.parse(data); } catch { return null; }
   if (!value || typeof value !== "object") return null;
   const task = value as BackgroundTask;
+  assertBackgroundTaskId(task);
+  assertBackgroundTaskActor(task);
+  assertBackgroundTaskChatId(task);
+  assertBackgroundTaskTitle(task);
+  assertBackgroundTaskPrompt(task);
+  assertBackgroundTaskCreatedAt(task);
+  assertBackgroundTaskStartedAt(task);
+  assertBackgroundTaskFinishedAt(task);
+  assertBackgroundTaskResult(task);
   assertBackgroundTaskStatus(task);
   return task;
 }

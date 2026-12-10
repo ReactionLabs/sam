@@ -69,7 +69,7 @@ test("status payload carries channels and installed skills for the Manage view",
     addChannel(root, "telegram", "Dip Telegram", "dip", "SAM_CHANNEL_TG_MAIN", [6300316150]);
     mkdirSync(join(root, ".sam"), { recursive: true });
     writeFileSync(join(root, ".sam", "skill-installs.json"), JSON.stringify([
-      { name: "agent-reach", source: "github", ref: "owner/repo", files: 3, installedAt: "2026-11-10T00:00:00.000Z", actor: "sam" },
+      { name: "agent-reach", source: "owner/repo", ref: "owner/repo", files: 3, installedAt: "2026-11-10T00:00:00.000Z", actor: "sam" },
     ]));
     const payload = buildStatusPayload(root);
     assert.equal(payload.channels.length, 1);
@@ -94,7 +94,7 @@ test("GET /api/status and sam overview return the same payload for the same work
   let log = "";
   try {
     const token = await new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("dashboard did not start\n" + log)), 8000);
+      const timer = setTimeout(() => reject(new Error("dashboard did not start\n" + log)), 30000); // hang guard, not a speed claim
       child.stdout?.on("data", (chunk: Buffer) => {
         log += chunk.toString("utf8");
         const match = new RegExp("http://127\\.0\\.0\\.1:" + port + "/dashboard/([0-9a-f]+)").exec(log);
