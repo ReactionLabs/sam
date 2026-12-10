@@ -408,6 +408,56 @@ export function assertInstalledSkillRef(record: InstalledSkill): void {
   const ref = (record as { ref?: unknown }).ref;
   if (typeof ref !== "string" || !/^[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+(?:[@/][A-Za-z0-9_.-]+)?$/.test(ref)) throw new Error("Installed skill ref is not a valid skill ref");
 }
+// Stored files shape grading (gap found 2026-12-09, hourly
+// run 19:04 EST): the name, source, and ref grades above
+// left files riding the fold ungraded beside them, while
+// files IS the install's written-file count - the size
+// fact of the install. installedSkills feeds the dashboard
+// status and the CLI skills views, and findInstalledSkill
+// serves the whole record to the remove door and the
+// curator, so a misshapen files serves a false size for a
+// skill SAM trusts as reference, and a non-number files
+// folds into those surfaces as "many" / "[object Object]"
+// dressed as a count. Proven against the built dist on
+// scratch beside one clean install: records stored with
+// files 0, -1, 42.5, 1000, "2", "many", null, true, {},
+// or [] all read back raw through installedSkills()
+// unnamed, and a record stored with files absent read
+// back with the field silently missing. The writers grade
+// the shape by construction - installSkill, the only
+// creation writer, counts written starting at the
+// SKILL.md write and adds one per additional file written
+// out of files.slice(0, MAX_FILES) with MAX_FILES 40, and
+// inserts the record only after that counting completes,
+// so a stored files is an integer from 1 to 41; the
+// legacy migration imports records as stored keyed only
+// by name (its fixtures, files 1, and all four live
+// installs, files 1 / 4 / 1 / 1, sit inside that shape) -
+// the read fold is the one place it rides bare. The
+// readers (installedSkills and findInstalledRow) now
+// grade every returned record through
+// assertInstalledSkillFiles beside
+// assertInstalledSkillName, assertInstalledSkillSource,
+// and assertInstalledSkillRef (an integer from 1 to 41 -
+// the writers' exact shape; anything else dies on
+// "Installed skill files is not a valid file count",
+// shape only, never a value - a count can be pasted into
+// operator surfaces, so the stored value never enters an
+// error), with the grade running after both doors'
+// store-touch try closes (the name precedent: a shape
+// failure is not a store failure and ledgers no
+// skill-installs-store-failed line of its own),
+// propagating plainly into every caller's standing catch.
+// updateInstalledSkill and removeInstalledSkill ride
+// findInstalledRow, so a write against a misshapen record
+// fails at its read instead of patching or removing by a
+// false count. rowToInstalled keeps its torn-JSON
+// contract. This is the skill installs registry grading
+// series' fourth field, after name, source, and ref.
+export function assertInstalledSkillFiles(record: InstalledSkill): void {
+  const files = (record as { files?: unknown }).files;
+  if (typeof files !== "number" || !Number.isInteger(files) || files < 1 || files > 41) throw new Error("Installed skill files is not a valid file count");
+}
 function storeExists(root: string): boolean {
   return existsSync(installsDbFile(root)) || existsSync(installsFile(root));
 }
@@ -420,7 +470,7 @@ export function installedSkills(root: string): InstalledSkill[] {
     for (const row of rows) { const rec = rowToInstalled(row.data); if (rec) items.push(rec); }
   } catch (error) { failSkillInstallsStore(root, "read", error); }
   finally { db.close(); }
-  for (const rec of items) { assertInstalledSkillName(rec); assertInstalledSkillSource(rec); assertInstalledSkillRef(rec); }
+  for (const rec of items) { assertInstalledSkillName(rec); assertInstalledSkillSource(rec); assertInstalledSkillRef(rec); assertInstalledSkillFiles(rec); }
   return items;
 }
 function findInstalledRow(root: string, name: string): InstalledSkill | null {
@@ -432,7 +482,7 @@ function findInstalledRow(root: string, name: string): InstalledSkill | null {
     rec = row ? rowToInstalled(row.data) : null;
   } catch (error) { failSkillInstallsStore(root, "read", error); }
   finally { db.close(); }
-  if (rec) { assertInstalledSkillName(rec); assertInstalledSkillSource(rec); assertInstalledSkillRef(rec); }
+  if (rec) { assertInstalledSkillName(rec); assertInstalledSkillSource(rec); assertInstalledSkillRef(rec); assertInstalledSkillFiles(rec); }
   return rec;
 }
 function insertInstalledRow(root: string, rec: InstalledSkill): void {
