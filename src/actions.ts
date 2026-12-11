@@ -597,6 +597,65 @@ export function assertActionChatId(proposal: Pick<ActionProposal, "chatId">): vo
 export function assertActionSupersedes(proposal: Pick<ActionProposal, "supersedes">): void {
   if (proposal.supersedes !== null && (typeof proposal.supersedes !== "string" || proposal.supersedes.length === 0 || proposal.supersedes.trim() !== proposal.supersedes)) throw Error("Action supersedes is not a valid action supersedes");
 }
+// Risk shape grading (gap found 2026-12-10, hourly
+// run 22:04 EST): rowToProposal cast each stored
+// row's risk straight to ProposalRisk, so a stored
+// risk rode the fold ungraded while risk IS the
+// proposal's deterministic risk class - the
+// approvals surface prints it on the card, and it
+// is the stamp classifyProposal computed at
+// proposal time that the owner reads when deciding
+// whether a card was safe to auto-settle
+// class-wise. Proven against the built dist beside
+// one clean proposal: proposals stored with risk
+// "", " ", "INTERNAL", "Internal", " internal",
+// "internal ", "high", or "low" all read back raw
+// through listActions unnamed; the live registry
+// legitimately carries exactly three shapes across
+// its 36 rows (internal 19, consequential 13, null
+// 4 - the nulls are legacy records predating the
+// approvals engine stamp). The fold now grades
+// every row through assertActionRisk: a stored
+// risk that is neither null nor exactly "internal"
+// nor exactly "consequential" (proposeAction, the
+// ONE writer of new rows, stamps
+// classifyProposal(kind, supersedes).risk - the
+// closed ProposalRisk set - for every new proposal,
+// pending or decided; applyDecision never rewrites
+// risk; updateAction writes only a folded
+// proposal's risk; and the legacy migration passes
+// a.risk ?? null through uncoerced, which is
+// exactly how a pre-grade record can hold an
+// arbitrary risk string, and why legacy rows
+// legitimately carry null) dies on this named
+// plain Error (the shape only, never the value -
+// a proposal's risk never enters an error), and
+// the grade rides this store's own validation
+// exemption (ACTION_STORE_VALIDATION below): a
+// shape failure is not a store failure and
+// ledgers no action-store-failed line. The grade
+// is the writers' closed set, not a recomputation
+// against the row's kind: the auto-settle path
+// itself recomputes through approvalAutoVia from
+// kind + supersedes and never trusts the stored
+// stamp, so a shape-valid stamp that disagreed
+// with its kind is still caught where it acts.
+// The risk column is TEXT, so a numeric risk
+// stored by hand is affinity-converted to its
+// decimal string ("42"), which is outside the
+// closed set and dies named at the fold; the
+// grade's non-string arm is unit-pinned through
+// assertActionRisk directly, same as the title,
+// detail, result, chatId, and supersedes grades.
+// Per-record isolation is impossible by the fold's
+// own logic, exactly as the earlier grades above
+// record. This is the actions registry grading
+// series' twelfth field, after status, id, actor,
+// kind, title, detail, createdAt, decidedAt,
+// result, chatId, and supersedes.
+export function assertActionRisk(proposal: Pick<ActionProposal, "risk">): void {
+  if (proposal.risk !== null && proposal.risk !== "internal" && proposal.risk !== "consequential") throw Error("Action risk is not a valid action risk");
+}
 function rowToProposal(row: ActionRow): ActionProposal {
   const proposal: ActionProposal = { id: row.id, actor: row.actor, kind: row.kind as ActionKind, title: row.title, detail: row.detail, status: row.status as ActionStatus, createdAt: row.created_at, decidedAt: row.decided_at ?? null, result: row.result ?? null, chatId: row.chat_id ?? null, supersedes: row.supersedes ?? null, risk: (row.risk ?? null) as ProposalRisk | null, decidedBy: row.decided_by ?? null };
   assertActionId(proposal);
@@ -609,6 +668,7 @@ function rowToProposal(row: ActionRow): ActionProposal {
   assertActionResult(proposal);
   assertActionChatId(proposal);
   assertActionSupersedes(proposal);
+  assertActionRisk(proposal);
   assertActionStatus(proposal);
   return proposal;
 }
@@ -712,7 +772,7 @@ export function isActionStoreLedgered(error: unknown): boolean {
     && (error as { actionStoreLedgered?: boolean }).actionStoreLedgered === true;
 }
 
-const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/, /^Action title is not a valid action title$/, /^Action detail is not a valid action detail$/, /^Action createdAt is not a valid timestamp$/, /^Action decidedAt is not a valid timestamp$/, /^Action result is not a valid action result$/, /^Action chatId is not a valid action chatId$/, /^Action supersedes is not a valid action supersedes$/];
+const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/, /^Action title is not a valid action title$/, /^Action detail is not a valid action detail$/, /^Action createdAt is not a valid timestamp$/, /^Action decidedAt is not a valid timestamp$/, /^Action result is not a valid action result$/, /^Action chatId is not a valid action chatId$/, /^Action supersedes is not a valid action supersedes$/, /^Action risk is not a valid action risk$/];
 
 function isActionStoreValidation(error: unknown): boolean {
   return error instanceof Error && ACTION_STORE_VALIDATION.some(re => re.test(error.message));
