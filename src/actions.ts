@@ -542,6 +542,61 @@ export function assertActionResult(proposal: Pick<ActionProposal, "result">): vo
 export function assertActionChatId(proposal: Pick<ActionProposal, "chatId">): void {
   if (proposal.chatId !== null && (typeof proposal.chatId !== "string" || proposal.chatId.length === 0 || proposal.chatId.trim() !== proposal.chatId)) throw Error("Action chatId is not a valid action chatId");
 }
+// Supersedes shape grading (gap found 2026-12-10, hourly
+// run 21:04 EST): rowToProposal passed each stored
+// row's supersedes straight through (?? null only), so
+// a stored supersedes rode the fold ungraded while
+// supersedes IS the proposal's patch binding - a kind
+// "note" proposal naming it retires that memory record
+// on approval (execute reads a.supersedes back through
+// notePatchBlocker and archives the record),
+// classifyProposal makes any superseding note
+// consequential, and the auto-settle path reads it to
+// refuse smart settlement. Proven against the built
+// dist beside one clean proposal: proposals stored
+// with supersedes "", " ", " padded", or "padded " all
+// read back raw through listActions unnamed; rows that
+// patch nothing legitimately carry null. The fold now
+// grades every row through assertActionSupersedes: a
+// stored supersedes that is neither null nor a
+// non-empty string that is its own trim (the note
+// doors pre-validate the target through
+// validatePatchTarget, proposeAction validates a note
+// kind's supersedes at proposal time through
+// validateNotePatch and stamps null for every other
+// kind - but an empty string skips that validation's
+// truthiness gate and is stored as "", updateAction
+// writes only a folded proposal's supersedes, and the
+// legacy migration passes a.supersedes ?? null through
+// uncoerced, which is exactly how a pre-grade record
+// can hold an empty, blank, or padded supersedes)
+// dies on this named plain Error (the shape only,
+// never the value - a proposal's supersedes never
+// enters an error), and the grade rides this store's
+// own validation exemption (ACTION_STORE_VALIDATION
+// below): a shape failure is not a store failure and
+// ledgers no action-store-failed line. The grade is
+// shape only, never registry membership and never a
+// strict UUID ruling (the chatId precedent), so a
+// well-formed supersedes naming a since-removed record
+// still reads back exactly; execution's own
+// notePatchBlocker answers for a dead target at
+// approval time. A numeric supersedes stored into the
+// TEXT column is affinity-converted (42 -> "42"), a
+// non-empty trimmed string that reads back
+// legitimately; the grade's non-string arm is
+// unit-pinned through assertActionSupersedes directly,
+// same as the title, detail, result, and chatId
+// grades. Per-record isolation is impossible by the
+// fold's own logic, exactly as the status, id, actor,
+// kind, title, detail, createdAt, decidedAt, result,
+// and chatId grades above record. This is the actions
+// registry grading series' eleventh field, after
+// status, id, actor, kind, title, detail, createdAt,
+// decidedAt, result, and chatId.
+export function assertActionSupersedes(proposal: Pick<ActionProposal, "supersedes">): void {
+  if (proposal.supersedes !== null && (typeof proposal.supersedes !== "string" || proposal.supersedes.length === 0 || proposal.supersedes.trim() !== proposal.supersedes)) throw Error("Action supersedes is not a valid action supersedes");
+}
 function rowToProposal(row: ActionRow): ActionProposal {
   const proposal: ActionProposal = { id: row.id, actor: row.actor, kind: row.kind as ActionKind, title: row.title, detail: row.detail, status: row.status as ActionStatus, createdAt: row.created_at, decidedAt: row.decided_at ?? null, result: row.result ?? null, chatId: row.chat_id ?? null, supersedes: row.supersedes ?? null, risk: (row.risk ?? null) as ProposalRisk | null, decidedBy: row.decided_by ?? null };
   assertActionId(proposal);
@@ -553,6 +608,7 @@ function rowToProposal(row: ActionRow): ActionProposal {
   assertActionDecidedAt(proposal);
   assertActionResult(proposal);
   assertActionChatId(proposal);
+  assertActionSupersedes(proposal);
   assertActionStatus(proposal);
   return proposal;
 }
@@ -656,7 +712,7 @@ export function isActionStoreLedgered(error: unknown): boolean {
     && (error as { actionStoreLedgered?: boolean }).actionStoreLedgered === true;
 }
 
-const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/, /^Action title is not a valid action title$/, /^Action detail is not a valid action detail$/, /^Action createdAt is not a valid timestamp$/, /^Action decidedAt is not a valid timestamp$/, /^Action result is not a valid action result$/, /^Action chatId is not a valid action chatId$/];
+const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/, /^Action title is not a valid action title$/, /^Action detail is not a valid action detail$/, /^Action createdAt is not a valid timestamp$/, /^Action decidedAt is not a valid timestamp$/, /^Action result is not a valid action result$/, /^Action chatId is not a valid action chatId$/, /^Action supersedes is not a valid action supersedes$/];
 
 function isActionStoreValidation(error: unknown): boolean {
   return error instanceof Error && ACTION_STORE_VALIDATION.some(re => re.test(error.message));
