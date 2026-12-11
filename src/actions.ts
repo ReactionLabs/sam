@@ -488,6 +488,60 @@ export function assertActionDecidedAt(proposal: Pick<ActionProposal, "decidedAt"
 export function assertActionResult(proposal: Pick<ActionProposal, "result">): void {
   if (proposal.result !== null && (typeof proposal.result !== "string" || proposal.result.length === 0)) throw Error("Action result is not a valid action result");
 }
+// ChatId shape grading (gap found 2026-12-10, hourly
+// run 20:04 EST): rowToProposal passed each stored
+// row's chat_id straight through (?? null only), so a
+// stored chatId rode the fold ungraded while chatId IS
+// the proposal's chat binding - the gate groups a card
+// by the chat it belongs to, delegate and engine
+// execution report back into it, the heartbeat channel
+// inheritance at proposal time reads it, and the
+// corrected re-proposal path re-proposes into it.
+// Proven against the built dist beside one clean
+// proposal: proposals stored with chat_id "", " ",
+// " padded", or "padded " all read back raw through
+// listActions unnamed; rows with no chat legitimately
+// carry null (the live registry reads 35 UUID chat ids
+// and 1 null across its 36 rows). The fold now grades
+// every row through assertActionChatId: a stored
+// chatId that is neither null nor a non-empty string
+// that is its own trim (the doors that gate a chat id
+// resolve it through the chat registry gates before
+// proposeAction, the own-tools door passes the turn's
+// own chat id, self-work and the coding doors pass a
+// task's chatId validated at queue time, and the
+// notes / corrections / skill-author / MCP doors pass
+// none, so null; proposeAction itself stamps
+// input.chatId ?? null unchecked, updateAction writes
+// only a folded proposal's chatId, and the legacy
+// migration passes a.chatId ?? null through
+// uncoerced, which is exactly how a pre-grade record
+// can hold an empty, blank, or padded chatId) dies on
+// this named plain Error (the shape only, never the
+// value - a proposal's chatId never enters an error),
+// and the grade rides this store's own validation
+// exemption (ACTION_STORE_VALIDATION below): a shape
+// failure is not a store failure and ledgers no
+// action-store-failed line. The grade is shape only,
+// never registry membership and never a strict UUID
+// ruling (the background task chatId and door session
+// chatId precedents), so a well-formed chatId naming
+// a since-removed chat still reads back exactly. A
+// numeric chatId stored into the TEXT column is
+// affinity-converted (42 -> "42"), a non-empty trimmed
+// string that reads back legitimately; the grade's
+// non-string arm is unit-pinned through
+// assertActionChatId directly, same as the title,
+// detail, and result grades. Per-record isolation is
+// impossible by the fold's own logic, exactly as the
+// status, id, actor, kind, title, detail, createdAt,
+// decidedAt, and result grades above record. This is
+// the actions registry grading series' tenth field,
+// after status, id, actor, kind, title, detail,
+// createdAt, decidedAt, and result.
+export function assertActionChatId(proposal: Pick<ActionProposal, "chatId">): void {
+  if (proposal.chatId !== null && (typeof proposal.chatId !== "string" || proposal.chatId.length === 0 || proposal.chatId.trim() !== proposal.chatId)) throw Error("Action chatId is not a valid action chatId");
+}
 function rowToProposal(row: ActionRow): ActionProposal {
   const proposal: ActionProposal = { id: row.id, actor: row.actor, kind: row.kind as ActionKind, title: row.title, detail: row.detail, status: row.status as ActionStatus, createdAt: row.created_at, decidedAt: row.decided_at ?? null, result: row.result ?? null, chatId: row.chat_id ?? null, supersedes: row.supersedes ?? null, risk: (row.risk ?? null) as ProposalRisk | null, decidedBy: row.decided_by ?? null };
   assertActionId(proposal);
@@ -498,6 +552,7 @@ function rowToProposal(row: ActionRow): ActionProposal {
   assertActionCreatedAt(proposal);
   assertActionDecidedAt(proposal);
   assertActionResult(proposal);
+  assertActionChatId(proposal);
   assertActionStatus(proposal);
   return proposal;
 }
@@ -601,7 +656,7 @@ export function isActionStoreLedgered(error: unknown): boolean {
     && (error as { actionStoreLedgered?: boolean }).actionStoreLedgered === true;
 }
 
-const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/, /^Action title is not a valid action title$/, /^Action detail is not a valid action detail$/, /^Action createdAt is not a valid timestamp$/, /^Action decidedAt is not a valid timestamp$/, /^Action result is not a valid action result$/];
+const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/, /^Action title is not a valid action title$/, /^Action detail is not a valid action detail$/, /^Action createdAt is not a valid timestamp$/, /^Action decidedAt is not a valid timestamp$/, /^Action result is not a valid action result$/, /^Action chatId is not a valid action chatId$/];
 
 function isActionStoreValidation(error: unknown): boolean {
   return error instanceof Error && ACTION_STORE_VALIDATION.some(re => re.test(error.message));
