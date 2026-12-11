@@ -438,6 +438,56 @@ export function assertActionCreatedAt(proposal: Pick<ActionProposal, "createdAt"
 export function assertActionDecidedAt(proposal: Pick<ActionProposal, "decidedAt">): void {
   if (proposal.decidedAt !== null && (typeof proposal.decidedAt !== "string" || !Number.isFinite(Date.parse(proposal.decidedAt)))) throw Error("Action decidedAt is not a valid timestamp");
 }
+// Result shape grading (gap found 2026-12-10, hourly
+// run 19:04 EST): rowToProposal passed each stored
+// row's result straight through (?? null only), so a
+// stored result rode the fold ungraded while result IS
+// the proposal's outcome text - the owner reads a
+// decided card by it (the executor's summary on done,
+// the failure reason on failed, the rejection line on
+// rejected), the approved / failed ledger lines carry
+// it, and the corrected re-proposal path appends to it.
+// Proven against the built dist beside one clean
+// proposal: a proposal stored with result "" read back
+// raw through listActions unnamed; pending rows
+// legitimately carry null. The fold now grades every
+// row through assertActionResult: a stored result that
+// is neither null nor a non-empty string (proposeAction
+// stamps result null; applyDecision, the ONE decision
+// seam, stamps the rejection literals, the never-list
+// refusal, the skill-scan hold text, actionFailureReason
+// (errorReason, which falls back to "unknown error",
+// never empty), or execute()'s return - every executor
+// return is a constructed non-empty string, and the
+// re-proposal path only appends to an existing result;
+// updateAction writes only a folded proposal's result;
+// the legacy migration passes a.result ?? null through
+// uncoerced, which is exactly how a pre-grade record can
+// hold a non-string or empty result) dies on this named
+// plain Error (the shape only, never the value - a
+// proposal's result is the owner's gated outcome text
+// and never enters an error), and the grade rides this
+// store's own validation exemption
+// (ACTION_STORE_VALIDATION below): a shape failure is
+// not a store failure and ledgers no
+// action-store-failed line. No writer trims or caps a
+// result, so the grade imposes neither (the background
+// result grade's writers'-shapes discipline, without
+// importing that store's 300-char cap). A numeric
+// result stored into the TEXT column is
+// affinity-converted (42 -> "42.0"), a non-empty string
+// that reads back legitimately; the grade's non-string
+// arm is unit-pinned through assertActionResult
+// directly, same as the title and detail grades.
+// Per-record isolation is impossible by the fold's own
+// logic, exactly as the status, id, actor, kind, title,
+// detail, createdAt, and decidedAt grades above record.
+// This is the actions registry grading series' ninth
+// field, after status, id, actor, kind, title, detail,
+// createdAt, and decidedAt.
+export function assertActionResult(proposal: Pick<ActionProposal, "result">): void {
+  if (proposal.result !== null && (typeof proposal.result !== "string" || proposal.result.length === 0)) throw Error("Action result is not a valid action result");
+}
 function rowToProposal(row: ActionRow): ActionProposal {
   const proposal: ActionProposal = { id: row.id, actor: row.actor, kind: row.kind as ActionKind, title: row.title, detail: row.detail, status: row.status as ActionStatus, createdAt: row.created_at, decidedAt: row.decided_at ?? null, result: row.result ?? null, chatId: row.chat_id ?? null, supersedes: row.supersedes ?? null, risk: (row.risk ?? null) as ProposalRisk | null, decidedBy: row.decided_by ?? null };
   assertActionId(proposal);
@@ -447,6 +497,7 @@ function rowToProposal(row: ActionRow): ActionProposal {
   assertActionDetail(proposal);
   assertActionCreatedAt(proposal);
   assertActionDecidedAt(proposal);
+  assertActionResult(proposal);
   assertActionStatus(proposal);
   return proposal;
 }
@@ -550,7 +601,7 @@ export function isActionStoreLedgered(error: unknown): boolean {
     && (error as { actionStoreLedgered?: boolean }).actionStoreLedgered === true;
 }
 
-const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/, /^Action title is not a valid action title$/, /^Action detail is not a valid action detail$/, /^Action createdAt is not a valid timestamp$/, /^Action decidedAt is not a valid timestamp$/];
+const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/, /^Action title is not a valid action title$/, /^Action detail is not a valid action detail$/, /^Action createdAt is not a valid timestamp$/, /^Action decidedAt is not a valid timestamp$/, /^Action result is not a valid action result$/];
 
 function isActionStoreValidation(error: unknown): boolean {
   return error instanceof Error && ACTION_STORE_VALIDATION.some(re => re.test(error.message));
