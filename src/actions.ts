@@ -656,6 +656,74 @@ export function assertActionSupersedes(proposal: Pick<ActionProposal, "supersede
 export function assertActionRisk(proposal: Pick<ActionProposal, "risk">): void {
   if (proposal.risk !== null && proposal.risk !== "internal" && proposal.risk !== "consequential") throw Error("Action risk is not a valid action risk");
 }
+// DecidedBy shape grading (gap found 2026-12-10, hourly
+// run 23:04 EST): rowToProposal passed each stored
+// row's decided_by straight through (?? null only), so
+// a stored decidedBy rode the fold ungraded while
+// decidedBy IS the proposal's decider stamp - the
+// record of WHO decided a card: the owner's own tap,
+// or the approvals engine executing under the owner's
+// standing policy without a card decision. own-tools
+// prints it on the executed / execution_failed result,
+// execute() reads it to decide whether a skill install
+// rides the content scan (the auto: prefix check), and
+// the proposal scorecard's via fold parses it to
+// attribute decisions. Proven against the built dist
+// beside one clean proposal: proposals stored with
+// decided_by "", " ", "OWNER", "Owner", " owner",
+// "owner ", "auto", "auto:manual", "auto:SMART", "sam",
+// or "dip" all read back raw through listActions
+// unnamed; the live registry legitimately carries
+// exactly three shapes across its 36 rows (null 27 -
+// every pending row plus legacy records predating the
+// approvals engine stamp, "owner" 2, "auto:smart" 7;
+// no "auto:off" row stands live today, but the writer
+// produces it). The fold now grades every row through
+// assertActionDecidedBy: a stored decidedBy that is
+// neither null nor exactly "owner" nor exactly
+// "auto:smart" nor exactly "auto:off" (proposeAction
+// stamps decidedBy null for every new proposal;
+// applyDecision, the ONE decision seam, stamps exactly
+// the `by` it was called with - "owner" from
+// decideAction, or the auto via from
+// settleAutoApprovals through approvalAutoVia - and
+// reverts to null only on the skill-scan hold;
+// updateAction writes only a folded proposal's
+// decidedBy; and the legacy migration passes
+// a.decidedBy ?? null through uncoerced, which is
+// exactly how a pre-grade record can hold an arbitrary
+// decidedBy string) dies on this named plain Error
+// (the shape only, never the value - a proposal's
+// decider stamp never enters an error), and the grade
+// rides this store's own validation exemption
+// (ACTION_STORE_VALIDATION below): a shape failure is
+// not a store failure and ledgers no
+// action-store-failed line. The grade is the writers'
+// closed set, not a consistency ruling against the
+// row's status: a pending row carrying a decider stamp,
+// or a decided row carrying null as legacy rows do, is
+// a state question the fold does not adjudicate (the
+// decidedAt / result precedents grade shape, not
+// state; the skill-scan hold itself proves a
+// decided-then-reverted row legitimately returns to
+// null). The decided_by column is TEXT, so a numeric
+// decidedBy stored by hand is affinity-converted to its
+// decimal string ("42"), which is outside the closed
+// set and dies named at the fold; the grade's
+// non-string arm is unit-pinned through
+// assertActionDecidedBy directly, same as the title,
+// detail, result, chatId, supersedes, and risk grades.
+// Per-record isolation is impossible by the fold's own
+// logic, exactly as the earlier grades above record.
+// This is the actions registry grading series'
+// thirteenth and FINAL field, after status, id, actor,
+// kind, title, detail, createdAt, decidedAt, result,
+// chatId, supersedes, and risk; it closes the actions
+// series and completes the stored-shape registry
+// census.
+export function assertActionDecidedBy(proposal: Pick<ActionProposal, "decidedBy">): void {
+  if (proposal.decidedBy !== null && proposal.decidedBy !== "owner" && proposal.decidedBy !== "auto:smart" && proposal.decidedBy !== "auto:off") throw Error("Action decidedBy is not a valid action decidedBy");
+}
 function rowToProposal(row: ActionRow): ActionProposal {
   const proposal: ActionProposal = { id: row.id, actor: row.actor, kind: row.kind as ActionKind, title: row.title, detail: row.detail, status: row.status as ActionStatus, createdAt: row.created_at, decidedAt: row.decided_at ?? null, result: row.result ?? null, chatId: row.chat_id ?? null, supersedes: row.supersedes ?? null, risk: (row.risk ?? null) as ProposalRisk | null, decidedBy: row.decided_by ?? null };
   assertActionId(proposal);
@@ -669,6 +737,7 @@ function rowToProposal(row: ActionRow): ActionProposal {
   assertActionChatId(proposal);
   assertActionSupersedes(proposal);
   assertActionRisk(proposal);
+  assertActionDecidedBy(proposal);
   assertActionStatus(proposal);
   return proposal;
 }
@@ -772,7 +841,7 @@ export function isActionStoreLedgered(error: unknown): boolean {
     && (error as { actionStoreLedgered?: boolean }).actionStoreLedgered === true;
 }
 
-const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/, /^Action title is not a valid action title$/, /^Action detail is not a valid action detail$/, /^Action createdAt is not a valid timestamp$/, /^Action decidedAt is not a valid timestamp$/, /^Action result is not a valid action result$/, /^Action chatId is not a valid action chatId$/, /^Action supersedes is not a valid action supersedes$/, /^Action risk is not a valid action risk$/];
+const ACTION_STORE_VALIDATION = [/^Action status is not a known action status$/, /^Action id is not a valid action id$/, /^Action actor is not a valid action actor$/, /^Action kind is not a valid action kind$/, /^Action title is not a valid action title$/, /^Action detail is not a valid action detail$/, /^Action createdAt is not a valid timestamp$/, /^Action decidedAt is not a valid timestamp$/, /^Action result is not a valid action result$/, /^Action chatId is not a valid action chatId$/, /^Action supersedes is not a valid action supersedes$/, /^Action risk is not a valid action risk$/, /^Action decidedBy is not a valid action decidedBy$/];
 
 function isActionStoreValidation(error: unknown): boolean {
   return error instanceof Error && ACTION_STORE_VALIDATION.some(re => re.test(error.message));
